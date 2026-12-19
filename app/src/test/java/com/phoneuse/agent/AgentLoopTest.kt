@@ -732,32 +732,16 @@ class AgentLoopTest {
         )
     }
 
-    @Test fun deferredSearchResultsReachTheRunnerEvenWhenThatTurnHasNoCitationsOrSearches() = runTest {
-        val search = WebSearchCall("srvtoolu_1", listOf("museum hours"))
-        val results = mapOf("srvtoolu_1" to listOf(Citation("Hours", "https://museum.example/hours")))
-        val model = FakeModelClient(listOf(
-            turn(call("recall", """{"query":"museum"}""")).copy(searches = listOf(search)),
-            turn(text = "Done").copy(deferredSearchResults = results),
-        ))
-        val events = rig(model).loop.run(emptyList(), "Check the museum hours and my notes", false).toList()
-        assertEquals(listOf(
-            AgentEvent.Sources(emptyList(), listOf(search)),
-            AgentEvent.Sources(emptyList(), deferredSearchResults = results),
-        ), events.filterIsInstance<AgentEvent.Sources>())
-    }
-
-    @Test fun searchesOrResultsThatArriveOnlyWithTheCompletedTurnMarkTheRunAsThirdParty() = runTest {
+    @Test fun searchesThatArriveOnlyWithTheCompletedTurnMarkTheRunAsThirdParty() = runTest {
         // A streamed search marks the run when it is reported; these come with the turn itself.
         suspend fun marked(answer: ModelTurn): Boolean {
             val executor = ToolExecutor(FakeDeviceController(listOf(snap)), FakeUserGate())
             AgentLoop(FakeModelClient(listOf(answer)), executor, SteeringQueue()).run(emptyList(), "t", observeFirst = false).toList()
             return executor.thirdPartySeen
         }
-        val search = WebSearchCall("srvtoolu_1", listOf("museum hours"))
-        val results = mapOf("srvtoolu_1" to listOf(Citation("Hours", "https://museum.example/hours")))
+        val search = WebSearchCall("ws_1", listOf("museum hours"))
         assertFalse(marked(turn(text = "Done")))
         assertTrue(marked(turn(text = "Done").copy(searches = listOf(search))))
-        assertTrue(marked(turn(text = "Done").copy(deferredSearchResults = results)))
     }
 
     @Test fun retryAfterSearchResetsTheTurn() = runTest {

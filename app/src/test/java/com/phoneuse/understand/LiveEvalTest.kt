@@ -1,8 +1,9 @@
 package com.phoneuse.understand
 
-import com.phoneuse.auth.ApiKeyAuth
+import com.phoneuse.app.AuthMode
+import com.phoneuse.app.ModelProviders
+import com.phoneuse.model.ChatCompletionsClient
 import com.phoneuse.model.ModelOptions
-import com.phoneuse.model.OpenAiResponsesClient
 import com.phoneuse.phone.StoredNotification
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -17,14 +18,14 @@ import java.time.ZoneId
 
 /**
  * The regression cases judged by a real model: prints, per case, which notices it got right. Costs money, so it runs
- * only with OPU_EVAL_KEY (an OpenAI API key) set, and only when someone asks for it; OPU_EVAL_MODEL picks the model.
+ * only with OPU_EVAL_KEY (a Gemini API key) set, and only when someone asks for it; OPU_EVAL_MODEL picks the model.
  */
 class LiveEvalTest {
     @Test fun judgeTheRegressionCasesWithARealModel() = runBlocking {
         val key = System.getenv("OPU_EVAL_KEY")
         assumeTrue("set OPU_EVAL_KEY to run the paid evaluation", !key.isNullOrBlank())
-        val model = System.getenv("OPU_EVAL_MODEL") ?: "gpt-6-luna"
-        val client = OpenAiResponsesClient(ApiKeyAuth(key!!), ModelOptions(model, fast = false, effort = "low"), OkHttpClient())
+        val model = System.getenv("OPU_EVAL_MODEL") ?: ModelProviders.GEMINI_DEFAULT
+        val client = ChatCompletionsClient(ModelProviders.endpoint(AuthMode.GEMINI)!!, key!!, ModelOptions(model, fast = false, effort = "low"), OkHttpClient())
         val raw = Json.parseToJsonElement(LiveEvalTest::class.java.classLoader!!.getResource("understanding/cases.json")!!.readText()).jsonArray
         var right = 0
         var total = 0

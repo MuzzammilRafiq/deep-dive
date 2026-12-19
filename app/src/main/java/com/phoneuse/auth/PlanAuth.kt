@@ -580,7 +580,7 @@ object PlanModels {
         }
     }
 
-    /** `{"models":[{slug, visibility}]}` keeps visibility "list" (or none given); an API-key `{"data":[{id}]}` keeps every id. */
+    /** `{"models":[{slug, visibility}]}` keeps visibility "list" (or none given); a plain `{"data":[{id}]}` keeps every id. */
     fun parse(body: String): List<String> {
         val root = json.parseToJsonElement(body).jsonObject
         (root["models"] as? JsonArray)?.let { models ->

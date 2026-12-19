@@ -7,16 +7,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ModelProvidersTest {
-    @Test fun fastModeIsForTheChatGptPlanAndAnOpenAiApiKey() {
-        assertEquals(listOf(AuthMode.CHATGPT, AuthMode.API_KEY), AuthMode.entries.filter { ModelProviders.supportsFast(it) })
+    @Test fun fastModeAndWebSearchAreForTheChatGptPlan() {
+        assertEquals(listOf(AuthMode.CHATGPT), AuthMode.entries.filter { ModelProviders.supportsWebSearch(it) })
+        assertEquals(listOf(AuthMode.CHATGPT), AuthMode.entries.filter { ModelProviders.supportsFast(it) })
     }
 
-    @Test fun astraIsOfferedWithTheChatGptPlanAndWithAnApiKey() {
-        for (mode in listOf(AuthMode.CHATGPT, AuthMode.API_KEY)) {
-            assertTrue(ModelProviders.presets(mode).contains("gpt-6-astra"))
-            assertTrue(ModelProviders.presets(mode).contains("gpt-6.1-terra"))
-            assertEquals("gpt-6.2-sol", ModelProviders.presets(mode).first())
-        }
+    @Test fun astraIsOfferedWithTheChatGptPlan() {
+        val presets = ModelProviders.presets(AuthMode.CHATGPT)
+        assertTrue(presets.contains("gpt-6-astra"))
+        assertTrue(presets.contains("gpt-6.1-terra"))
+        assertEquals("gpt-6.2-sol", presets.first())
     }
 
     @Test fun aNewerListedModelBecomesTheDefaultUnlessOneWasPicked() {
@@ -50,14 +50,16 @@ class ModelProvidersTest {
         assertEquals("gpt-6.1-terra", ModelProviders.chosenModel(prefs, AuthMode.CHATGPT))
     }
 
-    @Test fun grokAndGeminiHaveNoLightModel() {
-        assertEquals(null, ModelProviders.lightModel(mutablePreferencesOf(), AuthMode.GROK))
-        assertEquals(null, ModelProviders.lightModel(mutablePreferencesOf(), AuthMode.GEMINI))
+    @Test fun geminiHasItsOwnModelAndNoLightOne() {
+        val prefs = mutablePreferencesOf()
+        prefs[ModelProviders.modelPref(AuthMode.CHATGPT)] = "gpt-6.1-terra"
+        assertEquals(ModelProviders.GEMINI_DEFAULT, ModelProviders.chosenModel(prefs, AuthMode.GEMINI))
+        assertEquals(null, ModelProviders.lightModel(prefs, AuthMode.GEMINI))
     }
 
-    @Test fun anOpenAiKeyListsTheGptChatgptAndOFamiliesOnly() {
-        for (id in listOf("gpt-6.1-terra", "chatgpt-6-latest", "o5", "o4-mini")) assertTrue(id, ModelProviders.openAiChatModel(id))
-        for (id in listOf("text-embedding-3-large", "whisper-1", "dall-e-3", "gpt-6-transcribe", "gpt-6-realtime", "omni-moderation-latest", "gpt-image-2", "gpt-6-tts"))
-            assertFalse(id, ModelProviders.openAiChatModel(id))
+    @Test fun geminiModelsThatCannotChatAreLeftOut() {
+        for (id in listOf("gemini-flash-latest", "gemini-3-pro")) assertTrue(id, ModelProviders.chatCapable(id))
+        for (id in listOf("gemini-embedding-001", "imagen-4", "gemini-3-flash-image", "veo-3", "gemini-3-flash-tts", "gemini-live-3"))
+            assertFalse(id, ModelProviders.chatCapable(id))
     }
 }

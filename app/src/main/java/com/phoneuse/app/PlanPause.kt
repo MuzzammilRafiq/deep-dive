@@ -14,7 +14,7 @@ object PlanPause {
     fun until(now: Long): Long = now + PAUSE_MS
 
     /**
-     * Whether automatic work holds back at [now]. Only on the plan ([usesPlan]: an API key has its own limits), and
+     * Whether automatic work holds back at [now]. Only on the plan ([usesPlan]: a Gemini key has its own limits), and
      * never for longer than [PAUSE_MS]: a clock moved back must not stretch the pause.
      */
     fun holds(usesPlan: Boolean, pausedUntil: Long, now: Long): Boolean =

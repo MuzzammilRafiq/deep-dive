@@ -3,7 +3,7 @@ package com.phoneuse.app
 /**
  * Finds a newer model of the same family in a provider's own list, so a default follows new releases without an
  * app update. A family is the id with its version numbers taken out ("gpt-6.1-terra" → "gpt-#-terra",
- * "claude-opus-5-5" → "claude-opus-#"), so a tier (opus, haiku, mini) or a preview never replaces another. Dated
+ * "gemini-3.5-flash" → "gemini-#-flash"), so a tier (terra, flash, mini) or a preview never replaces another. Dated
  * snapshots ("-20261001", "-0709", "-2026-10-01") are the same version, not a newer one.
  */
 object ModelUpgrade {

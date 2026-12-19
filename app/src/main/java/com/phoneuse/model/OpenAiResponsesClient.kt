@@ -546,8 +546,8 @@ class OpenAiResponsesClient(
         val rejected: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
         private val PLAN_UNSUPPORTED get() = tr(
-            "This request isn't supported on the ChatGPT plan. Try another model or an API key",
-            "ChatGPT 요금제로는 이 요청을 쓸 수 없어요. 다른 모델이나 API 키로 시도해 주세요",
+            "This request isn't supported on the ChatGPT plan. Try another model or Gemini",
+            "ChatGPT 요금제로는 이 요청을 쓸 수 없어요. 다른 모델이나 Gemini로 시도해 주세요",
         )
 
         /**

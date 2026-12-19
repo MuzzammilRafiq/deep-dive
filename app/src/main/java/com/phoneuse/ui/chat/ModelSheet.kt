@@ -78,8 +78,6 @@ data class ModelChoices(
     val fastSupported: Boolean = true,
     val listError: String? = null,
     val planUsage: Boolean = false,
-    /** Whether "자동" (follow the newest of the default's family) applies; an OpenAI-compatible server has no default. */
-    val autoSupported: Boolean = true,
 )
 
 /** The ModelSheet board: model presets + custom id, fast mode, reasoning effort. Changes apply at once. */
@@ -171,8 +169,7 @@ fun ModelSettingsContent(
                 }
             }
         }
-        // A blank model (an OpenAI-compatible server before one is picked) is no row of its own.
-        val options = if (model in known || model.isBlank()) known else known + model
+        val options = if (model in known) known else known + model
         for (id in options) {
             val on = id == model && !(onAuto != null && auto)
             Row(

@@ -14,17 +14,17 @@ class ModelUpgradeTest {
         assertEquals("gpt-7-terra", ModelUpgrade.newest("gpt-6.1-terra", listOf("gpt-6.9-terra", "gpt-7-terra", "gpt-6.1-terra")))
     }
 
-    @Test fun claudeKeepsItsTier() {
-        val listed = listOf("claude-opus-5-5", "claude-sonnet-6", "claude-opus-5-6", "claude-haiku-6-1")
-        assertEquals("claude-opus-5-6", ModelUpgrade.newest("claude-opus-5-5", listed))
-        assertEquals("claude-haiku-6-1", ModelUpgrade.newest("claude-haiku-5-5", listed))
+    @Test fun geminiKeepsItsTier() {
+        val listed = listOf("gemini-3-flash", "gemini-4-pro", "gemini-3.5-flash", "gemini-3.5-flash-lite")
+        assertEquals("gemini-3.5-flash", ModelUpgrade.newest("gemini-3-flash", listed))
+        assertEquals("gemini-4-pro", ModelUpgrade.newest("gemini-3-pro", listed))
     }
 
     @Test fun datesAreNotVersions() {
         // A dated snapshot of the same version is not newer, and "0709" is a date, not version 709.
-        assertNull(ModelUpgrade.newest("claude-opus-5-5", listOf("claude-opus-5-5-20261001")))
-        assertEquals("grok-4.1", ModelUpgrade.newest("grok-4", listOf("grok-4-0709", "grok-4.1", "grok-4-fast-reasoning")))
-        assertEquals("grok-5", ModelUpgrade.newest("grok-4", listOf("grok-4-0709", "grok-5")))
+        assertNull(ModelUpgrade.newest("gpt-6.1-terra", listOf("gpt-6.1-terra-2026-10-01", "gpt-6.1-terra-20261001")))
+        assertEquals("gemini-3.1-pro", ModelUpgrade.newest("gemini-3-pro", listOf("gemini-3-pro-0709", "gemini-3.1-pro", "gemini-3-pro-preview")))
+        assertEquals("gemini-4-pro", ModelUpgrade.newest("gemini-3-pro", listOf("gemini-3-pro-0709", "gemini-4-pro")))
     }
 
     @Test fun previewsAndOtherVariantsAreAnotherFamily() {

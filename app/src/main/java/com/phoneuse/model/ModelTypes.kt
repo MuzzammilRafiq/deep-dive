@@ -29,8 +29,8 @@ sealed interface InputItem {
     /**
      * The model's own reasoning from an earlier step of this run, opaque and encrypted ([raw] is the output item
      * without its id). Sent back so the model keeps its plan and what it has tried from step to step; requests are
-     * not stored on the server, so without it every step starts from scratch. Each client sends back only its own
-     * provider's kind (OpenAI `reasoning` items; Claude's whole assistant turn, see [ClaudeClient]) and skips the rest.
+     * not stored on the server, so without it every step starts from scratch. Only OpenAI's
+     * `reasoning` items are kept; the Chat Completions client skips them.
      */
     data class Reasoning(val raw: JsonObject) : InputItem
 }
@@ -55,8 +55,6 @@ data class ModelTurn(
     val reasoning: List<InputItem.Reasoning> = emptyList(),
     /** This turn's hosted web tool calls, including page reads and details supplied only at completion. */
     val searches: List<WebSearchCall> = emptyList(),
-    /** Search results returned in a later turn, keyed by the original provider tool call ID. */
-    val deferredSearchResults: Map<String, List<Citation>> = emptyMap(),
 )
 
 /** What kind of failure the client itself made (its message is English detail); ModelRetry words it in the app language. */

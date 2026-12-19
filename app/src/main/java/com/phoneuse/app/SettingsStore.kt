@@ -19,13 +19,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.withContext
 
 private val Context.dataStore by preferencesDataStore(name = "settings")
 
-/** The model provider; [COMPATIBLE] is any OpenAI-compatible server at a base URL (see [CompatibleEndpoints]). */
-enum class AuthMode { CHATGPT, API_KEY, CLAUDE, GROK, GEMINI, COMPATIBLE }
+/** The model provider: the ChatGPT plan sign-in, or Gemini with an API key. */
+enum class AuthMode { CHATGPT, GEMINI }
 
 enum class ReasoningEffort { LOW, MEDIUM, HIGH }
 
@@ -69,13 +68,7 @@ class SettingsStore internal constructor(
 ) {
     constructor(context: Context, secrets: SecretBox = KeystoreSecretBox()) : this(context.applicationContext.dataStore, secrets)
 
-    val authMode: Flow<AuthMode> = store.data.map { prefs ->
-        prefs[AUTH_MODE]?.let { s -> AuthMode.entries.firstOrNull { it.name == s } } ?: AuthMode.CHATGPT
-    }
-
-    val apiKey: Flow<String> = store.data
-        .onStart { migratePlaintextApiKey() }
-        .map { prefs -> prefs[secretKey(KEY_API)]?.let { openSecret(it) } ?: "" }
+    val authMode: Flow<AuthMode> = store.data.map { modeOf(it) }
 
     /** The chosen model of the chosen provider (each provider keeps its own, see [ModelProviders]). */
     val model: Flow<String> = store.data.map { ModelProviders.chosenModel(it, modeOf(it)) }
@@ -102,41 +95,15 @@ class SettingsStore internal constructor(
         ModelProviders.routineModel(prefs, modeOf(prefs), light = prefs[ROUTINE_LIGHT] == true)
     }
 
-    /** The API key of [mode] (Claude, Grok, Gemini or OpenAI); empty when none is saved. */
+    /** The API key of [mode]; empty when none is saved or it takes none. */
     fun providerKey(mode: AuthMode): Flow<String> {
         val name = ModelProviders.secretName(mode) ?: return flowOf("")
-        return if (name == KEY_API) apiKey else store.data.map { prefs -> prefs[secretKey(name)]?.let { secrets.open(it) } ?: "" }
-    }
-
-    /** [AuthMode.COMPATIBLE]'s server, a base URL ending with a slash; empty until one is saved. */
-    val compatibleBaseUrl: Flow<String> = store.data.map { it[COMPATIBLE_BASE_URL] ?: "" }
-
-    /**
-     * Saves [baseUrl] (already [CompatibleEndpoints.parse]d). Another server has other model ids, so the model
-     * picked for the old one and the one its list offered are dropped.
-     */
-    suspend fun saveCompatibleServer(baseUrl: String, apiKey: String) {
-        val key = secretKey(ModelProviders.KEY_COMPATIBLE)
-        val sealed = apiKey.trim().takeIf { it.isNotEmpty() }?.let { sealSecret(it) }
-        store.edit { prefs ->
-            if (sealed == null) prefs.remove(key) else prefs[key] = sealed
-            if (prefs[COMPATIBLE_BASE_URL] == baseUrl) return@edit
-            prefs[COMPATIBLE_BASE_URL] = baseUrl
-            prefs.remove(ModelProviders.modelPref(AuthMode.COMPATIBLE))
-            prefs.remove(ModelProviders.autoPref(AuthMode.COMPATIBLE))
-            prefs.remove(ModelProviders.autoLightPref(AuthMode.COMPATIBLE))
-        }
-    }
-
-    internal suspend fun compatibleCredentials(): Pair<String, String> {
-        val prefs = store.data.first()
-        val key = prefs[secretKey(ModelProviders.KEY_COMPATIBLE)]?.let { secrets.open(it) }
-        return prefs[COMPATIBLE_BASE_URL].orEmpty() to key.orEmpty()
+        return store.data.map { prefs -> prefs[secretKey(name)]?.let { secrets.open(it) } ?: "" }
     }
 
     suspend fun setProviderKey(mode: AuthMode, v: String) {
         val name = ModelProviders.secretName(mode) ?: return
-        if (name == KEY_API) setApiKey(v) else writeSecret(name, v.trim().ifEmpty { null })
+        writeSecret(name, v.trim().ifEmpty { null })
     }
 
     /** Board Memory "기억 끄기": memories are neither put into the prompt nor saved; on by default. */
@@ -245,7 +212,6 @@ class SettingsStore internal constructor(
     }
 
     suspend fun readSecret(key: String): String? {
-        if (key == KEY_API) migratePlaintextApiKey()
         val sealed = store.data.first()[secretKey(key)] ?: return null
         return openSecret(sealed)
     }
@@ -271,7 +237,7 @@ class SettingsStore internal constructor(
     }
 
     /**
-     * Deletes the stored values of sign-ins the app no longer has, so no unused credentials stay on the device. They
+     * Deletes the stored values of sign-ins and API keys the app no longer has, so no unused credentials stay on the device. They
      * are removed without being opened: a value this install can't decrypt goes too, and nothing can reach a log.
      */
     suspend fun dropRetiredSecrets() {
@@ -287,12 +253,6 @@ class SettingsStore internal constructor(
 
     suspend fun setAuthMode(v: AuthMode) {
         store.edit { it[AUTH_MODE] = v.name }
-    }
-
-    suspend fun setApiKey(v: String) {
-        val key = v.trim()
-        writeSecret(KEY_API, key.ifEmpty { null })
-        store.edit { it.remove(LEGACY_API_KEY) }
     }
 
     /** Keeps [v] as the chosen model, also when it is today's newest; empty = back to [setModelAuto]. */
@@ -325,6 +285,7 @@ class SettingsStore internal constructor(
     /** The quick model of the chosen provider, following its newest; null = it has none. */
     val lightModel: Flow<String?> = store.data.map { ModelProviders.lightModel(it, modeOf(it)) }
 
+    /** A stored name the app does not (or no longer) know reads as the ChatGPT plan. */
     private fun modeOf(prefs: Preferences): AuthMode =
         prefs[AUTH_MODE]?.let { s -> AuthMode.entries.firstOrNull { it.name == s } } ?: AuthMode.CHATGPT
 
@@ -443,16 +404,6 @@ class SettingsStore internal constructor(
 
     private suspend fun sealSecret(plain: String): String = withContext(Dispatchers.IO) { secrets.seal(plain) }
 
-    /** Older versions stored the key in plaintext; move it into encrypted storage and drop the plaintext. */
-    private suspend fun migratePlaintextApiKey() {
-        val legacy = store.data.first()[LEGACY_API_KEY] ?: return
-        val sealed = if (legacy.isBlank()) null else sealSecret(legacy)
-        store.edit { prefs ->
-            if (sealed != null && prefs[secretKey(KEY_API)] == null) prefs[secretKey(KEY_API)] = sealed
-            prefs.remove(LEGACY_API_KEY)
-        }
-    }
-
     companion object {
         const val DEFAULT_MODEL = "gpt-6.2-sol"
         const val DEFAULT_FAST_MODE = true
@@ -464,7 +415,6 @@ class SettingsStore internal constructor(
         const val ROUTINE_LIGHT_MODEL = "gpt-6-luna"
         /** The fast helper's model: quick, with a large quota. */
         const val HELPER_MODEL = ROUTINE_LIGHT_MODEL
-        const val KEY_API = "api_key"
         /** Sign in with ChatGPT plan usage: the sign-in, each account's registration and this install's host id. */
         const val KEY_PLAN_TOKENS = "chatgpt_plan_tokens"
         const val KEY_PLAN_REGISTRATIONS = "chatgpt_plan_registrations"
@@ -472,16 +422,29 @@ class SettingsStore internal constructor(
         const val KEY_PLAN_CLIENT = "chatgpt_plan_client"
         const val KEY_PLAN_HOST = "chatgpt_plan_host"
 
-        private val LEGACY_API_KEY = stringPreferencesKey("api_key")
-        /** The older ChatGPT sign-in's tokens; see [dropRetiredSecrets]. */
-        private val RETIRED_SECRETS = listOf(stringPreferencesKey("secret_chatgpt_tokens"))
-        /** The usage limit's alert and fast-mode cut switches; see [dropRetiredPrefs]. */
-        private val RETIRED_PREFS = listOf(booleanPreferencesKey("usage_alert_80"), booleanPreferencesKey("usage_auto_fast_off"))
+        /** The older ChatGPT sign-in's tokens and the removed providers' API keys; see [dropRetiredSecrets]. */
+        private val RETIRED_SECRETS = listOf(
+            stringPreferencesKey("secret_chatgpt_tokens"),
+            // The OpenAI API key: in plaintext in the oldest versions, encrypted after.
+            stringPreferencesKey("api_key"),
+            secretKey("api_key"),
+            secretKey("claude_api_key"),
+            secretKey("xai_api_key"),
+            secretKey("compatible_api_key"),
+        )
+        /** The usage limit's alert and fast-mode cut switches, and the removed providers' choices; see [dropRetiredPrefs]. */
+        private val RETIRED_PREFS = listOf(
+            booleanPreferencesKey("usage_alert_80"),
+            booleanPreferencesKey("usage_auto_fast_off"),
+        ) + listOf(
+            "compatible_base_url", "model_claude", "model_grok", "model_compatible",
+            "auto_model_api_key", "auto_model_claude", "auto_model_grok", "auto_model_compatible",
+            "auto_light_model_api_key", "auto_light_model_claude",
+        ).map { stringPreferencesKey(it) }
         private val NOTIF_ASKED = booleanPreferencesKey("notifications_asked")
         private val PLAN_WELCOME = booleanPreferencesKey("plan_welcome_shown")
         private val PLAN_PAUSED_UNTIL = longPreferencesKey("plan_paused_until")
         private val AUTH_MODE = stringPreferencesKey("auth_mode")
-        private val COMPATIBLE_BASE_URL = stringPreferencesKey("compatible_base_url")
         private val FAST_MODE = booleanPreferencesKey("fast_mode")
         private val REASONING = stringPreferencesKey("reasoning_effort")
         private val THEME = stringPreferencesKey("theme_mode")

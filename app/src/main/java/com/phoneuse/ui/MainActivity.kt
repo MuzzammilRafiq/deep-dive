@@ -287,8 +287,6 @@ internal suspend fun loadAccount(settings: SettingsStore): AccountInfo {
         email = plan?.email,
         hasApiKey = settings.providerKey(mode).first().isNotBlank(),
         planEnabled = plan?.canUsePlan == true,
-        compatibleBaseUrl = settings.compatibleBaseUrl.first(),
-        hasModel = settings.model.first().isNotBlank(),
     )
 }
 
@@ -443,7 +441,6 @@ private fun AppRoot(
         val base = ModelChoices(
             presets = ModelProviders.presets(mode), defaultModel = ModelProviders.defaultModel(mode),
             fastSupported = ModelProviders.supportsFast(mode),
-            autoSupported = mode != com.phoneuse.app.AuthMode.COMPATIBLE,
         )
         value = base
         // The plan sign-in lists the account's own models.
@@ -461,12 +458,10 @@ private fun AppRoot(
         } else {
             settings.providerKey(mode).first()
         }
-        // A compatible server is reached by its address; a local one may take no key.
-        val baseUrl = if (mode == com.phoneuse.app.AuthMode.COMPATIBLE) settings.compatibleBaseUrl.first() else ""
-        if (if (mode == com.phoneuse.app.AuthMode.COMPATIBLE) baseUrl.isBlank() else key.isBlank()) return@produceState
+        if (key.isBlank()) return@produceState
         val shown = value
         value = try {
-            val listed = ModelProviders.listModels(mode, key, AppGraph.http, baseUrl)
+            val listed = ModelProviders.listModels(mode, key, AppGraph.http)
             // A newer model of the default's family becomes the default, unless one was picked.
             settings.rememberListedModels(mode, listed)
             shown.copy(listed = listed, defaultModel = ModelProviders.upgrades(mode, listed).first ?: shown.defaultModel)
@@ -881,7 +876,7 @@ private fun AppRoot(
             effort = effort,
             onModel = { scope.launch { settings.setModel(it) } },
             auto = modelAuto,
-            onAuto = if (modelChoices.autoSupported) ({ scope.launch { settings.setModelAuto() } }) else null,
+            onAuto = { scope.launch { settings.setModelAuto() } },
             onFast = { scope.launch { settings.setFastMode(it) } },
             onEffort = { scope.launch { settings.setReasoningEffort(it) } },
             onDismiss = { sheetOpen = false },

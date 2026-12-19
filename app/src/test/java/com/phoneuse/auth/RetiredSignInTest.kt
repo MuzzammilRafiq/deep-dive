@@ -62,15 +62,13 @@ class RetiredSignInTest {
         }
     }
 
-    @Test fun serverAndItsKeyChangeTogetherWithoutReplacingGemini() = runBlocking {
+    @Test fun aGeminiKeyIsTrimmedAndUsed() = runBlocking {
+        settings.setAuthMode(AuthMode.GEMINI)
+        assertNull(settings.chosenBackend(planAuth))
         settings.setProviderKey(AuthMode.GEMINI, " gemini-test ")
-        settings.saveCompatibleServer("https://one.invalid/", " one ")
-        assertEquals("https://one.invalid/" to "one", settings.compatibleCredentials())
-        settings.saveCompatibleServer("https://one.invalid/", "two")
-        assertEquals("https://one.invalid/" to "two", settings.compatibleCredentials())
-        settings.saveCompatibleServer("http://localhost/", "")
-        assertEquals("http://localhost/" to "", settings.compatibleCredentials())
         assertEquals("gemini-test", settings.providerKey(AuthMode.GEMINI).first())
+        assertTrue(settings.chosenBackend(planAuth) is ModelBackend.Chat)
+        assertTrue(loadAccount(settings).hasApiKey)
     }
 
     @Test fun signingOutOrAnotherAccountEndsThePlanPauseButARefreshDoesNot() = runBlocking {
@@ -244,20 +242,33 @@ class RetiredSignInTest {
         assertFalse(account.planEnabled)
     }
 
-    @Test fun apiKeysAreUntouched() = runBlocking {
-        seedOldSignIn()
-        settings.setApiKey("sk-test")
-        settings.setProviderKey(AuthMode.CLAUDE, "sk-ant-test")
-        settings.setAuthMode(AuthMode.API_KEY)
+    @Test fun removedProvidersKeysAndChoicesAreDeletedUnopenedAndGeminiStays() = runBlocking {
+        settings.setProviderKey(AuthMode.GEMINI, "gemini-test")
+        settings.setAuthMode(AuthMode.GEMINI)
+        settings.setModel("gemini-3-pro")
+        val kept = prefs.data.first()
+        val secrets = listOf("api_key", "secret_api_key", "secret_claude_api_key", "secret_xai_api_key", "secret_compatible_api_key")
+        val choices = listOf("compatible_base_url", "model_claude", "model_grok", "model_compatible", "auto_model_claude", "auto_light_model_claude")
+        prefs.edit { p -> (secrets + choices).forEach { p[stringPreferencesKey(it)] = "sealed:old-$it" } }
 
         settings.dropRetiredSecrets()
+        settings.dropRetiredPrefs()
 
-        assertEquals("sk-test", settings.apiKey.first())
-        assertEquals("sk-ant-test", settings.providerKey(AuthMode.CLAUDE).first())
-        assertEquals(AuthMode.API_KEY, settings.authMode.first())
-        val backend = settings.chosenBackend(planAuth) as ModelBackend.OpenAi
-        assertTrue(backend.auth is ApiKeyAuth)
-        assertTrue(loadAccount(settings).hasApiKey)
+        assertEquals(kept, prefs.data.first())
+        assertTrue(box.opened.none { "old-" in it })
+        assertEquals("gemini-test", settings.providerKey(AuthMode.GEMINI).first())
+        assertEquals("gemini-3-pro", settings.model.first())
+    }
+
+    @Test fun aRemovedProviderFallsBackToTheChatGptPlanAndItsSignIn() = runBlocking {
+        planStore.save(planTokens)
+        for (name in listOf("API_KEY", "CLAUDE", "GROK", "COMPATIBLE")) {
+            prefs.edit { it[modeKey] = name }
+            assertEquals(AuthMode.CHATGPT, settings.authMode.first())
+            assertEquals(SettingsStore.DEFAULT_MODEL, settings.model.first())
+            assertTrue(settings.chosenBackend(planAuth) is ModelBackend.OpenAi)
+            assertTrue(loadAccount(settings).chatGptSignedIn)
+        }
     }
 
     @Test fun everyPersistedModeNameStillReads() = runBlocking {
@@ -268,7 +279,7 @@ class RetiredSignInTest {
     }
 
     @Test fun anUnknownPersistedModeNameFallsBackWithoutCrashing() = runBlocking {
-        for (name in listOf("CODEX", "CHATGPT_CODEX", "chatgpt", "")) {
+        for (name in listOf("CODEX", "CHATGPT_CODEX", "API_KEY", "CLAUDE", "GROK", "COMPATIBLE", "chatgpt", "")) {
             prefs.edit { it[modeKey] = name }
             assertEquals(AuthMode.CHATGPT, settings.authMode.first())
             assertTrue(settings.model.first().isNotBlank())

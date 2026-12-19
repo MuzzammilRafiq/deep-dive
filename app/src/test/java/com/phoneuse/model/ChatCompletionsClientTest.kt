@@ -28,12 +28,8 @@ class ChatCompletionsClientTest {
     @After fun tearDown() { server.shutdown() }
 
     private fun endpoint() = ChatCompletionsClient.Endpoint(server.url("/v1/").toString(), "check the key")
-    private fun client(model: String = "grok-test") =
+    private fun client(model: String = "gemini-flash-test") =
         ChatCompletionsClient(endpoint(), "test-key", ModelOptions(model, fast = false, effort = "low"), http)
-
-    /** A client told what [OpenCodeGateway] would pass it for a server on opencode.ai. */
-    private fun openCodeClient(session: String) =
-        ChatCompletionsClient(endpoint(), "test-key", ModelOptions("deepseek-v4.1-flash", fast = false, effort = "low"), http, session = session)
 
     private val tool = ToolSpec("tap", "Tap a node", buildJsonObject { put("type", "object") })
 
@@ -43,19 +39,19 @@ class ChatCompletionsClientTest {
 
     private fun bodyOf(req: okhttp3.mockwebserver.RecordedRequest) = Json.parseToJsonElement(req.body.readUtf8()).jsonObject
 
-    @Test fun geminiAndCompatibleBackendsForwardTheirOwnKeyToChatPosts() = runBlocking {
-        for (mode in listOf(com.phoneuse.app.AuthMode.GEMINI, com.phoneuse.app.AuthMode.COMPATIBLE)) {
-            val key = "sample-" + mode.name
-            val backend = com.phoneuse.app.ModelBackend.Chat(mode, endpoint(), key)
-            val model = backend.client(ModelOptions("gemini-test", fast = false, effort = "low"), http)
-            server.enqueue(sse("""{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"""))
-            model.next("be helpful", listOf(InputItem.UserText("hello")), listOf(tool)) {}
-            val request = server.takeRequest()
-            assertEquals("POST", request.method)
-            assertEquals("/v1/chat/completions", request.path)
-            assertEquals("Bearer $key", request.getHeader("Authorization"))
-            assertFalse(request.body.readUtf8().contains(key))
-        }
+    @Test fun theGeminiBackendSendsItsKeyToChatPosts() = runBlocking {
+        val backend = com.phoneuse.app.ModelBackend.Chat(endpoint(), "sample-key")
+        val model = backend.client(ModelOptions("gemini-test", fast = true, effort = "low", webSearch = true), http)
+        server.enqueue(sse("""{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"""))
+        model.next("be helpful", listOf(InputItem.UserText("hello")), listOf(tool)) {}
+        val request = server.takeRequest()
+        assertEquals("POST", request.method)
+        assertEquals("/v1/chat/completions", request.path)
+        assertEquals("Bearer sample-key", request.getHeader("Authorization"))
+        val body = request.body.readUtf8()
+        assertFalse(body.contains("sample-key"))
+        assertFalse(body.contains("service_tier"))
+        assertFalse(body.contains("web_search"))
     }
 
     @Test fun sendsChatCompletionsShapeWithKeyInHeaderOnly() = runBlocking {
@@ -66,8 +62,9 @@ class ChatCompletionsClientTest {
         assertEquals("Bearer test-key", req.getHeader("Authorization"))
         assertFalse(req.requestUrl.toString().contains("test-key"))
         val body = bodyOf(req)
-        assertEquals("grok-test", body["model"]!!.jsonPrimitive.content)
+        assertEquals("gemini-flash-test", body["model"]!!.jsonPrimitive.content)
         assertEquals("true", body["stream"]!!.jsonPrimitive.content)
+        assertEquals("true", body["stream_options"]!!.jsonObject["include_usage"]!!.jsonPrimitive.content)
         assertEquals("low", body["reasoning_effort"]!!.jsonPrimitive.content)
         val messages = body["messages"]!!.jsonArray
         assertEquals("system", messages[0].jsonObject["role"]!!.jsonPrimitive.content)
@@ -75,22 +72,6 @@ class ChatCompletionsClientTest {
         val fn = body["tools"]!!.jsonArray[0].jsonObject
         assertEquals("function", fn["type"]!!.jsonPrimitive.content)
         assertEquals("tap", fn["function"]!!.jsonObject["name"]!!.jsonPrimitive.content)
-    }
-
-    @Test fun sendsOpenCodeSessionHeaderOnEveryCallOfTheConversation() = runBlocking {
-        server.enqueue(sse("""{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"""))
-        server.enqueue(sse("""{"choices":[{"delta":{"content":"again"},"finish_reason":"stop"}]}"""))
-        val openCode = openCodeClient("phoneuse-conversation-7")
-        openCode.next("be helpful", listOf(InputItem.UserText("hello")), listOf(tool)) {}
-        openCode.next("be helpful", listOf(InputItem.UserText("hello again")), listOf(tool)) {}
-        assertEquals("phoneuse-conversation-7", server.takeRequest().getHeader("x-opencode-session"))
-        assertEquals("phoneuse-conversation-7", server.takeRequest().getHeader("x-opencode-session"))
-    }
-
-    @Test fun sendsNoOpenCodeSessionHeaderToOtherServers() = runBlocking {
-        server.enqueue(sse("""{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"""))
-        client().next("be helpful", listOf(InputItem.UserText("hello")), listOf(tool)) {}
-        assertNull(server.takeRequest().getHeader("x-opencode-session"))
     }
 
     @Test fun streamsTextAndAccumulatesToolCallsByIndexWithUsage() = runBlocking {
@@ -153,58 +134,6 @@ class ChatCompletionsClientTest {
         assertEquals("SIG", sent["extra_content"]!!.jsonObject["google"]!!.jsonObject["thought_signature"]!!.jsonPrimitive.content)
     }
 
-    // Kimi, MiniMax and DeepSeek's thinking modes refuse a tool round trip whose assistant message lacks its reasoning.
-    @Test fun reasoningContentGoesBackWithItsToolCalls() = runBlocking {
-        server.enqueue(
-            sse(
-                """{"choices":[{"delta":{"reasoning_content":"Look for "}}]}""",
-                """{"choices":[{"delta":{"reasoning_content":"the button."}}]}""",
-                """{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"k1","function":{"name":"tap","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}""",
-            ),
-        )
-        val c = client("kimi-test")
-        val call = c.next("i", listOf(InputItem.UserText("go")), listOf(tool)) {}.calls.single()
-        server.takeRequest()
-        server.enqueue(sse("""{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"""))
-        c.next("i", listOf(InputItem.UserText("go"), call, InputItem.FunctionOutput("k1", "OK")), listOf(tool)) {}
-        val assistant = bodyOf(server.takeRequest())["messages"]!!.jsonArray[2].jsonObject
-        assertEquals("Look for the button.", assistant["reasoning_content"]!!.jsonPrimitive.content)
-    }
-
-    @Test fun aProviderWithoutReasoningContentGetsNone() = runBlocking {
-        server.enqueue(sse("""{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"p1","function":{"name":"tap","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"""))
-        val c = client()
-        val call = c.next("i", listOf(InputItem.UserText("go")), listOf(tool)) {}.calls.single()
-        server.takeRequest()
-        server.enqueue(sse("""{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"""))
-        c.next("i", listOf(InputItem.UserText("go"), call, InputItem.FunctionOutput("p1", "OK")), listOf(tool)) {}
-        assertFalse(bodyOf(server.takeRequest())["messages"]!!.jsonArray[2].jsonObject.containsKey("reasoning_content"))
-    }
-
-    // CLOVA Studio takes no stream_options, and SambaNova answers 400 to a parameter it does not know.
-    @Test fun aServerThatRejectsStreamOptionsIsAskedAgainWithoutThem() = runBlocking {
-        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"Unsupported parameter: 'stream_options'"}}"""))
-        server.enqueue(sse("""{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"""))
-        server.enqueue(sse("""{"choices":[{"delta":{"content":"again"},"finish_reason":"stop"}]}"""))
-        val c = client("no-usage-model")
-        assertEquals("ok", c.next("i", listOf(InputItem.UserText("go")), emptyList()) {}.text)
-        assertTrue(bodyOf(server.takeRequest()).containsKey("stream_options"))
-        assertFalse(bodyOf(server.takeRequest()).containsKey("stream_options"))
-        // The server is remembered: the next request leaves them out from the start.
-        assertEquals("again", c.next("i", listOf(InputItem.UserText("go")), emptyList()) {}.text)
-        assertFalse(bodyOf(server.takeRequest()).containsKey("stream_options"))
-    }
-
-    @Test fun aRefusalThatNamesBothDropsBoth() = runBlocking {
-        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"Unknown fields: stream_options, reasoning_effort"}}"""))
-        server.enqueue(sse("""{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"""))
-        assertEquals("ok", client("strict-model").next("i", listOf(InputItem.UserText("go")), emptyList()) {}.text)
-        server.takeRequest()
-        val retried = bodyOf(server.takeRequest())
-        assertFalse(retried.containsKey("stream_options"))
-        assertFalse(retried.containsKey("reasoning_effort"))
-    }
-
     @Test fun aBadRequestForAnotherReasonIsNotRetried() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"messages: too long"}}"""))
         try {
@@ -225,14 +154,14 @@ class ChatCompletionsClientTest {
         assertFalse(bodyOf(server.takeRequest()).containsKey("reasoning_effort"))
     }
 
-    @Test fun anOllamaModelThatDoesNotSupportThinkingIsAskedAgainWithoutReasoningEffort() = runBlocking {
+    @Test fun aModelThatDoesNotSupportThinkingIsAskedAgainWithoutReasoningEffort() = runBlocking {
         server.enqueue(
             MockResponse().setResponseCode(400)
-                .setBody("""{"error":{"message":"\"qwen3-coder\" does not support thinking"}}"""),
+                .setBody("""{"error":{"message":"This model does not support thinking"}}"""),
         )
         server.enqueue(sse("""{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"""))
 
-        val turn = client("qwen3-coder-no-thinking-test")
+        val turn = client("no-thinking-model")
             .next("i", listOf(InputItem.UserText("go")), emptyList()) {}
 
         assertEquals("ok", turn.text)
@@ -251,7 +180,7 @@ class ChatCompletionsClientTest {
         }
     }
 
-    // #45: the provider's own reason tells a rejected key from a missing one, and never repeats the key.
+    // #45: the provider's own reason is shown, and never repeats the key.
 
     @Test fun aRejectedKeyShowsTheProvidersReasonWithoutTheKey() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":{"message":"Key test-key is disabled"}}"""))
@@ -261,20 +190,6 @@ class ChatCompletionsClientTest {
         } catch (e: ModelException) {
             assertEquals(403, e.status)
             assertEquals("check the key (HTTP 403: Key *** is disabled)", e.message)
-        }
-    }
-
-    @Test fun aMissingKeyIsNamedAndSendsNoHeader() = runBlocking {
-        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":"No auth credentials found"}"""))
-        try {
-            ChatCompletionsClient(endpoint(), " ", ModelOptions("m", fast = false, effort = "low"), http)
-                .next("i", listOf(InputItem.UserText("go")), emptyList()) {}
-            fail("expected ModelException")
-        } catch (e: ModelException) {
-            assertEquals(401, e.status)
-            assertTrue(e.message, e.message!!.startsWith("check the key (HTTP 401, "))
-            assertTrue(e.message, e.message!!.contains("No auth credentials found"))
-            assertNull(server.takeRequest().getHeader("Authorization"))
         }
     }
 
@@ -289,8 +204,8 @@ class ChatCompletionsClientTest {
     }
 
     @Test fun listsModelsWithoutThePrefix() {
-        server.enqueue(MockResponse().setBody("""{"data":[{"id":"models/gemini-x"},{"id":"grok-y"}]}"""))
-        assertEquals(listOf("gemini-x", "grok-y"), ChatCompletionsClient.listModels(endpoint(), "test-key", http))
+        server.enqueue(MockResponse().setBody("""{"data":[{"id":"models/gemini-x"},{"id":"gemini-y"}]}"""))
+        assertEquals(listOf("gemini-x", "gemini-y"), ChatCompletionsClient.listModels(endpoint(), "test-key", http))
         assertEquals("/v1/models", server.takeRequest().path)
     }
 

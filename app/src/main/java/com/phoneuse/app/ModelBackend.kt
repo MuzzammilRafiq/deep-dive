@@ -1,9 +1,7 @@
 package com.phoneuse.app
 
-import com.phoneuse.auth.ApiKeyAuth
 import com.phoneuse.auth.SettingsPlanStore
 import com.phoneuse.model.ChatCompletionsClient
-import com.phoneuse.model.ClaudeClient
 import com.phoneuse.model.ModelAuth
 import com.phoneuse.model.ModelClient
 import com.phoneuse.model.ModelOptions
@@ -21,26 +19,23 @@ sealed interface ModelBackend {
     /** The quick model for side calls (helper, suggestions, briefs); null = this provider has none, use the chosen one. */
     val lightModel: String?
 
+    /** The ChatGPT plan, through the Responses API. */
     class OpenAi(
-        override val mode: AuthMode,
         val auth: ModelAuth,
-        override val lightModel: String? = ModelProviders.lightModel(mode),
+        override val lightModel: String? = ModelProviders.lightModel(AuthMode.CHATGPT),
     ) : ModelBackend {
+        override val mode get() = AuthMode.CHATGPT
+
         override fun client(options: ModelOptions, http: OkHttpClient): ModelClient =
             OpenAiResponsesClient(auth, options, http)
     }
 
-    class Claude(private val apiKey: String, override val lightModel: String? = ModelProviders.lightModel(AuthMode.CLAUDE)) : ModelBackend {
-        override val mode get() = AuthMode.CLAUDE
-
-        // Fast mode is OpenAI's priority tier.
-        override fun client(options: ModelOptions, http: OkHttpClient): ModelClient =
-            ClaudeClient(ClaudeClient.sdkClient(apiKey), options.copy(fast = false))
-    }
-
-    class Chat(override val mode: AuthMode, private val endpoint: ChatCompletionsClient.Endpoint, private val apiKey: String) : ModelBackend {
+    /** Gemini, through its Chat Completions endpoint. */
+    class Chat(private val endpoint: ChatCompletionsClient.Endpoint, private val apiKey: String) : ModelBackend {
+        override val mode get() = AuthMode.GEMINI
         override val lightModel: String? get() = null
 
+        // Fast mode and hosted web search are OpenAI's.
         override fun client(options: ModelOptions, http: OkHttpClient): ModelClient =
             ChatCompletionsClient(endpoint, apiKey, options.copy(fast = false, webSearch = false), http)
     }
@@ -51,14 +46,8 @@ sealed interface ModelBackend {
  * [planAuth] is the caller's one plan sign-in.
  */
 internal suspend fun SettingsStore.chosenBackend(planAuth: ModelAuth): ModelBackend? = when (val mode = authMode.first()) {
-    AuthMode.CHATGPT -> if (SettingsPlanStore(this).load() != null) ModelBackend.OpenAi(mode, planAuth, lightModel.first()) else null
-    AuthMode.API_KEY -> apiKey.first().takeIf { it.isNotBlank() }?.let { ModelBackend.OpenAi(mode, ApiKeyAuth(it), lightModel.first()) }
-    AuthMode.CLAUDE -> providerKey(mode).first().takeIf { it.isNotBlank() }?.let { ModelBackend.Claude(it, lightModel.first()) }
-    AuthMode.GROK, AuthMode.GEMINI -> providerKey(mode).first().takeIf { it.isNotBlank() }?.let { key ->
-        ModelBackend.Chat(mode, ModelProviders.endpoint(mode)!!, key)
-    }
-    // A local server may take no key; a server and a model are what it needs.
-    AuthMode.COMPATIBLE -> compatibleCredentials().takeIf { it.first.isNotBlank() && model.first().isNotBlank() }?.let { (base, key) ->
-        ModelBackend.Chat(mode, ModelProviders.compatibleEndpoint(base), key)
+    AuthMode.CHATGPT -> if (SettingsPlanStore(this).load() != null) ModelBackend.OpenAi(planAuth, lightModel.first()) else null
+    AuthMode.GEMINI -> providerKey(mode).first().takeIf { it.isNotBlank() }?.let { key ->
+        ModelBackend.Chat(ModelProviders.endpoint(mode)!!, key)
     }
 }

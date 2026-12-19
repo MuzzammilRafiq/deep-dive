@@ -7,7 +7,6 @@ import com.phoneuse.model.Citation
 import com.phoneuse.model.WebSearchCall
 import com.phoneuse.model.citationUrlKey
 import com.phoneuse.model.withTitleFrom
-import com.phoneuse.model.withUniqueUrls
 
 /** Collected by one run's event consumer. A retry discards only the current model turn's searches. */
 internal class RunWebSearch {
@@ -29,18 +28,7 @@ internal class RunWebSearch {
         if (index < 0) current += call else current[index] = current[index].updatedBy(call)
     }
 
-    fun completed(
-        searches: List<WebSearchCall>,
-        citations: List<Citation>,
-        deferredSearchResults: Map<String, List<Citation>> = emptyMap(),
-    ) {
-        for ((id, pages) in deferredSearchResults) {
-            val index = previous.indexOfLast { it.id == id && it.isSearch }
-            if (index >= 0) {
-                val call = previous[index]
-                previous[index] = call.copy(sources = (call.sources + pages).withUniqueUrls())
-            }
-        }
+    fun completed(searches: List<WebSearchCall>, citations: List<Citation>) {
         if (searches.isNotEmpty()) {
             // Completed items add result URLs to the streamed ones by ID and supply any the stream missed.
             // An ID-less call is counted once, from the completed output; matching by query would conflate repeats.
