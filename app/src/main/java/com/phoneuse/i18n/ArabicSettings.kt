@@ -1,0 +1,31 @@
+package com.phoneuse.i18n
+
+/** Arabic text for the settings choices (ui/settings/SettingsChoices.kt) and a few permission-card labels. */
+internal val arabicSettings: Map<String, String> = mapOf(
+    "Settings" to "الإعدادات",
+    "Back" to "رجوع",
+    "Today" to "اليوم",
+    "Cancel" to "إلغاء",
+    "Save" to "حفظ",
+    "↑ Move panel up" to "↑ نقل اللوحة إلى الأعلى",
+    "↓ Move panel down" to "↓ نقل اللوحة إلى الأسفل",
+    "30 days" to "30 يوماً",
+    "90 days" to "90 يوماً",
+    "1 year" to "سنة واحدة",
+    "Forever" to "دائماً",
+    "Ideas for this screen" to "أفكار لهذه الشاشة",
+    "Talk right away" to "التحدث فوراً",
+    "Fast" to "سريع",
+    "Normal" to "عادي",
+    "Slow" to "بطيء",
+    "Default" to "الافتراضي",
+    "Large" to "كبير",
+    "Largest" to "الأكبر",
+    "Chat + result side by side" to "المحادثة والنتيجة جنباً إلى جنب",
+    "Chat only" to "المحادثة فقط",
+    "Device language" to "لغة الجهاز",
+    "Everything" to "كل شيء",
+    "Text only" to "النص فقط",
+    "Off" to "إيقاف",
+    "Read notifications" to "قراءة الإشعارات",
+)

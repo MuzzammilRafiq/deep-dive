@@ -1,0 +1,26 @@
+version: 2
+
+updates:
+  # Libraries and Gradle plugins, read from gradle/libs.versions.toml.
+  - package-ecosystem: gradle
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # One pull request for the small updates; a major version gets its own.
+      minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      # Compose 1.13 (BOM 2026.11) needs compileSdk 37.1. Remove this when compileSdk moves to 37.1.
+      - dependency-name: androidx.compose:compose-bom
+        versions: [">=2026.11.0"]
+
+  # The actions the workflows pin by commit.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
