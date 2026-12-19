@@ -880,7 +880,7 @@ class AgentLoop(
             fun point(suffix: String) = "(${number("x$suffix")},${number("y$suffix")})"
             val detail = when (call.name) {
                 "scroll" -> listOfNotNull(number("index")?.let { "[$it]" }, (args["direction"] as? JsonPrimitive)?.content).joinToString(" ")
-                "swipe", "two_finger_swipe" -> "${point("1")} → ${point("2")}"
+                "swipe", "drag", "two_finger_swipe" -> "${point("1")} → ${point("2")}"
                 "pinch" -> "${point("")} ${(args["zoom"] as? JsonPrimitive)?.content}"
                 "rotate" -> "${point("")} ${(args["direction"] as? JsonPrimitive)?.content} ${number("degrees")}° ${number("spread") ?: ""}".trim()
                 "tap", "long_press" -> if (number("index") == null && number("x") != null) point("") else null
@@ -943,7 +943,7 @@ class AgentLoop(
         val QUIET_TOOLS = setOf("finish", "show_card", "remember", "forget", "delegate", PlanModule.NAME, StepNoteModule.NAME)
 
         /** Actions that make up an app tip: the ones that change the screen. */
-        val TIP_ACTIONS = setOf("tap", "long_press", "type_text", "scroll", "swipe", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "batch")
+        val TIP_ACTIONS = setOf("tap", "long_press", "type_text", "scroll", "swipe", "drag", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "batch")
 
         /**
          * Steps the loop check covers: single phone actions. A batch's description says too little to tell two
@@ -972,7 +972,7 @@ class AgentLoop(
 
         val VERBS: Map<String, Pair<String, String>> = mapOf(
             "tap" to ("Tap" to "탭"), "long_press" to ("Long press" to "길게 누르기"), "type_text" to ("Type" to "입력"),
-            "scroll" to ("Scroll" to "스크롤"), "swipe" to ("Swipe" to "스와이프"), "pinch" to ("Zoom" to "확대/축소"),
+            "scroll" to ("Scroll" to "스크롤"), "swipe" to ("Swipe" to "스와이프"), "drag" to ("Drag" to "드래그"), "pinch" to ("Zoom" to "확대/축소"),
             "rotate" to ("Rotate" to "회전"), "two_finger_swipe" to ("Two-finger swipe" to "두 손가락 스와이프"), "press_key" to ("Key" to "키"),
             "open_app" to ("Open app" to "앱 열기"), "open_uri" to ("Open link" to "링크 열기"),
             "list_apps" to ("App list" to "앱 목록"), "screenshot" to ("Screenshot" to "스크린샷"), "wait" to ("Wait" to "대기"),

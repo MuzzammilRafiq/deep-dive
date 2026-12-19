@@ -234,6 +234,9 @@ internal object LiveDeviceController : DeviceController, VisualOnlyCapture, Scre
     override fun planSwipe(x1: Int, y1: Int, x2: Int, y2: Int) = device().planSwipe(x1, y1, x2, y2)
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean =
         readyToAct().swipe(x1, y1, x2, y2, durationMs)
+    override fun planDrag(x1: Int, y1: Int, x2: Int, y2: Int) = device().planDrag(x1, y1, x2, y2)
+    override suspend fun drag(x1: Int, y1: Int, x2: Int, y2: Int, holdMs: Long, durationMs: Long): Boolean =
+        readyToAct().drag(x1, y1, x2, y2, holdMs, durationMs)
     override suspend fun pinch(x: Int, y: Int, zoomIn: Boolean, durationMs: Long): Boolean =
         readyToAct().pinch(x, y, zoomIn, durationMs)
     override fun planRotate(x: Int, y: Int, degrees: Int, spreadPx: Int?) = device().planRotate(x, y, degrees, spreadPx)

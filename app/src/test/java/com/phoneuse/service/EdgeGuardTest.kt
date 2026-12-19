@@ -35,6 +35,13 @@ class EdgeGuardTest {
         assertEquals(Stroke(540, 120, 540, 1120), keep(Stroke(540, 20, 540, 1020)))
     }
 
+    @Test fun keepStartOffClampsDragStartWithoutOvershootingDestination() {
+        val clamped = EdgeGuard.keepStartOff(Stroke(10, 700, 880, 700), width = 1080, height = 2400, side = 100, top = 120, bottom = 150)
+        assertEquals(Stroke(100, 700, 880, 700), clamped)
+        val backToStart = EdgeGuard.keepStartOff(Stroke(880, 700, 15, 700), width = 1080, height = 2400, side = 100, top = 120, bottom = 150)
+        assertEquals(Stroke(880, 700, 15, 700), backToStart)
+    }
+
     private fun pinch(x: Int, y: Int, zoomIn: Boolean) =
         EdgeGuard.pinch(x, y, zoomIn, width = 1080, height = 2400, side = 100, top = 120, bottom = 150)
 

@@ -22,8 +22,8 @@ android {
         // S24 Ultra debug builds target API 34+ (Android 14+) and arm64-v8a / English only for faster D8 & packaging.
         minSdk = if (isReleaseBuild) 30 else 34
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.0.12-opt4"
+        versionCode = 13
+        versionName = "0.0.13-drag"
 
         if (!isReleaseBuild) {
             ndk {

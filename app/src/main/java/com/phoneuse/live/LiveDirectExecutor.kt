@@ -23,8 +23,11 @@ import com.phoneuse.app.SettingsStore
 import com.phoneuse.model.InputItem
 import com.phoneuse.overlay.koreanName
 import com.phoneuse.risk.RiskCategory
+import com.phoneuse.risk.RiskGuard
 import com.phoneuse.screen.CompressedScreen
+import com.phoneuse.screen.TreeCompressor
 import com.phoneuse.screen.UiNode
+import kotlin.math.roundToInt
 import com.phoneuse.service.PhoneUseAccessibilityService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -680,7 +683,7 @@ internal suspend fun executeDirect(
         return if (earlier == null || sameEntry(index, earlier, seen)) executor.execute(call, seen)
         else stopped("the list was renumbered while you chose")
     }
-    if (point == null || spots.restless(seen)) return executor.execute(call, seen)
+    if (point == null || spots.restless(seen) || isUnriskySeekControlAt(seen, point)) return executor.execute(call, seen)
     val check = executor.checkVisualNow()
     val fresh = check.screen
     return when {
@@ -691,7 +694,25 @@ internal suspend fun executeDirect(
     }
 }
 
-private val STEPS_ON_A_SCREEN = setOf("tap", "long_press", "type_text", "scroll", "swipe", "press_key", "batch")
+private val STEPS_ON_A_SCREEN = setOf("tap", "long_press", "type_text", "scroll", "swipe", "drag", "press_key", "batch")
+
+/**
+ * A SeekBar/Slider is a real accessibility widget verified on the live tree by ToolExecutor.sameContact,
+ * so video frames moving behind a translucent seek bar should not trigger a false "picture changed" stop.
+ */
+private fun isUnriskySeekControlAt(screen: CompressedScreen, point: Pair<Float, Float>): Boolean {
+    if (screen.displayWidth <= 0 || screen.displayHeight <= 0) return false
+    if (point.first !in 0f..1f || point.second !in 0f..1f) return false
+    if (RiskGuard.isPayPackage(screen.packageName)) return false
+    val px = screen.coordinates.x((point.first * 1000f).roundToInt())
+    val py = screen.coordinates.y((point.second * 1000f).roundToInt())
+    val hit = screen.elements.entries
+        .filter { (_, n) -> (n.uncovered ?: n.bounds).containsPoint(px, py) }
+        .minByOrNull { (_, n) -> (n.bounds.right - n.bounds.left).toLong() * (n.bounds.bottom - n.bounds.top) }
+        ?: return false
+    if (!TreeCompressor.isSeekControl(hit.value)) return false
+    return RiskGuard.match(screen.fullLabels[hit.key], screen.packageName) == null
+}
 
 /**
  * The app whose picture moves by itself under the points Gemini picks (a game, a map following the user). The first
@@ -867,7 +888,7 @@ internal fun toExecutorCall(call: LiveToolCall): InputItem.FunctionCall? {
             }
             "batch" to batchArgs
         }
-        "tap", "long_press", "type_text", "scroll", "swipe", "open_app" -> call.name to call.args
+        "tap", "long_press", "type_text", "scroll", "swipe", "drag", "open_app" -> call.name to call.args
         else -> return null
     }
     return InputItem.FunctionCall(call.id, name, args.toString())
@@ -884,6 +905,7 @@ internal fun describe(call: LiveToolCall): String {
         "tap_and_type" -> "Tapping and typing"
         "scroll" -> "Scrolling ${arg("direction")}".trim()
         "swipe" -> "Swiping"
+        "drag" -> "Dragging"
         "press_back" -> "Going back"
         "press_home" -> "Going to the home screen"
         "open_app" -> "Opening ${clip(arg("name"), 40)}".trim()

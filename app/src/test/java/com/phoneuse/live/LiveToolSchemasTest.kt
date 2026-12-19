@@ -44,7 +44,7 @@ class LiveToolSchemasTest {
         val tools = directToolDeclarations()
         assertEquals(
             listOf(
-                "get_screen", "tap", "long_press", "type_text", "tap_and_type", "scroll", "swipe", "press_back", "press_home", "open_app", "list_apps", "wait",
+                "get_screen", "tap", "long_press", "type_text", "tap_and_type", "scroll", "swipe", "drag", "press_back", "press_home", "open_app", "list_apps", "wait",
             ),
             tools.map { it.name },
         )
@@ -56,6 +56,8 @@ class LiveToolSchemasTest {
         assertEquals(setOf("index", "x", "y", "text", "submit", "risk"), tools.named("tap_and_type").properties)
         assertEquals(listOf("direction"), tools.named("scroll").required)
         assertEquals(listOf("x1", "y1", "x2", "y2"), tools.named("swipe").required)
+        assertEquals(listOf("x1", "y1", "x2", "y2"), tools.named("drag").required)
+        assertEquals(setOf("x1", "y1", "x2", "y2", "hold_ms", "duration_ms", "risk"), tools.named("drag").properties)
         assertEquals(listOf("name"), tools.named("open_app").required)
         assertTrue(tools.all { it.parametersSchema.getValue("type").jsonPrimitive.content == "object" && !it.nonBlocking })
         assertTrue("too long for Live", tools.sumOf { it.description.length + it.parametersSchema.toString().length } < 5_000)

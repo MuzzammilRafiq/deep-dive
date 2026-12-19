@@ -72,6 +72,19 @@ class FakeDeviceController(snapshots: List<ScreenSnapshot> = emptyList()) : Devi
         return !failAll
     }
 
+    override fun planDrag(x1: Int, y1: Int, x2: Int, y2: Int): SwipePath {
+        val s = EdgeGuard.keepStartOff(
+            EdgeGuard.Stroke(x1, y1, x2, y2),
+            gestureEdges.width, gestureEdges.height, gestureEdges.side, gestureEdges.top, gestureEdges.bottom,
+        )
+        return SwipePath(s.x1, s.y1, s.x2, s.y2)
+    }
+
+    override suspend fun drag(x1: Int, y1: Int, x2: Int, y2: Int, holdMs: Long, durationMs: Long): Boolean {
+        record("drag($x1,$y1,$x2,$y2,$holdMs,$durationMs)")
+        return !failAll
+    }
+
     override suspend fun pinch(x: Int, y: Int, zoomIn: Boolean, durationMs: Long): Boolean {
         record("pinch($x,$y,${if (zoomIn) "in" else "out"})")
         return true

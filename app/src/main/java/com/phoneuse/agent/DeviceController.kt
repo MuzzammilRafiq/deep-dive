@@ -71,6 +71,16 @@ interface DeviceController {
     fun planSwipe(x1: Int, y1: Int, x2: Int, y2: Int) = SwipePath(x1, y1, x2, y2)
     suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long = 300): Boolean
 
+    /** The actual drag path after keeping the start off system edge strips while preserving the destination. */
+    fun planDrag(x1: Int, y1: Int, x2: Int, y2: Int) = planSwipe(x1, y1, x2, y2)
+
+    /**
+     * Press at ([x1], [y1]), hold for [holdMs] without lifting, drag smoothly to ([x2], [y2]) over [durationMs],
+     * pause briefly so release velocity is zero, and lift. Used for seek bars, sliders, and drag-and-drop.
+     */
+    suspend fun drag(x1: Int, y1: Int, x2: Int, y2: Int, holdMs: Long = 200, durationMs: Long = 450): Boolean =
+        swipe(x1, y1, x2, y2, durationMs)
+
     /** Two fingers around (x, y): spreading apart when [zoomIn] (a map or photo grows), closing in otherwise. */
     suspend fun pinch(x: Int, y: Int, zoomIn: Boolean, durationMs: Long = 400): Boolean = false
     /** Fit both contacts on the live display before their actual starting points are checked. */

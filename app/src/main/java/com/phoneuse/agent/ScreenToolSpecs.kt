@@ -24,7 +24,7 @@ private val batchActions = buildJsonObject {
     put("type", "array")
     put(
         "description",
-        "Steps run in order. Coordinates use 0..1000 per axis. Allowed tools: tap, long_press, type_text, scroll, swipe, pinch, rotate, two_finger_swipe, press_key, " +
+        "Steps run in order. Coordinates use 0..1000 per axis. Allowed tools: tap, long_press, type_text, scroll, swipe, drag, pinch, rotate, two_finger_swipe, press_key, " +
             "open_app, open_uri, wait. Use rotate or two_finger_swipe only as the first step, with coordinates and no args.target. " +
             "A step that names an element uses args.index (on the screen you saw) or " +
             "args.target, the element's visible label (button text, tab name, field hint). target works on screens " +
@@ -91,6 +91,20 @@ internal object ScreenToolSpecs {
                     "x1" to coordX, "y1" to coordY,
                     "x2" to coordX, "y2" to coordY,
                     "duration_ms" to prop("integer", "Swipe duration in milliseconds (default 300)."),
+                ) + RiskJudge.PROPS,
+            ),
+        ),
+        ToolSpec(
+            "drag",
+            "Press, hold, and drag from (x1, y1) to (x2, y2), then release without flinging. Use for video timelines, " +
+                "seek bars, sliders, and dragging items.",
+            schema(
+                required = listOf("x1", "y1", "x2", "y2"),
+                props = mapOf(
+                    "x1" to coordX, "y1" to coordY,
+                    "x2" to coordX, "y2" to coordY,
+                    "hold_ms" to prop("integer", "Milliseconds to hold before dragging (default 200; use 600 for long-press drag-and-drop)."),
+                    "duration_ms" to prop("integer", "Drag movement duration in milliseconds (default 450)."),
                 ) + RiskJudge.PROPS,
             ),
         ),

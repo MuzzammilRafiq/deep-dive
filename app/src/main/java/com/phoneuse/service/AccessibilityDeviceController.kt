@@ -668,6 +668,29 @@ class AccessibilityDeviceController(
         }
     }
 
+    override fun planDrag(x1: Int, y1: Int, x2: Int, y2: Int): SwipePath {
+        val stroke = keepStartOffEdges(service(), EdgeGuard.Stroke(x1, y1, x2, y2))
+        return SwipePath(stroke.x1, stroke.y1, stroke.x2, stroke.y2)
+    }
+
+    override suspend fun drag(x1: Int, y1: Int, x2: Int, y2: Int, holdMs: Long, durationMs: Long): Boolean {
+        val g = keepStartOffEdges(service(), EdgeGuard.Stroke(x1, y1, x2, y2))
+        val hold = holdMs.coerceIn(0L, MAX_DRAG_HOLD_MS)
+        val move = durationMs.coerceIn(MIN_GESTURE_MS, MAX_GESTURE_MS)
+        val asked = if (g == EdgeGuard.Stroke(x1, y1, x2, y2)) "" else ", start moved off the edge from ($x1, $y1)"
+        return logged(
+            { "drag (${g.x1}, ${g.y1}) → (${g.x2}, ${g.y2}) hold $hold ms + $move ms$asked" },
+            { mark(g.x1, g.y1, g.x2, g.y2) },
+        ) {
+            mutatingAction {
+                overlay?.showTouch(g.x1, g.y1, g.x2, g.y2)
+                passThrough(listOf(g.x1 to g.y1, g.x2 to g.y2)) {
+                    dispatchDrag(g.x1, g.y1, g.x2, g.y2, hold, move)
+                }
+            }
+        }
+    }
+
     override suspend fun pinch(x: Int, y: Int, zoomIn: Boolean, durationMs: Long): Boolean {
         val e = edges(service())
         val (a, b) = EdgeGuard.pinch(x, y, zoomIn, e.width, e.height, e.side, e.top, e.bottom)
@@ -742,26 +765,127 @@ class AccessibilityDeviceController(
         return EdgeGuard.keepOff(stroke, e.width, e.height, e.side, e.top, e.bottom)
     }
 
+    private fun keepStartOffEdges(s: PhoneUseAccessibilityService, stroke: EdgeGuard.Stroke): EdgeGuard.Stroke {
+        val e = edges(s)
+        return EdgeGuard.keepStartOff(stroke, e.width, e.height, e.side, e.top, e.bottom)
+    }
+
     private fun path(s: EdgeGuard.Stroke) = Path().apply {
         moveTo(s.x1.toFloat(), s.y1.toFloat())
         lineTo(s.x2.toFloat(), s.y2.toFloat())
     }
 
+    private fun pointPath(x: Int, y: Int) = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+
+    private fun linePath(x1: Int, y1: Int, x2: Int, y2: Int) = Path().apply {
+        moveTo(x1.toFloat(), y1.toFloat())
+        lineTo(x2.toFloat(), y2.toFloat())
+    }
+
     private fun point(x: Int, y: Int, ms: Long): GestureDescription {
-        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        val path = pointPath(x, y)
         return GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, ms.coerceIn(MIN_GESTURE_MS, MAX_GESTURE_MS)))
             .build()
     }
 
     private fun line(x1: Int, y1: Int, x2: Int, y2: Int, ms: Long): GestureDescription {
-        val path = Path().apply {
-            moveTo(x1.toFloat(), y1.toFloat())
-            lineTo(x2.toFloat(), y2.toFloat())
-        }
+        val path = linePath(x1, y1, x2, y2)
         return GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, ms.coerceIn(MIN_GESTURE_MS, MAX_GESTURE_MS)))
             .build()
+    }
+
+    private class DragSegment(val path: Path, val durationMs: Long, val endX: Int, val endY: Int)
+
+    /**
+     * Dispatches a single continuous finger gesture: optional stationary hold at (x1, y1), smooth drag to (x2, y2),
+     * and a brief settle pause at (x2, y2) so release velocity is zero (no accidental fling on sliders/seekbars).
+     */
+    private suspend fun dispatchDrag(x1: Int, y1: Int, x2: Int, y2: Int, holdMs: Long, moveMs: Long): Boolean {
+        val s = service()
+        if (x1 == x2 && y1 == y2) {
+            val total = (holdMs + moveMs).coerceIn(MIN_GESTURE_MS, MAX_GESTURE_MS)
+            return dispatch(point(x1, y1, total), total)
+        }
+        val segments = buildList {
+            if (holdMs > 0L) add(DragSegment(pointPath(x1, y1), holdMs, x1, y1))
+            add(DragSegment(linePath(x1, y1, x2, y2), moveMs, x2, y2))
+            add(DragSegment(pointPath(x2, y2), DRAG_SETTLE_MS, x2, y2))
+        }
+        val limit = segments.sumOf { it.durationMs } + GESTURE_SLACK_MS
+        return withTimeoutOrNull(limit) { dispatchStrokeChain(s, segments) }
+            ?: refused { "Android never said how the drag ended ($limit ms)" }
+    }
+
+    private suspend fun dispatchStrokeChain(s: PhoneUseAccessibilityService, segments: List<DragSegment>): Boolean {
+        return suspendCancellableCoroutine { cont ->
+            val cancelled = AtomicBoolean(false)
+            cont.invokeOnCancellation { cancelled.set(true) }
+
+            fun releaseHeld(stroke: GestureDescription.StrokeDescription, x: Int, y: Int) {
+                try {
+                    val lift = stroke.continueStroke(pointPath(x, y), 0L, MIN_GESTURE_MS, false)
+                    s.dispatchGesture(GestureDescription.Builder().addStroke(lift).build(), null, GESTURE_HANDLER)
+                } catch (_: Throwable) {
+                }
+            }
+
+            fun send(index: Int, previous: GestureDescription.StrokeDescription?) {
+                val seg = segments[index]
+                val willContinue = index < segments.lastIndex
+                try {
+                    val stroke = if (previous == null) {
+                        GestureDescription.StrokeDescription(seg.path, 0L, seg.durationMs, willContinue)
+                    } else {
+                        previous.continueStroke(seg.path, 0L, seg.durationMs, willContinue)
+                    }
+                    val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                    val accepted = s.dispatchGesture(
+                        gesture,
+                        object : AccessibilityService.GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                if (!willContinue) {
+                                    if (cont.isActive) cont.resume(true)
+                                    return
+                                }
+                                if (cancelled.get() || !cont.isActive) {
+                                    releaseHeld(stroke, seg.endX, seg.endY)
+                                    return
+                                }
+                                send(index + 1, stroke)
+                            }
+
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                AppLog.w(TAG) { "Android cancelled the drag at step ${index + 1}/${segments.size} (a touch of the user's, or another gesture)" }
+                                if (cont.isActive) cont.resume(false)
+                            }
+                        },
+                        GESTURE_HANDLER,
+                    )
+                    if (!accepted) {
+                        AppLog.w(TAG) { "Android did not accept drag step ${index + 1}/${segments.size}" }
+                        if (cont.isActive) cont.resume(false)
+                    }
+                } catch (t: Throwable) {
+                    AppLog.w(TAG, t) { "drag step ${index + 1}/${segments.size} failed to dispatch" }
+                    if (previous != null) {
+                        val prevSeg = segments[index - 1]
+                        releaseHeld(previous, prevSeg.endX, prevSeg.endY)
+                    }
+                    if (cont.isActive) cont.resume(false)
+                }
+            }
+
+            // Serialize start and continuations on GESTURE_HANDLER so inter-segment gaps stay sub-millisecond.
+            if (!GESTURE_HANDLER.post {
+                    if (cancelled.get() || !cont.isActive) return@post
+                    send(0, null)
+                }
+            ) {
+                if (cont.isActive) cont.resume(false)
+            }
+        }
     }
 
     /**
@@ -1170,6 +1294,9 @@ class AccessibilityDeviceController(
         val EMPTY_BYTES = ByteArray(0)
         const val MIN_GESTURE_MS = 1L
         const val MAX_GESTURE_MS = 10_000L
+        const val MAX_DRAG_HOLD_MS = 5_000L
+        /** Brief pause at drag end so VelocityTracker sees zero release velocity instead of flinging past the target. */
+        const val DRAG_SETTLE_MS = 60L
         /** A swipe starting this close to an edge reads as 뒤로가기 / 알림창 / 홈 (Samsung's back strip can be wide). */
         const val EDGE_SIDE_DP = 40
         const val EDGE_TOP_DP = 48

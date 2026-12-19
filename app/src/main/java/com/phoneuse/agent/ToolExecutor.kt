@@ -594,15 +594,15 @@ class ToolExecutor(
                 val judgeAround = atPoint || initial.index?.let { before.fullLabels[it] }.isNullOrBlank()
                 val gate = allowed(tool, initial.index, before, args, if (judgeAround) initial.x to initial.y else null)
                 if (gate == Gate.DENIED) return null
-                if (atPoint && !sameContact(initial.x, initial.y, seen, before)) throw StaleTarget(before)
+                if (atPoint && !sameContact(initial.x, initial.y, seen, before, allowVolatile = true)) throw StaleTarget(before)
                 // A confirmation already re-read the screen. A change while the card was up precedes the tap.
                 val now = if (gate == Gate.PASSED) before else checkNotNull(lastRead).screen
                 val t = if (now === before) initial else {
                     val fresh = if (atPoint) {
                         checkDisplay(before, now)
-                        if (!sameContact(initial.x, initial.y, before, now)) throw StaleTarget(now)
+                        if (!sameContact(initial.x, initial.y, before, now, allowVolatile = false)) throw StaleTarget(now)
                         pointTarget(initial.x, initial.y, now)
-                    } else indexedTarget(checkNotNull(initial.index), before, now)
+                    } else indexedTarget(checkNotNull(initial.index), before, now, allowVolatile = false)
                     val oldNode = initial.index?.let { before.elements[it] }
                     val newNode = fresh.index?.let { now.elements[it] }
                     if (oldNode?.windowId != newNode?.windowId || oldNode?.path != newNode?.path ||
@@ -696,13 +696,41 @@ class ToolExecutor(
                 val now = liveScreen(live)
                 checkDisplay(seen, now)
                 val asTap = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()) < TAP_SLOP_PX
-                if (allowed(tool, pointTarget(x1, y1, now).index, now, args, x1 to y1, swipe = !asTap) == Gate.DENIED) return null
+                val gate = allowed(tool, pointTarget(x1, y1, now).index, now, args, x1 to y1, swipe = !asTap)
+                if (gate == Gate.DENIED) return null
                 val verified = checkNotNull(lastRead).screen
                 checkDisplay(now, verified)
                 if (device.planSwipe(startX, startY, endX, endY) != path ||
-                    !sameContact(x1, y1, seen, now) || !sameContact(x1, y1, now, verified)
+                    !sameContact(x1, y1, seen, now, allowVolatile = true) ||
+                    (gate != Gate.PASSED && !sameContact(x1, y1, now, verified, allowVolatile = false))
                 ) throw StaleTarget(verified)
                 if (!device.swipe(x1, y1, x2, y2, duration)) throw StepFail("$tool failed")
+                lastRead?.captureSucceeded = false
+            }
+            "drag" -> {
+                val seen = need(screenOrNull)
+                val holdMs = (args.int("hold_ms") ?: DEFAULT_DRAG_HOLD_MS).toLong()
+                if (holdMs !in 0L..MAX_DRAG_HOLD_MS) throw ArgException("hold_ms must be between 0 and $MAX_DRAG_HOLD_MS")
+                val duration = (args.int("duration_ms") ?: DEFAULT_DRAG_MS).toLong()
+                if (duration !in MIN_DRAG_MS..MAX_DRAG_MS) throw ArgException("duration_ms must be between $MIN_DRAG_MS and $MAX_DRAG_MS")
+                val (startX, startY) = position(args, seen, "1")
+                val (endX, endY) = position(args, seen, "2")
+                if (startX == endX && startY == endY) throw ArgException("drag start and end must differ")
+                val path = device.planDrag(startX, startY, endX, endY)
+                val (x1, y1, x2, y2) = path
+                val now = liveScreen(live)
+                checkDisplay(seen, now)
+                val asTap = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()) < TAP_SLOP_PX
+                val gate = allowed(tool, pointTarget(x1, y1, now).index, now, args, x1 to y1, swipe = !asTap)
+                if (gate == Gate.DENIED) return null
+                val verified = checkNotNull(lastRead).screen
+                checkDisplay(now, verified)
+                if (device.planDrag(startX, startY, endX, endY) != path ||
+                    !sameContact(x1, y1, seen, now, allowVolatile = true) ||
+                    (gate != Gate.PASSED && !sameContact(x1, y1, now, verified, allowVolatile = false))
+                ) throw StaleTarget(verified)
+                if (!device.drag(x1, y1, x2, y2, holdMs, duration)) throw StepFail("$tool failed")
+                lastRead?.captureSucceeded = false
             }
             "pinch" -> {
                 val seen = need(screenOrNull)
@@ -714,6 +742,7 @@ class ToolExecutor(
                 val (x, y) = position(args, seen)
                 checkDisplay(seen, liveScreen(live))
                 if (!device.pinch(x, y, zoomIn)) throw StepFail("$tool failed")
+                lastRead?.captureSucceeded = false
             }
             in TWO_FINGER_TOOLS -> return twoFingerStep(tool, args, need(screenOrNull), live, seenInterruptions ?: device.interruptions())
             "press_key" -> {
@@ -812,6 +841,7 @@ class ToolExecutor(
         }
         checkSession()
         if (!device.executeTwoFinger(plan, duration.toLong())) throw StepFail("$tool failed")
+        lastRead?.captureSucceeded = false
         return if (plan is TwoFingerGesture.Rotation) {
             val (left, right) = plan.starts.map { (x, y) -> seen.coordinates.model(x, y) }
             "OK — pivot ${seen.coordinates.model(plan.cx, plan.cy)}, finger starts $left and $right"
@@ -915,7 +945,7 @@ class ToolExecutor(
      */
     private fun liveTarget(args: JsonObject, seen: CompressedScreen, now: CompressedScreen): Target {
         val index = args.int("index")
-        if (index != null) return indexedTarget(index, seen, now)
+        if (index != null) return indexedTarget(index, seen, now, allowVolatile = true)
         checkDisplay(seen, now)
         val (x, y) = position(args, seen)
         return pointTarget(x, y, now)
@@ -934,33 +964,42 @@ class ToolExecutor(
             seen.displayHeight != now.displayHeight) throw StaleTarget(now)
     }
 
-    private fun indexedTarget(index: Int, seen: CompressedScreen, now: CompressedScreen): Target {
-        val live = liveIndex(index, seen, now)
+    private fun indexedTarget(index: Int, seen: CompressedScreen, now: CompressedScreen, allowVolatile: Boolean = false): Target {
+        val live = liveIndex(index, seen, now, allowVolatile = allowVolatile)
         val (x, y) = now.tapPoint(live)
         return Target(x, y, live)
     }
 
     /** The index on [now] of the element the model called [index] on [seen]; [StaleTarget] when it is gone. */
-    private fun liveIndex(index: Int, seen: CompressedScreen, now: CompressedScreen): Int {
+    private fun liveIndex(index: Int, seen: CompressedScreen, now: CompressedScreen, allowVolatile: Boolean = false): Int {
         element(index, seen)
-        return sameElement(index, seen, now) ?: throw StaleTarget(now, ActionFact.TargetMissing)
+        return sameElement(index, seen, now, allowVolatile = allowVolatile) ?: throw StaleTarget(now, ActionFact.TargetMissing)
     }
 
     /**
      * The index on [now] of element [index] of [seen]:
      * - the same app, class, label and bounds: at the same index, else the one such element;
+     * - else, when [allowVolatile] is set and the exact same control only ticked a time/progress digit (e.g. a
+     *   playing SeekBar), at the same index;
      * - else, when it only moved (a list scrolled a few pixels, a banner pushed it down): the same app, a non-blank
      *   class-and-label pair that is unique on both screens, the same width and height, and visible now.
      * Null otherwise (gone, blank label, duplicates, resized). The caller acts on the live element and the risk
      * gate judges that element, so a match never skips a confirmation.
      */
-    private fun sameElement(index: Int, seen: CompressedScreen, now: CompressedScreen): Int? {
+    private fun sameElement(index: Int, seen: CompressedScreen, now: CompressedScreen, allowVolatile: Boolean = false): Int? {
         val want = identity(index, seen) ?: return null
         if (identity(index, now) == want) {
             val old = seen.elements.getValue(index)
             val fresh = now.elements.getValue(index)
             if (old.viewId != null && fresh.viewId != old.viewId) return null
             return index
+        }
+        if (allowVolatile && seen.packageName == now.packageName) {
+            val old = seen.elements.getValue(index)
+            val fresh = now.elements[index]
+            if (fresh != null && volatileTickMatch(old, fresh, seen.fullLabels[index], now.fullLabels[index], seen.packageName)) {
+                return index
+            }
         }
         now.elements.keys.singleOrNull { identity(it, now) == want }?.let { return it }
 
@@ -987,16 +1026,54 @@ class ToolExecutor(
     private fun kind(index: Int, screen: CompressedScreen): Pair<String?, String?> =
         screen.elements[index]?.className to screen.fullLabels[index]
 
-    /** A replacement control can occupy exactly the same place and show the same label. */
-    private fun sameContact(x: Int, y: Int, before: CompressedScreen, fresh: CompressedScreen): Boolean {
+    /**
+     * A replacement control can occupy exactly the same place and show the same label. When [allowVolatile] is set
+     * (pre-confirmation only), a live playback SeekBar or timer whose exact same node only ticked a digit still matches.
+     */
+    private fun sameContact(x: Int, y: Int, before: CompressedScreen, fresh: CompressedScreen, allowVolatile: Boolean = false): Boolean {
         val was = pointTarget(x, y, before).index
         val now = pointTarget(x, y, fresh).index
         if (was == null || now == null) return was == now
         val oldNode = before.elements.getValue(was)
         val newNode = fresh.elements.getValue(now)
-        return oldNode.windowId == newNode.windowId && oldNode.path == newNode.path &&
-            oldNode.viewId == newNode.viewId && identity(was, before) == identity(now, fresh)
+        if (oldNode.windowId != newNode.windowId || oldNode.path != newNode.path || oldNode.viewId != newNode.viewId) return false
+        if (identity(was, before) == identity(now, fresh)) return true
+        return allowVolatile && before.packageName == fresh.packageName &&
+            volatileTickMatch(oldNode, newNode, before.fullLabels[was], fresh.fullLabels[now], before.packageName)
     }
+
+    /**
+     * True only when [oldNode] and [newNode] are the exact same non-risky SeekBar/Slider or time/playback control
+     * whose label changed solely by ticking digits (and singular/plural time units like "1 minute" vs "0 minutes").
+     * Never matches in pay apps, on currency amounts, or on any risk-matched label.
+     */
+    private fun volatileTickMatch(
+        oldNode: UiNode,
+        newNode: UiNode,
+        beforeLabel: String?,
+        afterLabel: String?,
+        packageName: String?,
+    ): Boolean {
+        if (beforeLabel.isNullOrBlank() || afterLabel.isNullOrBlank()) return false
+        if (oldNode.windowId != newNode.windowId || oldNode.path != newNode.path ||
+            oldNode.viewId != newNode.viewId || oldNode.className != newNode.className ||
+            oldNode.bounds != newNode.bounds || oldNode.enabled != newNode.enabled ||
+            oldNode.clickable != newNode.clickable || oldNode.checked != newNode.checked
+        ) return false
+        if (RiskGuard.isPayPackage(packageName)) return false
+        if (RiskGuard.match(beforeLabel, packageName) != null || RiskGuard.match(afterLabel, packageName) != null) return false
+        if (CURRENCY_MARKER.containsMatchIn(beforeLabel) || CURRENCY_MARKER.containsMatchIn(afterLabel)) return false
+        val isSeek = TreeCompressor.isSeekControl(oldNode)
+        if (!isSeek && !(TIME_LABEL_MARKER.containsMatchIn(beforeLabel) && TIME_LABEL_MARKER.containsMatchIn(afterLabel))) {
+            return false
+        }
+        val a = volatileTimeSkeleton(beforeLabel)
+        val b = volatileTimeSkeleton(afterLabel)
+        return a.isNotEmpty() && a == b
+    }
+
+    private fun volatileTimeSkeleton(label: String): String =
+        label.replace(TIME_UNIT_PLURAL, "$1").replace(DIGITS, "#")
 
     /** The smallest element containing (x, y), if any. */
     private fun pointTarget(x: Int, y: Int, screen: CompressedScreen): Target {
@@ -1136,6 +1213,13 @@ class ToolExecutor(
                 stepArgs.int("index")
                 stepArgs.num("x")
                 stepArgs.num("y")
+            } else if (stepTool == "drag") {
+                stepArgs.requireInt("x1")
+                stepArgs.requireInt("y1")
+                stepArgs.requireInt("x2")
+                stepArgs.requireInt("y2")
+                stepArgs.int("hold_ms")
+                stepArgs.int("duration_ms")
             }
         }
         val lines = ArrayList<String>()
@@ -1869,6 +1953,15 @@ class ToolExecutor(
         private val SEARCH_MARKERS = listOf("검색", "찾기", "search", "query", "url_bar", "location_bar", "omnibox")
         private const val MAX_WAIT_MS = 5000
         private const val DEFAULT_SWIPE_MS = 300
+        private const val DEFAULT_DRAG_HOLD_MS = 200
+        private const val MAX_DRAG_HOLD_MS = 5000L
+        private const val DEFAULT_DRAG_MS = 450
+        private const val MIN_DRAG_MS = 50L
+        private const val MAX_DRAG_MS = 5000L
+        private val CURRENCY_MARKER = Regex("""(?i)[$€£¥￥₩₹]|(?<![a-z])(?:usd|eur|gbp|krw|jpy|inr|cad|aud|chf|cny)(?![a-z])|원|円|元""")
+        private val TIME_LABEL_MARKER = Regex("""(?i)\d+\s*:\s*\d+|\d+\s*(?:hours?|hrs?|minutes?|mins?|seconds?|secs?|시간|분|초|時間|分|秒|小时|小時|分钟|分鐘|秒钟|秒鐘)""")
+        private val TIME_UNIT_PLURAL = Regex("""(?i)\b(hour|hr|minute|min|second|sec)s\b""")
+        private val DIGITS = Regex("""\d+""")
 
         /** Swipes shorter than this land as taps, and the risk gate judges them as taps. */
         private const val TAP_SLOP_PX = 24.0
@@ -1886,11 +1979,11 @@ class ToolExecutor(
         )
         private const val STALE = "the screen changed since you read it, so element numbers are stale; choose again on the screen below."
         private val TWO_FINGER_TOOLS = setOf("rotate", "two_finger_swipe")
-        private val COORDINATE_GESTURES = setOf("swipe", "pinch") + TWO_FINGER_TOOLS
+        private val COORDINATE_GESTURES = setOf("swipe", "drag", "pinch") + TWO_FINGER_TOOLS
         private val SCREEN_TOOLS = setOf("tap", "long_press", "type_text", "scroll", "batch") + COORDINATE_GESTURES
         /** Tools that act on or read the phone screen; their results carry deviceTool=true. */
         val DEVICE_TOOLS: Set<String> = setOf(
-            "tap", "long_press", "type_text", "scroll", "swipe", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "batch",
+            "tap", "long_press", "type_text", "scroll", "swipe", "drag", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "batch",
             "get_screen", "screenshot", "wait", "open_route", "run_route",
         )
         /** How long a batch step's target label may take to appear, and how often the screen is re-read. */
@@ -1930,7 +2023,7 @@ class ToolExecutor(
         private const val NO_CHANGE_HEAD = "%s (no visible change)"
 
         private val BATCH_TOOLS = setOf(
-            "tap", "long_press", "type_text", "scroll", "swipe", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "wait",
+            "tap", "long_press", "type_text", "scroll", "swipe", "drag", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "wait",
         )
     }
 }

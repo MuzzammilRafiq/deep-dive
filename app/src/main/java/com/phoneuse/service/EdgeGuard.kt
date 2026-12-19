@@ -59,6 +59,20 @@ internal object EdgeGuard {
     }
 
     /**
+     * Keeps a drag's start point off the system gesture strips while keeping the exact destination (x2, y2),
+     * so dragging a seek bar, slider, or item lands where requested instead of overshooting by the start clamp.
+     */
+    fun keepStartOff(s: Stroke, width: Int, height: Int, side: Int, top: Int, bottom: Int): Stroke {
+        val x1 = s.x1.coerceIn(side, maxOf(side, width - 1 - side))
+        val y1 = s.y1.coerceIn(top, maxOf(top, height - 1 - bottom))
+        return Stroke(
+            x1, y1,
+            s.x2.coerceIn(0, maxOf(0, width - 1)),
+            s.y2.coerceIn(0, maxOf(0, height - 1)),
+        )
+    }
+
+    /**
      * The two fingers of a pinch around (x, y), side by side: from close together to far apart when [zoomIn], the
      * other way otherwise. The center stays off the gesture strips, and moves inward so both fingers stay between the side strips.
      */

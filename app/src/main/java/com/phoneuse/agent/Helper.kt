@@ -146,7 +146,7 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
 
     companion object {
         /** Tools the helper may use: acting inside the current app, never leaving it or using data tools. */
-        val TOOLS = setOf("tap", "long_press", "type_text", "scroll", "swipe", "press_key", "wait", "batch", "get_screen")
+        val TOOLS = setOf("tap", "long_press", "type_text", "scroll", "swipe", "drag", "press_key", "wait", "batch", "get_screen")
 
         private val BATCHED_SCROLL = Regex("\"tool\"\\s*:\\s*\"(scroll|swipe)\"")
 

@@ -100,6 +100,15 @@ object TreeCompressor {
         if (n.selected) sb.append(" selected")
         if (n.password) sb.append(" password")
         val c = (n.uncovered ?: n.bounds).clippedTo(s.displayWidth, s.displayHeight)
+        if (n.enabled && isSeekControl(n)) {
+            val (x1, y1) = coordinates.model(c.left, c.top)
+            val (x2, y2) = coordinates.model(c.right, c.bottom)
+            if (c.right - c.left >= c.bottom - c.top) {
+                sb.append(" x=").append(x1).append("..").append(x2)
+            } else {
+                sb.append(" y=").append(y1).append("..").append(y2)
+            }
+        }
         val (x, y) = coordinates.model(c.centerX, c.centerY)
         sb.append(" (").append(x).append(',').append(y).append(')')
     }
@@ -250,6 +259,14 @@ object TreeCompressor {
     }
 
     private const val VOLATILE_LABEL = 16
+
+    /** A seek bar or slider whose track can be dragged horizontally or vertically. */
+    fun isSeekControl(n: UiNode): Boolean {
+        val c = n.className ?: return false
+        val dot = c.lastIndexOf('.')
+        val simple = if (dot >= 0) c.substring(dot + 1) else c
+        return simple.endsWith("SeekBar") || simple.endsWith("Slider")
+    }
 
     /** A view that draws continuously (a map, video or camera surface): what is inside it moves on its own. */
     fun isSurface(className: String?): Boolean {

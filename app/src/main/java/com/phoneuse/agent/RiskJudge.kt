@@ -31,7 +31,7 @@ object RiskJudge {
     private const val EFFECT_CHARS = 80
 
     /** Tools judged: those that touch or type into a control. Everything else carries no risk arguments. */
-    val JUDGED_TOOLS = setOf("tap", "long_press", "type_text", "swipe", "rotate", "two_finger_swipe")
+    val JUDGED_TOOLS = setOf("tap", "long_press", "type_text", "swipe", "drag", "rotate", "two_finger_swipe")
 
     /** Our own app: its controls are the user's own chat and cards, never judged. */
     const val OWN_PACKAGE = com.phoneuse.BuildConfig.APPLICATION_ID

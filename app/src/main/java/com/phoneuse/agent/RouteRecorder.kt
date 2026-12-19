@@ -135,7 +135,7 @@ class RouteRecorder {
     }
 
     private fun step(tool: String, args: JsonObject, legacySwipe: Boolean = false) = buildJsonObject {
-        if (tool == "swipe" && !legacySwipe) put("coordinates", JsonPrimitive("normalized"))
+        if ((tool == "swipe" || tool == "drag") && !legacySwipe) put("coordinates", JsonPrimitive("normalized"))
         put("tool", JsonPrimitive(tool))
         put("args", args)
     }
@@ -153,7 +153,7 @@ class RouteRecorder {
             "delegate", "run_route", "pinch", "rotate", "two_finger_swipe", "hand_to_user", "ask_user", "open_uri",
         )
 
-        private val RECORDED = setOf("tap", "long_press", "type_text", "scroll", "swipe", "press_key", "open_app")
+        private val RECORDED = setOf("tap", "long_press", "type_text", "scroll", "swipe", "drag", "press_key", "open_app")
         private val NAMED_TOOLS = setOf("tap", "long_press", "type_text")
         private val DROPPED = setOf("risk", "effect", "delete_scope", "user_authorized")
         private val FAILED = listOf("ERROR", "CANCELLED", "NOT RUN", "STOPPED")
