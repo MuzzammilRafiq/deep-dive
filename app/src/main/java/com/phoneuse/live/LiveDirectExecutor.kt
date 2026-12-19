@@ -252,9 +252,22 @@ internal class LiveDirectExecutor(
     /** What [screen] was before the last update told on its own, and when that went out: see [executeDirect]. */
     private var replaced: CompressedScreen? = null
     private var replacedAt = 0L
+    private class CachedObservation(
+        val screen: CompressedScreen,
+        val outcome: DirectToolOutcome,
+        val revision: Long,
+        val interruptions: Int,
+        val capturedAtNs: Long,
+        val session: Int,
+    )
+
     private val spots = MovingSpots()
     private var refresh: Job? = null
+    @Volatile private var observing = false
+    @Volatile private var cachedObservation: CachedObservation? = null
     private var session = 0
+
+    fun isObservingInFlight(): Boolean = observing
 
     fun cancelRefresh() {
         refresh?.cancel()
@@ -266,6 +279,7 @@ internal class LiveDirectExecutor(
         scrollPending = false
         scrollUpdatedAt = 0L
         replaced = null
+        cachedObservation = null
         session++
     }
 
@@ -287,9 +301,11 @@ internal class LiveDirectExecutor(
                     turn.withLock {
                         if (scrollPending) {
                             // A feed can look identical after scrolling. Publish one checked frame even then.
-                            val result = withContext(Dispatchers.Default) { executor.observe() }
+                            val result = observeTracked(executor)
                             val fresh = result.screen ?: return@withLock
-                            if (free() && publish(outcome(result))) {
+                            val out = outcome(result)
+                            recordFreshObservation(executor, fresh, out, result.screenshot != null)
+                            if (free() && publish(out)) {
                                 screen = fresh
                                 replaced = null
                                 scrollPending = false
@@ -300,11 +316,13 @@ internal class LiveDirectExecutor(
                         val before = screen ?: return@withLock
                         val live = withContext(Dispatchers.Default) { executor.peek() }
                         if (!mayTell(before, live, toldSmall)) return@withLock
-                        val result = withContext(Dispatchers.Default) { executor.observe() }
+                        val result = observeTracked(executor)
                         val fresh = result.screen ?: return@withLock
+                        val out = outcome(result)
+                        recordFreshObservation(executor, fresh, out, result.screenshot != null)
                         val change = lateChange(before, fresh)
                         if (!free() || change == LateChange.NONE || (change == LateChange.SMALL && toldSmall)) return@withLock
-                        if (publish(outcome(result))) {
+                        if (publish(out)) {
                             if (change == LateChange.SMALL) toldSmall = true
                             replaced = before
                             replacedAt = System.currentTimeMillis()
@@ -337,6 +355,7 @@ internal class LiveDirectExecutor(
                     if (before == null) {
                         // Turn-1 prefetch while the user is actively speaking over another app avoids a get_screen round trip.
                         if (AppGraph.uiVisible.value || AppGraph.liveScreenVisible.value || !idle()) return@withLock
+                        cachedObservation = null
                         val result = withContext(Dispatchers.Default) { executor.observe() }
                         val fresh = result.screen ?: return@withLock
                         if (fresh.packageName == null || fresh.captureBlocked || AppGraph.uiVisible.value ||
@@ -351,6 +370,7 @@ internal class LiveDirectExecutor(
                     }
                     val live = withContext(Dispatchers.Default) { executor.peek() }
                     if (live.text == before.text && !picturesOnly(live)) return@withLock
+                    cachedObservation = null
                     val result = withContext(Dispatchers.Default) { executor.observe() }
                     val fresh = result.screen ?: return@withLock
                     if (!anotherScreen(before, fresh) || AppGraph.uiVisible.value || AppGraph.liveScreenVisible.value ||
@@ -384,9 +404,34 @@ internal class LiveDirectExecutor(
 
     val busy: Boolean get() = waitingCalls > 0 || held?.isActive == true
 
+    private suspend fun observeTracked(executor: ToolExecutor): ToolResult {
+        cachedObservation = null
+        observing = true
+        return try {
+            withContext(Dispatchers.Default) { executor.observe() }
+        } finally {
+            observing = false
+        }
+    }
+
+    private fun recordFreshObservation(executor: ToolExecutor, fresh: CompressedScreen, out: DirectToolOutcome, hasImage: Boolean) {
+        if (closed || !hasImage || fresh.captureBlocked || fresh.packageName == null || AppGraph.uiVisible.value) {
+            cachedObservation = null
+            return
+        }
+        // Only cache using the exact revision/session captured by ToolExecutor, and only if still current now.
+        val capturedRev = executor.lastObservedRevision() ?: return
+        val capturedSess = executor.lastObservedSession() ?: return
+        val liveRev = try { LiveDeviceController.screenRevision() } catch (_: Exception) { return }
+        if (capturedRev != liveRev || capturedSess != LiveDeviceController.interruptions()) return
+        cachedObservation = CachedObservation(fresh, out, capturedRev, capturedSess, System.nanoTime(), session)
+    }
+
     /** Runs [call]; null when Gemini took it back, which wants no response. */
     suspend fun execute(call: LiveToolCall): DirectToolOutcome? {
-        refresh?.cancel()
+        // When get_screen arrives while watchScreen is already finishing observe(), let it finish so we reuse
+        // its screenshot instead of cancelling mid-capture and hitting Android's 333 ms cooldown.
+        if (!(call.name == "get_screen" && observing)) refresh?.cancel()
         waitingCalls++
         AppLog.i("live") { "Gemini calls ${call.name} ${call.args} (${call.id}), $waitingCalls waiting" }
         val start = System.nanoTime()
@@ -407,6 +452,8 @@ internal class LiveDirectExecutor(
     fun cancelCalls(ids: List<String>) {
         AppLog.d("live") { "Gemini takes back ${ids.joinToString()}" }
         cancelled += ids
+        // Cancel any in-flight background observe() that a cancelled get_screen was waiting on.
+        if (observing) refresh?.cancel()
         current?.takeIf { it.first in ids }?.second?.cancel()
     }
 
@@ -434,18 +481,22 @@ internal class LiveDirectExecutor(
 
     private fun standbyPhone() {
         refresh?.cancel()
+        cachedObservation = null
         overlay.standby()
         awake.release()
     }
 
     private fun releasePhone() {
         refresh?.cancel()
+        cachedObservation = null
         overlay.releaseNow()
         awake.release()
     }
 
     private suspend fun run(call: LiveToolCall): DirectToolOutcome? {
         if (closed || cancelled.remove(call.id)) return null
+        // Now that [turn] is held for an active call, stop any further watchScreen loop iterations.
+        refresh?.cancel()
         if (gate.question == null) held?.join() // An approved step still finishing.
         gate.question?.let { return failure("Nothing done: the user hasn't answered yet (\"${clip(it, 200)}\"). Ask for a plain yes or no, and wait.") }
         val mapped = try {
@@ -498,6 +549,20 @@ internal class LiveDirectExecutor(
             val executor = tools ?: newExecutor().also { tools = it }
             // Reading and compressing a screen is work; the call's own thread keeps the audio going.
             val generation = session
+            val cached = cachedObservation
+            cachedObservation = null
+            if (mapped.name == "get_screen" && cached != null && cached.session == generation &&
+                !AppGraph.uiVisible.value && msSince(cached.capturedAtNs) <= REUSE_OBSERVATION_MS &&
+                cached.revision == LiveDeviceController.screenRevision() &&
+                cached.interruptions == LiveDeviceController.interruptions()
+            ) {
+                AppLog.d("live") { "reused fresh background screen of ${cached.screen.packageName} for get_screen" }
+                screen = cached.screen
+                scrollPending = false
+                scrollUpdatedAt = 0L
+                replaced = null
+                return cached.outcome
+            }
             val seen = screen
             val earlier = replaced.takeIf { System.currentTimeMillis() - replacedAt < UPDATE_UNSEEN_MS }
             val staleTargets = scrollPending || System.currentTimeMillis() - scrollUpdatedAt < UPDATE_UNSEEN_MS
@@ -547,6 +612,8 @@ internal class LiveDirectExecutor(
 
         /** A call this soon after an update was chosen before Gemini had seen it. */
         const val UPDATE_UNSEEN_MS = 1_500L
+        /** Fresh watchScreen observation reused directly by a racing get_screen call when revision is unchanged. */
+        const val REUSE_OBSERVATION_MS = 400L
         const val NO_SERVICE =
             "VD can't control the phone: its accessibility service is off. Tell the user to turn on VD in Settings, Accessibility, then try again."
     }

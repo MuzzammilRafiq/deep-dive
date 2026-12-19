@@ -536,7 +536,8 @@ class GeminiLiveController(
     private fun onToolCalls(c: Call, calls: List<LiveToolCall>) {
         val transport = c.transport ?: return
         c.speechGeneration++
-        c.direct?.cancelRefresh()
+        val reuseInFlightScreen = calls.size == 1 && calls[0].name == "get_screen" && c.direct?.isObservingInFlight() == true
+        if (!reuseInFlightScreen) c.direct?.cancelRefresh()
         c.acting = true
         for (call in calls) {
             // One by one: whether a call repeats another depends on what became of that one.

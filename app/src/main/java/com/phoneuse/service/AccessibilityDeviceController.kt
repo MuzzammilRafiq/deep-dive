@@ -1099,7 +1099,7 @@ class AccessibilityDeviceController(
     private suspend fun awaitAppWindow(): String {
         val kept = settledSample
         val s = service()
-        if (kept != null && kept.startedAt >= s.idleWaiter.lastWindowEventAt && !kept.snap.truncated && hasWindow(kept.snap)) return ""
+        if (kept != null && kept.startedAt >= s.idleWaiter.lastWindowSwitchAt && !kept.snap.truncated && hasWindow(kept.snap)) return ""
         val start = SystemClock.uptimeMillis()
         var polls = 0
         while (true) {

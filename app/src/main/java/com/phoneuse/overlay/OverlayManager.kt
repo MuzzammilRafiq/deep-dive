@@ -434,11 +434,12 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
 
     /**
      * Waits until the changed overlay windows' new flags reached the screen: their next frame is committed
-     * (the window was relaid out with them), then one display frame for input to follow.
+     * (the window was relaid out with them), then enough time for SurfaceFlinger/InputFlinger to latch
+     * touchability so our own blocker never swallows the first ACTION_DOWN of a dispatched gesture.
      */
     private suspend fun awaitBlockerApplied(views: List<View>) {
         awaitFramesCommitted(views)
-        delay(frameDelayMs())
+        delay(maxOf(frameDelayMs() * 2, INPUT_LATCH_DELAY_MS))
     }
 
     /** One display frame in ms (e.g. ~9 ms on a 120 Hz screen, ~17 ms on 60 Hz), for input/compositor latch. */
@@ -740,6 +741,8 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         const val MIN_FRAME_DELAY_MS = 8L
         const val DEFAULT_FRAME_DELAY_MS = 17L
         const val MAX_FRAME_DELAY_MS = 20L
+        /** InputFlinger latches FLAG_NOT_TOUCHABLE after SurfaceFlinger commits; 28 ms prevents self-blocked taps/swipes on 120 Hz. */
+        const val INPUT_LATCH_DELAY_MS = 28L
         /** The longest a gesture waits for the blocker to stop taking touches (a frame that never comes). */
         const val APPLIED_TIMEOUT_MS = 400L
         /** How long a touch mark stays on screen. */

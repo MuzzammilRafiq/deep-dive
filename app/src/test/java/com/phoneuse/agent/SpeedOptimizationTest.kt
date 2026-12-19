@@ -611,4 +611,99 @@ class SpeedOptimizationTest {
         assertTrue(res.output, res.output.startsWith("STOPPED"))
         assertTrue(device.calls.none { it.startsWith("scroll(") })
     }
+
+    @Test fun wholeScreenScrollProbeDoesNotResyncLoopDuringActiveFling() = runTest {
+        val frames = listOf(
+            snap("com.yt", "Alpha", "Bravo"),
+            snap("com.yt", "Charlie", "Delta"),
+            snap("com.yt", "Echo", "Foxtrot"),
+            snap("com.yt", "Golf", "Hotel"),
+        )
+        assertTrue(
+            "test fixture must change non-numeric treeFingerprint across fling frames",
+            ScreenJournal.treeFingerprint(TreeCompressor.compress(frames[0])) !=
+                ScreenJournal.treeFingerprint(TreeCompressor.compress(frames[1])),
+        )
+        var step = 0
+        var revision = 0L
+        var probes = 0
+        val inner = FakeDeviceController(listOf(frames[0]))
+        inner.snapshotHook = { frames[(step++).coerceAtMost(frames.lastIndex)] }
+        val device = object : DeviceController by inner {
+            override fun screenRevision(): Long = revision
+            override suspend fun canCaptureScreen(): Boolean {
+                probes++
+                revision++ // Simulate RecyclerView fling ticking revision during the capture probe.
+                return true
+            }
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = true, speculate = false, liveDirect = true)
+        val seen = executor.observe().screen!!
+        inner.calls.clear()
+        val res = executeDirect(executor, InputItem.FunctionCall("c11", "scroll", """{"direction":"down"}"""), seen)
+        assertTrue(res.output, res.screenPending)
+        assertEquals("scroll probe during fling should not trigger a second probe", 1, probes)
+        assertTrue("scroll probe should not waitForIdle resync", "waitForIdle()" !in inner.calls)
+        assertEquals(1, inner.calls.count { it == "scroll(screen,down)" })
+    }
+
+    @Test fun sharedNavBarProtectedPageStillRequiresCaptureCheck() = runTest {
+        val homePage = snap("com.bank", "Home", "Cards", "Transfer", "Profile", "Balance", "Recent")
+        // Retains 4/6 shared bottom-nav buttons (66.7% overlap) on a protected sub-page with no password field.
+        val protectedSubPage = snap("com.bank", "Home", "Cards", "Transfer", "Profile", "Secret Code", "Reveal")
+        var currentSnap = homePage
+        var revision = 0L
+        var visualChecks = 0
+        val tiles = PictureTiles(IntArray(PictureTiles.SIDE * PictureTiles.SIDE))
+        val inner = FakeDeviceController(listOf(homePage)).apply { clickWorks = true }
+        inner.snapshotHook = { currentSnap }
+        val device = object : DeviceController by inner, VisualOnlyCapture {
+            override fun screenRevision(): Long = revision
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage =
+                ScreenImage(byteArrayOf(1), 42L, tiles)
+            override suspend fun screenVisual(width: Int, height: Int): ScreenImage? {
+                visualChecks++
+                return if (currentSnap === protectedSubPage) null else ScreenImage(ByteArray(0), 42L, tiles)
+            }
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = true, speculate = false, liveDirect = true)
+        val seen = executor.observe().screen!!
+
+        currentSnap = protectedSubPage
+        revision++
+        val blocked = executor.execute(InputItem.FunctionCall("c12", "tap", """{"index":1}"""), seen)
+        assertTrue("protected sub-page sharing nav bar must still trigger capture check", visualChecks >= 1)
+        assertTrue("protected sub-page must be withheld", blocked.screen!!.captureBlocked)
+        assertTrue("tap must not execute on protected sub-page", inner.calls.none { it.startsWith("click(") || it.startsWith("tap(") })
+    }
+
+    @Test fun textOnlyTapDoesNotUseMovingScrollProbeShortcut() = runTest {
+        val pageA = snap("com.bank", "Open", "Cancel")
+        val pageB = snap("com.bank", "Confirm PIN", "Cancel")
+        var currentSnap = pageA
+        var revision = 0L
+        var probes = 0
+        val inner = FakeDeviceController(listOf(pageA)).apply { clickWorks = true }
+        inner.snapshotHook = { currentSnap }
+        val device = object : DeviceController by inner {
+            override fun screenRevision(): Long = revision
+            override suspend fun canCaptureScreen(): Boolean {
+                probes++
+                if (probes == 2) {
+                    // During the pre-tap probe on pageA, app transitions to secure pageB.
+                    currentSnap = pageB
+                    revision++
+                    return true
+                }
+                return currentSnap === pageA
+            }
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = false)
+        val seen = executor.observe().screen!!
+        revision++
+        val res = executor.execute(InputItem.FunctionCall("c13", "tap", """{"index":1}"""), seen)
+        assertTrue("text-only tap must re-probe when page changes during probe", probes >= 3)
+        assertTrue("transition to protected page during probe must block tap", res.screen!!.captureBlocked)
+        assertTrue(inner.calls.none { it.startsWith("click(") || it.startsWith("tap(") })
+    }
 }

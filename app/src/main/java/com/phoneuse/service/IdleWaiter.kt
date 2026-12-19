@@ -111,6 +111,18 @@ class IdleWaiter(private val clock: () -> Long) {
     var lastWindowEventAt: Long = Long.MIN_VALUE
         private set
 
+    /**
+     * When the app window itself actually changed (a different package, a different windowId, or TYPE_WINDOWS_CHANGED),
+     * excluding in-app ViewGroup/DrawerLayout window_state_changed events within the same window.
+     */
+    @Volatile
+    var lastWindowSwitchAt: Long = Long.MIN_VALUE
+        private set
+
+    private val windowSwitchLock = Any()
+    private var lastWindowPkg: String? = null
+    private var lastWindowId: Int = -1
+
     /** Smoothed tree-sample cost (ms) so settles do not start a read that will overrun [SettlePolicy.capMs]. */
     @Volatile
     private var recentSampleCostMs: Long = 0L
@@ -185,6 +197,7 @@ class IdleWaiter(private val clock: () -> Long) {
             lastEvent = now
             if (eventType == TYPE_WINDOW_STATE_CHANGED || eventType == TYPE_WINDOWS_CHANGED) {
                 lastWindowEventAt = now
+                recordWindowSwitch(eventType, packageName?.toString(), windowId, now)
             }
             revision++
             wakeSignal.trySend(Unit)
@@ -200,6 +213,21 @@ class IdleWaiter(private val clock: () -> Long) {
         revision++
         wakeSignal.trySend(Unit)
         watchSignal.trySend(Unit)
+    }
+
+    private fun recordWindowSwitch(eventType: Int, pkg: String?, windowId: Int, now: Long) = synchronized(windowSwitchLock) {
+        if (eventType == TYPE_WINDOWS_CHANGED) {
+            lastWindowSwitchAt = now
+            // Window list changed ambiguously: reset remembered identity so the next window-state event counts.
+            lastWindowPkg = null
+            lastWindowId = -1
+            return@synchronized
+        }
+        val sameKnownWindow = pkg != null && lastWindowPkg == pkg &&
+            windowId != -1 && lastWindowId != -1 && windowId == lastWindowId
+        if (!sameKnownWindow) lastWindowSwitchAt = now
+        lastWindowPkg = pkg
+        lastWindowId = windowId
     }
 
     /** Updates the streak of this source; true once it has fired with no gap over [STREAK_GAP_MS] for long. */
@@ -244,7 +272,7 @@ class IdleWaiter(private val clock: () -> Long) {
         var cost = recentSampleCostMs
         while (true) {
             // Drain before reading lastEvent so any event arriving after this point wakes the wait below.
-            while (wakeSignal.tryReceive().isSuccess) Unit
+            while (wakeSignal.tryReceive().isSuccess) { }
             val now = clock()
             val event = lastEvent.takeIf { it != Long.MIN_VALUE && it >= eventFloor }
             val decision = policy.decide(start, now, event, waitForChange)
@@ -302,11 +330,11 @@ class IdleWaiter(private val clock: () -> Long) {
         if (timeoutMs <= 0L) return false
         val deadline = clock() + timeoutMs
         while (true) {
-            while (watchSignal.tryReceive().isSuccess) Unit
+            while (watchSignal.tryReceive().isSuccess) { }
             if (revision != afterRevision) return true
             val left = deadline - clock()
             if (left <= 0L) return false
-            withTimeoutOrNull(left) { watchSignal.receive() } ?: return revision != afterRevision
+            if (withTimeoutOrNull(left) { watchSignal.receive() } == null) return revision != afterRevision
         }
     }
 

@@ -90,7 +90,7 @@ fun directToolDeclarations(): List<LiveToolDeclaration> = listOf(
             "x" to x,
             "y" to y,
             "text" to prop("string", "Text to enter."),
-            "submit" to prop("boolean", "Press Enter/Search afterwards."),
+            "submit" to prop("boolean", "Press Enter/Search afterwards. Set true when searching."),
             "risk" to risk,
             required = listOf("text"),
         ),

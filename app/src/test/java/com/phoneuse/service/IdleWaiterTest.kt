@@ -475,4 +475,43 @@ class IdleWaiterTest {
         assertEquals("late event within half-cap of deadline should not start an overrunning sample", 0, lateSamples)
         assertTrue("returned at ${currentTime - start} ms", currentTime - start <= 210)
     }
+
+    @Test fun lastWindowSwitchAtIgnoresInAppWindowStateChangesButTracksRealSwitches() = runTest {
+        val w = waiter()
+        delay(10)
+        w.onEvent("com.yt", IdleWaiter.TYPE_WINDOW_STATE_CHANGED, 182, "MainActivity")
+        assertEquals(10L, w.lastWindowSwitchAt)
+        assertEquals(10L, w.lastWindowEventAt)
+
+        // Internal ViewGroup/DrawerLayout transitions in the exact same app window must not look like an app switch.
+        delay(20)
+        w.onEvent("com.yt", IdleWaiter.TYPE_WINDOW_STATE_CHANGED, 182, "ViewGroup")
+        assertEquals(30L, w.lastWindowEventAt)
+        assertEquals(10L, w.lastWindowSwitchAt)
+
+        // Unknown windowId (-1) in the same package must conservatively count as a window switch.
+        delay(20)
+        w.onEvent("com.yt", IdleWaiter.TYPE_WINDOW_STATE_CHANGED, -1, "Activity")
+        assertEquals(50L, w.lastWindowSwitchAt)
+
+        // Re-establish known window 182, then test new windowId, new package, and TYPE_WINDOWS_CHANGED reset.
+        delay(20)
+        w.onEvent("com.yt", IdleWaiter.TYPE_WINDOW_STATE_CHANGED, 182, "MainActivity")
+        assertEquals(70L, w.lastWindowSwitchAt)
+
+        delay(20)
+        w.onEvent("com.yt", IdleWaiter.TYPE_WINDOW_STATE_CHANGED, 183, "Dialog")
+        assertEquals(90L, w.lastWindowSwitchAt)
+
+        delay(20)
+        w.onEvent("com.launcher", IdleWaiter.TYPE_WINDOW_STATE_CHANGED, 183, "Launcher")
+        assertEquals(110L, w.lastWindowSwitchAt)
+
+        delay(20)
+        w.onEvent(null, IdleWaiter.TYPE_WINDOWS_CHANGED, -1, null)
+        assertEquals(130L, w.lastWindowSwitchAt)
+        delay(20)
+        w.onEvent("com.launcher", IdleWaiter.TYPE_WINDOW_STATE_CHANGED, 183, "Launcher")
+        assertEquals("TYPE_WINDOWS_CHANGED must reset remembered window identity", 150L, w.lastWindowSwitchAt)
+    }
 }
