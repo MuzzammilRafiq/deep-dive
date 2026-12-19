@@ -6,6 +6,7 @@ import com.phoneuse.i18n.tr
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.graphics.Color as AndroidColor
 import android.os.Build
@@ -45,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.movableContentOf
@@ -59,6 +61,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import com.phoneuse.app.AppGraph
+import com.phoneuse.app.AuthMode
+import com.phoneuse.live.LiveStatus
+import com.phoneuse.ui.live.LiveVoiceScreen
+import com.phoneuse.ui.live.callDuration
+import com.phoneuse.ui.live.callStatus
 import com.phoneuse.app.ModelProviders
 import com.phoneuse.app.ReasoningEffort
 import com.phoneuse.app.SettingsStore
@@ -113,11 +120,13 @@ import com.phoneuse.widget.WidgetLinks
 import com.phoneuse.widget.WidgetPrompt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private enum class Screen { CHAT, SETTINGS, USAGE, MEMORY, CONNECTORS, DIGEST, ROUTINES, NUDGES }
+private enum class Screen { CHAT, LIVE, SETTINGS, USAGE, MEMORY, CONNECTORS, DIGEST, ROUTINES, NUDGES }
 
 /** Width from which the conversation list stays on screen (unfolded Fold, tablets). */
 private val WIDE = FoldLayoutPolicy.WIDE_DP.dp
@@ -134,6 +143,7 @@ class MainActivity : ComponentActivity() {
 
     /** A screen a notification opens (usage, today, …); cleared once shown. */
     private var screenRequest by mutableStateOf<AppScreen?>(null)
+    private var liveRequested by mutableStateOf(false)
 
     /** A nudge notification tapped: its id and button index (ProactiveSystem.OPEN_HOME for the body). */
     private var nudgeRequest by mutableStateOf<Pair<String, Int>?>(null)
@@ -147,6 +157,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) openRequest = conversationOf(intent)
         if (savedInstanceState == null) nudgeRequest = nudgeOf(intent)
         if (savedInstanceState == null) screenRequest = screenOf(intent)
+        if (savedInstanceState == null) liveRequested = opensLive(intent)
         if (savedInstanceState == null) promptRequest = WidgetLinks.promptOf(this, intent)
         // The theme is read off the main thread (AppGraph); hold the first frame until it is known, so the
         // screen never flashes the other theme. The window background (values/values-night) shows meanwhile.
@@ -178,7 +189,11 @@ class MainActivity : ComponentActivity() {
             PhoneUseTheme(dark, fontSize.scale) {
                 // Card state by card, above every layout: a card keeps its selection when it moves between
                 // the chat, the unfolded result pane and flex mode.
-                AppRoot(theme, resumeTick, openRequest, nudgeRequest, { nudgeRequest = null }, screenRequest, { screenRequest = null }, promptRequest, { promptRequest = null }) { openRequest = null }
+                AppRoot(
+                    theme, resumeTick, openRequest, nudgeRequest, { nudgeRequest = null },
+                    screenRequest, { screenRequest = null }, liveRequested, { liveRequested = false },
+                    promptRequest, { promptRequest = null },
+                ) { openRequest = null }
             }
         }
     }
@@ -189,6 +204,7 @@ class MainActivity : ComponentActivity() {
         conversationOf(intent)?.let { openRequest = it }
         nudgeOf(intent)?.let { nudgeRequest = it }
         screenOf(intent)?.let { screenRequest = it }
+        if (opensLive(intent)) liveRequested = true
         WidgetLinks.promptOf(this, intent)?.let { promptRequest = it }
     }
 
@@ -205,10 +221,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         AppGraph.uiVisible.value = false
+        AppGraph.liveScreenVisible.value = false
         super.onStop()
     }
 
     // MainActivity is exported (the launcher); extras count only with our own signature (LaunchToken).
+    private fun opensLive(intent: Intent?): Boolean =
+        intent?.getBooleanExtra(EXTRA_OPEN_LIVE, false) == true &&
+            LaunchToken.of(this).verify(LaunchToken.screen(Screen.LIVE.name), intent.getStringExtra(LaunchToken.EXTRA))
+
     private fun conversationOf(intent: Intent?): OpenRequest? {
         val id = intent?.getLongExtra(EXTRA_CONVERSATION, -1L)?.takeIf { it >= 0 } ?: return null
         if (!LaunchToken.of(this).verify(LaunchToken.conversation(id), intent.getStringExtra(LaunchToken.EXTRA))) return null
@@ -229,6 +250,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        const val EXTRA_OPEN_LIVE = "com.phoneuse.extra.OPEN_LIVE"
         const val EXTRA_CONVERSATION = "com.phoneuse.extra.CONVERSATION"
         private const val EXTRA_REVEAL = "com.phoneuse.extra.REVEAL"
         private const val EXTRA_SCREEN = "com.phoneuse.extra.SCREEN"
@@ -237,6 +259,12 @@ class MainActivity : ComponentActivity() {
         @Volatile
         var lastResumedAt: Long = 0L
             private set
+
+        fun openLiveIntent(context: Context): Intent =
+            Intent(context, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(EXTRA_OPEN_LIVE, true)
+                .putExtra(LaunchToken.EXTRA, LaunchToken.of(context).sign(LaunchToken.screen(Screen.LIVE.name)))
 
         /**
          * Brings the chat to the front showing [conversationId] (after a run that operated another app).
@@ -299,6 +327,8 @@ private fun AppRoot(
     onNudgeHandled: () -> Unit,
     screenRequest: AppScreen?,
     onScreenHandled: () -> Unit,
+    liveRequested: Boolean,
+    onLiveHandled: () -> Unit,
     promptRequest: WidgetPrompt?,
     onPromptHandled: () -> Unit,
     onOpenHandled: () -> Unit,
@@ -365,7 +395,16 @@ private fun AppRoot(
         }
     }
 
-    var screen by rememberSaveable { mutableStateOf(Screen.CHAT) }
+    var screen by rememberSaveable { mutableStateOf(if (liveRequested) Screen.LIVE else Screen.CHAT) }
+    if (screen == Screen.LIVE) {
+        LaunchedEffect(Unit) {
+            AppGraph.uiVisible.collect { AppGraph.liveScreenVisible.value = it }
+        }
+        DisposableEffect(Unit) {
+            onDispose { AppGraph.liveScreenVisible.value = false }
+        }
+    }
+    var settingsFrom by rememberSaveable { mutableStateOf(Screen.CHAT) }
     // Where the memory screen was opened from (the chat's memory chips or settings); back returns there.
     var memoryFrom by rememberSaveable { mutableStateOf(Screen.SETTINGS) }
     // Where the digest was opened from (settings or the home tile); back returns there.
@@ -416,6 +455,13 @@ private fun AppRoot(
         }
     }
     var sheetOpen by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(liveRequested) {
+        if (liveRequested) {
+            sheetOpen = false
+            screen = Screen.LIVE
+            onLiveHandled()
+        }
+    }
     var accountVersion by remember { mutableIntStateOf(0) }
     // Settings' 커넥터 line: what is connected.
     val connectorServers by AppGraph.connectors.store.servers.collectAsState()
@@ -487,6 +533,33 @@ private fun AppRoot(
     }
     val conversations by vm.conversations.collectAsState()
     val current by vm.current.collectAsState()
+    val liveState = AppGraph.live.state.collectAsState()
+    // Audio levels update many times per second. Only update the minimized call when its label changes.
+    val liveBanner by remember(liveState) {
+        derivedStateOf {
+            val call = liveState.value
+            if (call.active) "${call.callStatus()} · ${call.callDuration()}" else null
+        }
+    }
+    val hasGeminiKey by remember(settings) {
+        settings.providerKey(AuthMode.GEMINI).map { it.isNotBlank() }.flowOn(Dispatchers.IO)
+    }.collectAsState(false)
+    var micDenied by rememberSaveable { mutableStateOf(false) }
+    var callConversation by rememberSaveable { mutableStateOf<Long?>(null) }
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        micDenied = !granted
+        if (granted && screen == Screen.LIVE && !liveState.value.active) AppGraph.live.start(callConversation)
+    }
+    fun startLive(conversationId: Long?) {
+        if (liveState.value.active || !hasGeminiKey) return
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            micDenied = false
+            AppGraph.live.start(conversationId)
+        } else {
+            callConversation = conversationId
+            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
     // Inputs of the fold layouts (FoldLayoutPolicy).
     val messages by vm.messages.collectAsState()
     val runningHere by vm.runningHere.collectAsState()
@@ -537,7 +610,7 @@ private fun AppRoot(
     }
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
-    BackHandler(enabled = screen == Screen.SETTINGS) { screen = Screen.CHAT }
+    BackHandler(enabled = screen == Screen.SETTINGS) { screen = settingsFrom }
     BackHandler(enabled = screen == Screen.USAGE) { screen = Screen.SETTINGS }
     BackHandler(enabled = screen == Screen.MEMORY) { screen = memoryFrom }
     BackHandler(enabled = screen == Screen.CONNECTORS) { screen = Screen.SETTINGS }
@@ -627,6 +700,13 @@ private fun AppRoot(
                 onOpenMemory = { openMemory(Screen.CHAT) },
                 layout = layout,
                 paneState = chatPaneState,
+                liveActive = liveBanner != null,
+                liveStatusText = liveBanner,
+                onOpenLive = {
+                    screen = Screen.LIVE
+                    startLive(owner)
+                },
+                onStopLive = { AppGraph.live.stop() },
                 onOpenDigest = { openDigest(Screen.CHAT) },
             )
         }
@@ -672,6 +752,7 @@ private fun AppRoot(
             },
             onDelete = { vm.delete(it) },
             onSettings = {
+                settingsFrom = Screen.CHAT
                 screen = Screen.SETTINGS
                 scope.launch { drawerState.close() }
             },
@@ -706,7 +787,7 @@ private fun AppRoot(
                 vm.newChat()
                 com.phoneuse.app.FullWipe.resultText(AppGraph.wipeAll(context))
             },
-            onBack = { screen = Screen.CHAT },
+            onBack = { screen = settingsFrom },
             modifier = modifier,
             onOpenConnectors = { screen = Screen.CONNECTORS },
             connectorsSummary = connectorsSummary,
@@ -717,6 +798,35 @@ private fun AppRoot(
         )
 
         when (screen) {
+            Screen.LIVE -> {
+                val session = liveState.value
+                val call = if (session.backendLabel.isBlank()) {
+                    session.copy(backendLabel = if (authMode == AuthMode.GEMINI) "Gemini" else "ChatGPT")
+                } else session
+                val display = if (micDenied && !call.active) {
+                    call.copy(
+                        status = LiveStatus.ERROR,
+                        error = tr("Allow microphone access for Live. If no prompt appears, enable it in Android app permissions.",
+                            "Live에 마이크 권한을 허용하세요. 요청이 표시되지 않으면 Android 앱 권한에서 허용하세요."),
+                    )
+                } else call
+                LiveVoiceScreen(
+                    state = display,
+                    hasGeminiKey = hasGeminiKey,
+                    onStart = { startLive(current) },
+                    onStop = { AppGraph.live.stop() },
+                    onToggleMute = { AppGraph.live.toggleMute() },
+                    onInterrupt = { AppGraph.live.interrupt() },
+                    onSendText = { AppGraph.live.sendText(it) },
+                    onAnswerApproval = { AppGraph.live.answerApproval(it) },
+                    onSelectTaskMode = { AppGraph.live.setTaskMode(it) },
+                    onOpenSettings = {
+                        settingsFrom = Screen.LIVE
+                        screen = Screen.SETTINGS
+                    },
+                    onBack = { screen = Screen.CHAT },
+                )
+            }
             Screen.ROUTINES -> Box(Modifier.fillMaxSize().windowInsetsPadding(topInsets), contentAlignment = Alignment.TopCenter) {
                 RoutinesScreen(
                     onBack = { screen = Screen.CHAT },

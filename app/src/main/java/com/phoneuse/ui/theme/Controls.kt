@@ -4,6 +4,14 @@ import com.phoneuse.i18n.tr
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.runtime.remember
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -59,43 +67,43 @@ fun IconBtn(
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(iconSize))
+        Icon(icon, contentDescription = null, tint = if (enabled) tint else tint.copy(alpha = 0.4f), modifier = Modifier.size(iconSize))
     }
 }
 
-/** Black (text-colour) filled circle, 44dp: send. */
 @Composable
 fun SendCircle(onClick: () -> Unit, enabled: Boolean, modifier: Modifier = Modifier, size: Dp = 44.dp) {
+    val fill by animateColorAsState(if (enabled) pu.primary else pu.segmentBg, label = "sendFill")
+    val arrow by animateColorAsState(if (enabled) pu.onPrimary else pu.textSub, label = "sendArrow")
     Box(
         modifier
             .size(size)
             .clip(CircleShape)
-            .background(if (enabled) pu.primary else pu.primary.copy(alpha = 0.3f))
+            .background(fill)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = tr("Send", "보내기") },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(PuIcons.Send, null, tint = if (enabled) pu.onPrimary else pu.onPrimary.copy(alpha = 0.8f), modifier = Modifier.size(if (size < 44.dp) 18.dp else 20.dp))
+        Icon(PuIcons.Send, null, tint = arrow, modifier = Modifier.size(if (size < 44.dp) 18.dp else 22.dp))
     }
 }
 
-/** Black filled circle with a white rounded square: stop. */
 @Composable
 fun StopCircle(onClick: () -> Unit, modifier: Modifier = Modifier) {
     Box(
         modifier
             .size(44.dp)
             .clip(CircleShape)
-            .background(pu.primary)
+            .background(pu.danger)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = tr("Stop", "중단") },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(14.dp).clip(RoundedCornerShape(3.dp)).background(pu.onPrimary))
+        Box(Modifier.size(15.dp).clip(RoundedCornerShape(4.dp)).background(pu.onPrimary))
     }
 }
 
-/** The boards' switch: [width]×[height], filled with the text colour when on. */
+/** The track and thumb move together when the setting changes. */
 @Composable
 fun PuSwitch(
     checked: Boolean,
@@ -107,33 +115,35 @@ fun PuSwitch(
     enabled: Boolean = true,
 ) {
     val knob = height - 6.dp
-    val bg by animateColorAsState(if (checked) pu.primary else pu.switchOff, label = "switchBg")
+    val bg by animateColorAsState(if (checked) pu.accent else pu.switchOff, label = "switchBg")
     val x by animateDpAsState(if (checked) width - knob - 3.dp else 3.dp, label = "switchKnob")
     Box(
         modifier
-            .size(width, height)
+            .heightIn(min = 48.dp)
             .clip(CircleShape)
-            .background(bg)
             .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
             .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
     ) {
         Box(
-            Modifier
-                .offset(x = x, y = 3.dp)
-                .size(knob)
-                .clip(CircleShape)
-                .background(if (checked) pu.onPrimary else Color.White),
-        )
+            Modifier.size(width, height).alpha(if (enabled) 1f else 0.45f)
+                .background(bg, CircleShape),
+        ) {
+            Box(
+                Modifier.offset(x = x, y = 3.dp).size(knob)
+                    .shadow(2.dp, CircleShape).background(Color.White),
+            )
+        }
     }
 }
 
-/** ModelSheet radio: 20dp ring, a thick text-colour ring when selected. */
+/** ModelSheet radio: 20dp ring, a thick accent ring when selected. */
 @Composable
 fun PuRadio(selected: Boolean, modifier: Modifier = Modifier) {
     Box(
         modifier
             .size(20.dp)
-            .border(if (selected) 6.dp else 2.dp, if (selected) pu.primary else pu.radioOff, CircleShape),
+            .border(if (selected) 6.dp else 2.dp, if (selected) pu.accent else pu.radioOff, CircleShape),
     )
 }
 
@@ -143,7 +153,9 @@ fun <T> Segmented(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> 
     Row(
         modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .height(IntrinsicSize.Min)
+            .selectableGroup()
+            .clip(CircleShape)
             .background(pu.segmentBg)
             .padding(4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -153,17 +165,21 @@ fun <T> Segmented(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> 
             Box(
                 Modifier
                     .weight(1f)
-                    .height(40.dp)
-                    .then(if (on) Modifier.shadow(1.dp, RoundedCornerShape(10.dp)) else Modifier)
-                    .clip(RoundedCornerShape(10.dp))
+                    .fillMaxHeight()
+                    .heightIn(min = 48.dp)
+                    .then(if (on) Modifier.shadow(2.dp, CircleShape) else Modifier)
+                    .clip(CircleShape)
                     .background(if (on) pu.segmentOn else Color.Transparent)
-                    .selectable(selected = on, role = Role.RadioButton, onClick = { onSelect(value) }),
+                    .selectable(selected = on, role = Role.RadioButton, onClick = { onSelect(value) })
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     label,
                     fontSize = 14.sp,
-                    fontWeight = if (on) FontWeight.Medium else FontWeight.Normal,
+                    lineHeight = 18.sp,
+                    textAlign = TextAlign.Center,
+                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (on) pu.text else pu.text2,
                 )
             }
@@ -177,9 +193,9 @@ fun FastTag(modifier: Modifier = Modifier) {
     Text(
         tr("Fast", "빠름"),
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(CircleShape)
             .background(pu.accentSoft)
-            .padding(horizontal = 6.dp, vertical = 2.dp),
+            .padding(horizontal = 7.dp, vertical = 2.dp),
         fontSize = 11.sp,
         lineHeight = 14.sp,
         fontWeight = FontWeight.SemiBold,
@@ -204,25 +220,45 @@ fun PuButton(
     maxLines: Int = 1,
 ) {
     val shape = RoundedCornerShape(radius)
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
     val (bg, fg) = when (kind) {
         ButtonKind.PRIMARY -> pu.primary to pu.onPrimary
         ButtonKind.OUTLINE -> pu.surface to pu.text
         ButtonKind.DANGER -> pu.danger to (if (pu.dark) pu.onPrimary else Color.White)
     }
+    val fill by animateColorAsState(
+        when {
+            !enabled && !loading -> pu.segmentBg
+            pressed -> androidx.compose.ui.graphics.lerp(bg, fg, 0.12f)
+            else -> bg
+        },
+        label = "buttonFill",
+    )
     Box(
         modifier
-            .then(if (maxLines == 1) Modifier.height(height) else Modifier.heightIn(min = height))
+            .heightIn(min = height)
             .clip(shape)
-            .background(if (enabled) bg else bg.copy(alpha = 0.4f))
+            .background(fill)
             .then(if (kind == ButtonKind.OUTLINE) Modifier.border(1.dp, pu.inputBorder, shape) else Modifier)
-            .clickable(enabled = enabled && !loading, role = Role.Button, onClick = onClick)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                enabled = enabled && !loading,
+                role = Role.Button,
+                onClick = onClick,
+            )
             .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center,
     ) {
         if (loading) {
             CircularProgressIndicator(Modifier.size(20.dp), color = fg, strokeWidth = 2.dp)
         } else {
-            Text(text, fontSize = fontSize.sp, fontWeight = FontWeight.Medium, color = fg, textAlign = TextAlign.Center, maxLines = maxLines)
+            Text(
+                text, fontSize = fontSize.sp, fontWeight = FontWeight.SemiBold,
+                color = if (enabled) fg else pu.textSub, textAlign = TextAlign.Center,
+                maxLines = maxLines, overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

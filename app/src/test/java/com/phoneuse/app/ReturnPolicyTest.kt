@@ -47,9 +47,18 @@ class ReturnPolicyTest {
         }
     }
 
+    @Test fun liveRunsNeverReturn() {
+        for (outcome in RunOutcome.entries) {
+            for (stay in listOf(true, false)) {
+                assertFalse(ReturnPolicy.shouldReturn(Source.LIVE, usedDevice = true, stayInApp = stay, outcome))
+            }
+        }
+    }
+
     @Test fun onlyChatRunsTrustUserAuthorized() {
         assertTrue(Source.APP.trustsUserAuthorized(null))
         assertTrue(Source.ASSIST.trustsUserAuthorized(null))
+        assertTrue(Source.LIVE.trustsUserAuthorized(null))
         assertFalse(Source.CARD.trustsUserAuthorized(null))
         // A routine sends without the confirm card only when the user switched that on for it.
         assertFalse(Source.ROUTINE.trustsUserAuthorized(null))

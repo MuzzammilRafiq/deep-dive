@@ -1,0 +1,166 @@
+package com.phoneuse.live
+
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.serialization.json.JsonObject
+
+/**
+ * How Gemini Live executes phone tasks when the user asks it to act on the device:
+ * - [DIRECT]: Gemini Live calls phone/screen tools itself and talks directly to the user.
+ * - [DELEGATE]: Gemini Live stays the fast voice interface and hands multi-step phone tasks to
+ *   the configured backend ([com.phoneuse.app.AgentRunner] on ChatGPT subscription or Gemini).
+ */
+enum class LiveTaskMode { DIRECT, DELEGATE }
+
+enum class LiveStatus { IDLE, CONNECTING, LISTENING, SPEAKING, ERROR }
+
+data class LiveTranscriptLine(
+    val id: String,
+    val role: Role,
+    val text: String,
+    val timestampMs: Long,
+) {
+    enum class Role { USER, ASSISTANT, TOOL, SYSTEM }
+}
+
+data class LiveUiState(
+    val status: LiveStatus = LiveStatus.IDLE,
+    val taskMode: LiveTaskMode = LiveTaskMode.DELEGATE,
+    val backendLabel: String = "",
+    val liveModel: String = DEFAULT_LIVE_MODEL,
+    val liveVoice: String = DEFAULT_LIVE_VOICE,
+    val muted: Boolean = false,
+    val micLevel: Float = 0f,
+    val speakerLevel: Float = 0f,
+    val activity: String? = null,
+    val pendingApproval: String? = null,
+    val transcript: List<LiveTranscriptLine> = emptyList(),
+    val error: String? = null,
+    val elapsedSeconds: Int = 0,
+    val connected: Boolean = false,
+) {
+    val active: Boolean
+        get() = status == LiveStatus.CONNECTING || status == LiveStatus.LISTENING || status == LiveStatus.SPEAKING
+}
+
+interface LiveSessionController {
+    val state: StateFlow<LiveUiState>
+    fun start(conversationId: Long? = null)
+    fun stop()
+    fun setMuted(muted: Boolean)
+    fun toggleMute()
+    fun interrupt()
+    fun sendText(text: String)
+    fun answerApproval(approved: Boolean)
+    fun setTaskMode(mode: LiveTaskMode)
+}
+
+object NoOpLiveSessionController : LiveSessionController {
+    override val state: StateFlow<LiveUiState> = MutableStateFlow(LiveUiState())
+    override fun start(conversationId: Long?) = Unit
+    override fun stop() = Unit
+    override fun setMuted(muted: Boolean) = Unit
+    override fun toggleMute() = Unit
+    override fun interrupt() = Unit
+    override fun sendText(text: String) = Unit
+    override fun answerApproval(approved: Boolean) = Unit
+    override fun setTaskMode(mode: LiveTaskMode) = Unit
+}
+
+data class LiveToolDeclaration(
+    val name: String,
+    val description: String,
+    val parametersSchema: JsonObject,
+    val nonBlocking: Boolean = false,
+)
+
+data class LiveSetupConfig(
+    val model: String,
+    val voiceName: String,
+    val systemInstruction: String,
+    val tools: List<LiveToolDeclaration> = emptyList(),
+    val thinkingLevel: String? = null,
+    val resumptionHandle: String? = null,
+)
+
+data class LiveToolCall(
+    val id: String,
+    val name: String,
+    val args: JsonObject,
+)
+
+enum class LiveToolScheduling { SILENT, WHEN_IDLE, INTERRUPT }
+
+data class LiveToolResponse(
+    val id: String,
+    val name: String,
+    val response: JsonObject,
+    val willContinue: Boolean? = null,
+    val scheduling: LiveToolScheduling? = null,
+)
+
+sealed interface LiveServerEvent {
+    data object SetupComplete : LiveServerEvent
+    data class AudioDelta(val pcm24kMono: ByteArray) : LiveServerEvent {
+        override fun equals(other: Any?): Boolean = other is AudioDelta && pcm24kMono.contentEquals(other.pcm24kMono)
+        override fun hashCode(): Int = pcm24kMono.contentHashCode()
+    }
+    data class InputTranscript(val text: String) : LiveServerEvent
+    data class OutputTranscript(val text: String) : LiveServerEvent
+    data class ThoughtDelta(val text: String) : LiveServerEvent
+    data object TurnComplete : LiveServerEvent
+    data object Interrupted : LiveServerEvent
+    data class ToolCalls(val calls: List<LiveToolCall>) : LiveServerEvent
+    data class ToolCallCancellation(val ids: List<String>) : LiveServerEvent
+    data class GoAway(val timeLeft: String?) : LiveServerEvent
+    data class SessionResumptionUpdate(val newHandle: String?, val resumable: Boolean) : LiveServerEvent
+    data class Closed(val code: Int, val reason: String, val explanation: String) : LiveServerEvent
+}
+
+interface LiveTransport {
+    val events: Flow<LiveServerEvent>
+    val isOpen: Boolean
+    suspend fun connect(apiKey: String, config: LiveSetupConfig)
+    fun sendAudioPcm16(pcm16kMono: ByteArray)
+    fun sendImageJpeg(jpeg: ByteArray): Boolean
+    fun sendClientText(text: String, turnComplete: Boolean = true)
+    fun sendToolResponse(response: LiveToolResponse)
+    fun close()
+}
+
+interface LiveAudioIO {
+    fun start(onMicPcm16k: (pcm: ByteArray, level: Float) -> Unit)
+    fun playPcm24k(pcm24kMono: ByteArray)
+    fun flushPlayback()
+    fun setMuted(muted: Boolean)
+    val isSpeaking: Boolean
+    val speakerLevel: Float
+    val remainingPlaybackMs: Long
+    fun stop()
+}
+
+interface LiveForegroundHost {
+    fun start(onHangUp: () -> Unit)
+    fun updateStatus(text: String)
+    fun stop()
+}
+
+const val DEFAULT_LIVE_MODEL = "gemini-3.8-live"
+const val DEFAULT_LIVE_VOICE = "Kore"
+
+val LIVE_MODEL_PRESETS = listOf(
+    "gemini-3.8-live",
+    "gemini-4-live",
+    "gemini-3.8-live-extended-thinking",
+    "gemini-2.5-flash-native-audio-latest",
+)
+
+val LIVE_VOICE_PRESETS = listOf(
+    "Kore",
+    "Puck",
+    "Charon",
+    "Fenrir",
+    "Aoede",
+    "Zephyr",
+)

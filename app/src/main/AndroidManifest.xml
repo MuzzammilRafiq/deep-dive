@@ -6,8 +6,11 @@
     <!-- No texts, calls, call log or contacts permissions: next to accessibility they make Galaxy phones block the
          install as a suspected phishing app ("악성 앱으로 의심"). The agent uses the Phone, Messages and Contacts apps
          through the screen instead, and phone.Declared leaves out the tools that would need them. -->
-    <!-- In-app voice input (SpeechRecognizer without the system dialog). -->
+    <!-- In-app voice input (SpeechRecognizer without the system dialog) and Gemini Live voice calls. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
@@ -278,6 +281,15 @@
                 <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
             </intent-filter>
         </activity>
+
+        <!-- Gemini Live ongoing voice call service: keeps mic and WebSocket alive while controlling other apps. -->
+        <service
+            android:name=".live.LiveCallService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+        <receiver
+            android:name=".live.LiveCallHangUpReceiver"
+            android:exported="false" />
 
         <!-- Camera attachments: the camera app writes the shot through this provider. -->
         <provider

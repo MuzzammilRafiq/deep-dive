@@ -11,6 +11,9 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.phoneuse.agent.AnswerLength
 import com.phoneuse.agent.Personalization
+import com.phoneuse.live.DEFAULT_LIVE_MODEL
+import com.phoneuse.live.DEFAULT_LIVE_VOICE
+import com.phoneuse.live.LiveTaskMode
 import com.phoneuse.security.KeystoreSecretBox
 import com.phoneuse.security.SecretBox
 import com.phoneuse.today.TodayLayout
@@ -72,6 +75,15 @@ class SettingsStore internal constructor(
 
     /** The chosen model of the chosen provider (each provider keeps its own, see [ModelProviders]). */
     val model: Flow<String> = store.data.map { ModelProviders.chosenModel(it, modeOf(it)) }
+
+    /** Gemini Live task execution: DIRECT (Live controls phone) or DELEGATE (hands off to active backend). */
+    val liveTaskMode: Flow<LiveTaskMode> = store.data.map { enumOf(it[LIVE_TASK_MODE], LiveTaskMode.DELEGATE) }
+
+    /** Gemini Live WebSocket model id. */
+    val liveModel: Flow<String> = store.data.map { it[LIVE_MODEL]?.takeIf { s -> s.isNotBlank() } ?: DEFAULT_LIVE_MODEL }
+
+    /** Gemini Live prebuilt speech voice name. */
+    val liveVoice: Flow<String> = store.data.map { it[LIVE_VOICE]?.takeIf { s -> s.isNotBlank() } ?: DEFAULT_LIVE_VOICE }
     /** Fast mode (priority tier); on until the user turns it off. */
     val fastMode: Flow<Boolean> = store.data.map { it[FAST_MODE] ?: DEFAULT_FAST_MODE }
     val reasoningEffort: Flow<ReasoningEffort> = store.data.map { prefs ->
@@ -399,6 +411,20 @@ class SettingsStore internal constructor(
         store.edit { it[SCREEN_CONTENT] = v.name }
     }
 
+    suspend fun setLiveTaskMode(v: LiveTaskMode) {
+        store.edit { it[LIVE_TASK_MODE] = v.name }
+    }
+
+    suspend fun setLiveModel(v: String) {
+        val cleaned = v.trim()
+        if (cleaned.isNotEmpty()) store.edit { it[LIVE_MODEL] = cleaned }
+    }
+
+    suspend fun setLiveVoice(v: String) {
+        val cleaned = v.trim()
+        if (cleaned.isNotEmpty()) store.edit { it[LIVE_VOICE] = cleaned }
+    }
+
     // Keystore AES-GCM is a Binder call (keystore2 / StrongBox): never on the caller's thread, which may be Main.
     private suspend fun openSecret(sealed: String): String? = withContext(Dispatchers.IO) { secrets.open(sealed) }
 
@@ -486,6 +512,9 @@ class SettingsStore internal constructor(
         private val DICTATION_WAIT_SECONDS = intPreferencesKey("dictation_wait_seconds")
         private val READ_ALOUD = booleanPreferencesKey("read_aloud")
         private val SCREEN_CONTENT = stringPreferencesKey("screen_content")
+        private val LIVE_TASK_MODE = stringPreferencesKey("live_task_mode")
+        private val LIVE_MODEL = stringPreferencesKey("live_model")
+        private val LIVE_VOICE = stringPreferencesKey("live_voice")
 
         private inline fun <reified E : Enum<E>> enumOf(name: String?, default: E): E =
             name?.let { n -> enumValues<E>().firstOrNull { it.name == n } } ?: default

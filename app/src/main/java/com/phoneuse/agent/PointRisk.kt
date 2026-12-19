@@ -30,7 +30,7 @@ internal object PointRisk {
     fun radiusPx(density: Float): Double = RADIUS_DP * density.coerceAtLeast(1f)
 
     fun judge(screen: CompressedScreen, x: Int, y: Int, swipe: Boolean = false): Verdict? {
-        val containing = screen.elements.entries.filter { (_, n) -> n.bounds.contains(x, y) }
+        val containing = screen.elements.entries.filter { (_, n) -> (n.uncovered ?: n.bounds).contains(x, y) }
         val hit = containing.minByOrNull { (_, n) -> n.bounds.area }
         val container = containing.filter { (_, n) -> n.clickable || n.longClickable }.minByOrNull { (_, n) -> n.bounds.area }
         val own = buildList {

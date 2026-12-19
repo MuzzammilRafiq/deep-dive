@@ -134,7 +134,7 @@ class ScreenSafetyTest {
         val (dev, _, ex) = setup(screen)
         val seen = ex.observe().screen!!
         dev.inner.snapshotHook = { snapshot -> dev.sessions++; snapshot }
-        val result = ex.execute(call("rotate", """{"x":540,"y":900,"direction":"clockwise","degrees":45}"""), seen)
+        val result = ex.execute(call("rotate", """{"x":500,"y":375,"direction":"clockwise","degrees":45}"""), seen)
         assertTrue(result.output, result.output.startsWith("STOPPED: the user used voice input"))
         assertTrue(dev.inner.gestures.isEmpty())
     }
@@ -143,7 +143,7 @@ class ScreenSafetyTest {
         val (dev, _, ex) = setup(screen)
         val seen = ex.observe().screen!!
         val readsBefore = dev.inner.calls.count { it == "snapshot()" }
-        val result = ex.execute(call("batch", """{"actions":[{"tool":"rotate","args":{"target":"Canvas","x":540,"y":900,"direction":"clockwise","degrees":45}}]}"""), seen)
+        val result = ex.execute(call("batch", """{"actions":[{"tool":"rotate","args":{"target":"Canvas","x":500,"y":375,"direction":"clockwise","degrees":45}}]}"""), seen)
         assertTrue(result.output, result.output.contains("coordinates only"))
         assertEquals(readsBefore, dev.inner.calls.count { it == "snapshot()" })
         assertTrue(dev.inner.gestures.isEmpty())
@@ -155,9 +155,9 @@ class ScreenSafetyTest {
         val device = object : DeviceController by inner {
             var sessions = 0
             override fun interruptions() = sessions
-            override suspend fun canCaptureScreen(): Boolean {
-                sessions++
-                return true
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage? {
+                if (marks == null) sessions++
+                return inner.screenImage(marks, width, height)
             }
         }
         val executor = ToolExecutor(device, FakeUserGate())

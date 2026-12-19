@@ -10,11 +10,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -51,7 +52,9 @@ import com.phoneuse.today.TodayLayout
 import com.phoneuse.ui.home.NudgeCards
 import com.phoneuse.ui.theme.MonoStyle
 import com.phoneuse.ui.theme.PuIcons
+import com.phoneuse.ui.theme.ButtonKind
 import com.phoneuse.ui.theme.PuButton
+import com.phoneuse.ui.theme.IconBtn
 import com.phoneuse.ui.theme.pu
 import kotlinx.coroutines.delay
 import java.time.ZoneId
@@ -78,10 +81,7 @@ val QUICK_ACTIONS get() = listOf(
 /** From this width the home takes board UnfoldedHome's layout (the unfolded two-pane chat column). */
 private val WIDE_HOME = 520.dp
 
-/**
- * Board Main (and UnfoldedHome when wide): date line, title, the nudge cards, the "오늘 챙길 것" tiles, 바로 해보기, and
- * the latest conversation.
- */
+/** A new chat, prompt suggestions and the editable Today board. */
 @Composable
 fun HomeContent(
     savedLayout: TodayLayout?,
@@ -128,6 +128,7 @@ fun HomeContent(
         val initial = remember(wide) { TodayLayout.default(wide) }
         val layout = savedLayout ?: initial
         val scroll = rememberScrollState()
+        var expanded by rememberSaveable { mutableStateOf(wide) }
         if (picker && layoutReady) {
             TodayWidgetPicker(layout, onDismiss = { picker = false }) { kind, width ->
                 picker = false
@@ -136,6 +137,7 @@ fun HomeContent(
                         if (current.slots.any { it.kind == kind }) current else current.put(kind, width)
                     }
                 }
+                expanded = true
                 edit(kind)
                 revealKind = kind
             }
@@ -150,17 +152,38 @@ fun HomeContent(
                     .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(if (wide) 18.dp else 22.dp),
             ) content@{
-                TodayHomeHeader(
-                    date = homeDateLine(now, zone), editing = editing, ready = layoutReady,
-                    onEdit = { edit(null) }, onAdd = { picker = true },
-                )
-
+                HomeGreeting(wide, enabled = !editing, onQuickAction = onQuickAction)
                 val nudges = remember(nudgeLog, now) { NudgeLog.active(nudgeLog, now) }
                 if (nudges.isNotEmpty()) NudgeCards(nudges, now, onNudgeAction, onNudgeClose)
 
-                if (layoutReady && layout.slots.isEmpty() && !editing) {
-                    PuButton(tr("Add your first widget", "첫 위젯 추가"), { picker = true }, Modifier.fillMaxWidth())
-                } else if (layoutReady) {
+                val date = homeDateLine(now, zone)
+                if (expanded || editing) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) {
+                            TodayHomeHeader(
+                                date = date, editing = editing, ready = layoutReady,
+                                onEdit = { edit(null) }, onAdd = { picker = true },
+                            )
+                        }
+                        if (!editing) IconBtn(PuIcons.ChevronUp, tr("Collapse Today", "오늘 접기"), { expanded = false })
+                    }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                            .clickable(role = Role.Button, onClickLabel = tr("Expand Today", "오늘 펼치기")) { expanded = true }
+                            .heightIn(min = 60.dp).padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(PuIcons.Calendar, null, tint = c.text2, modifier = Modifier.size(20.dp))
+                        Text(tr("Today", "오늘 챙길 것"), fontWeight = FontWeight.SemiBold, color = c.text)
+                        Text(date, Modifier.weight(1f), fontSize = 13.sp, color = c.textSub, textAlign = TextAlign.End)
+                        Icon(PuIcons.ChevronDown, null, tint = c.textSub, modifier = Modifier.size(16.dp))
+                    }
+                }
+                if (layoutReady && expanded && layout.slots.isEmpty() && !editing) {
+                    PuButton(tr("Add your first widget", "첫 위젯 추가"), { picker = true }, Modifier.fillMaxWidth(), kind = ButtonKind.OUTLINE)
+                } else if (layoutReady && (expanded || editing)) {
                     TodayWidgetBoard(
                         tiles = tiles, actions = tileActions, layout = layout, scrollState = scroll,
                         editing = editing, selected = selected,
@@ -173,45 +196,29 @@ fun HomeContent(
                 }
 
                 if (editing) return@content
-                if (wide) {
-                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for (qa in QUICK_ACTIONS) QuickTile(qa, Modifier.weight(1f).fillMaxHeight(), label = qa.short) { onQuickAction(qa) }
-                    }
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(tr("Try it now", "바로 해보기"), Modifier.padding(horizontal = 4.dp), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = c.textSub)
-                        for (row in QUICK_ACTIONS.chunked(3)) {
-                            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                for (qa in row) QuickTile(qa, Modifier.weight(1f).fillMaxHeight()) { onQuickAction(qa) }
-                            }
-                        }
-                    }
-                }
-
                 if (latest != null) {
-                    Column {
-                        Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .clickable(role = Role.Button) { onContinue(latest.id) }
-                                .padding(horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                buildAnnotatedString {
-                                    withStyle(androidx.compose.ui.text.SpanStyle(color = c.textSub)) { append(tr("Continue · ", "이어서 · ")) }
-                                    append(latest.title.ifBlank { tr("New chat", "새 대화") })
-                                },
-                                Modifier.weight(1f),
-                                fontSize = 14.sp,
-                                color = c.text,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(relativeDay(latest.updatedAt, now, zone), style = MonoStyle, fontSize = 12.5.sp, color = c.textSub)
-                        }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(c.surface)
+                            .clickable(role = Role.Button) { onContinue(latest.id) }
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            buildAnnotatedString {
+                                withStyle(androidx.compose.ui.text.SpanStyle(color = c.textSub)) { append(tr("Continue · ", "이어서 · ")) }
+                                append(latest.title.ifBlank { tr("New chat", "새 대화") })
+                            },
+                            Modifier.weight(1f).padding(end = 10.dp),
+                            fontSize = 14.sp,
+                            color = c.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(relativeDay(latest.updatedAt, now, zone), style = MonoStyle, fontSize = 12.5.sp, color = c.textSub)
                     }
                 }
             }
@@ -230,22 +237,63 @@ fun HomeContent(
     }
 }
 
-/** 78dp tall while its label fits on one line; a label that does not fit wraps and the tile grows, never clips. */
 @Composable
-private fun QuickTile(qa: QuickAction, modifier: Modifier, label: String = qa.label, onClick: () -> Unit) {
+private fun HomeGreeting(wide: Boolean, enabled: Boolean, onQuickAction: (QuickAction) -> Unit) {
     val c = pu
-    val shape = RoundedCornerShape(16.dp)
     Column(
-        modifier
-            .heightIn(min = 78.dp)
-            .clip(shape)
-            .background(c.surface)
-            .border(1.dp, c.line, shape)
-            .clickable(role = Role.Button, onClickLabel = tr("Put an example in the input", "입력창에 예시 넣기"), onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.SpaceBetween,
+        Modifier.fillMaxWidth().padding(top = if (wide) 16.dp else 64.dp, bottom = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(qa.icon(), null, tint = if (qa.accent) c.accent else c.text, modifier = Modifier.size(22.dp))
-        Text(label, Modifier.padding(top = 4.dp), fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.text)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+            VdBadge()
+            Text(tr("Phone assistant", "휴대폰 도우미"), fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.textSub)
+        }
+        Text(
+            tr("How can I help?", "무엇을 도와드릴까요?"),
+            Modifier.padding(top = 16.dp, bottom = 26.dp),
+            fontSize = 32.sp, lineHeight = 40.sp, letterSpacing = (-1).sp,
+            fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, color = c.text,
+        )
+        // Two rows share a scroll position so the final pair remains available on narrow screens.
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            // At phone widths, reveal the next pair's icons as a scroll hint.
+            val chipWidth = if (maxWidth >= 478.dp) (maxWidth - 16.dp) / 3
+                else ((maxWidth - 54.dp) / 2).coerceAtLeast(154.dp)
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (pair in QUICK_ACTIONS.chunked(2)) {
+                    Column(Modifier.width(chipWidth), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (qa in pair) {
+                            Row(
+                                Modifier.fillMaxWidth().clip(CircleShape).background(c.surface)
+                                    .border(1.dp, c.line, CircleShape)
+                                    .clickable(enabled = enabled, role = Role.Button, onClickLabel = tr("Put an example in the input", "입력창에 예시 넣기")) {
+                                        onQuickAction(qa)
+                                    }
+                                    .heightIn(min = 50.dp).padding(horizontal = 14.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(qa.icon(), null, tint = if (qa.accent) c.accent else c.text2, modifier = Modifier.size(18.dp))
+                                Text(qa.label, fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium, color = c.text)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun VdBadge() {
+    Box(
+        Modifier.clip(RoundedCornerShape(12.dp)).background(pu.primary)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text("VD", fontSize = 17.sp, lineHeight = 21.sp, letterSpacing = (-0.7).sp, fontWeight = FontWeight.Bold, color = pu.onPrimary)
     }
 }

@@ -15,6 +15,12 @@ import com.phoneuse.chat.SqliteConversationSearch
 import com.phoneuse.connectors.ConnectorStore
 import com.phoneuse.connectors.Connectors
 import com.phoneuse.files.AttachmentStore
+import com.phoneuse.live.AndroidLiveForegroundHost
+import com.phoneuse.live.GeminiLiveClient
+import com.phoneuse.live.GeminiLiveController
+import com.phoneuse.live.LiveAudioEngine
+import com.phoneuse.live.LiveSessionController
+import com.phoneuse.live.NoOpLiveSessionController
 import com.phoneuse.memory.SqliteMemoryStore
 import com.phoneuse.usage.UsageStore
 import com.phoneuse.ui.chat.ConversationDrafts
@@ -40,6 +46,8 @@ object AppGraph {
     lateinit var chats: ChatRepository
         private set
     lateinit var runner: AgentRunner
+        private set
+    var live: LiveSessionController = NoOpLiveSessionController
         private set
     lateinit var usage: UsageStore
         private set
@@ -67,6 +75,9 @@ object AppGraph {
 
     /** True while MainActivity is started; the runner only posts its result notification when false. */
     val uiVisible = MutableStateFlow(false)
+
+    /** True while the full-screen LiveVoiceScreen is visible in foreground; hides the floating bubble there. */
+    val liveScreenVisible = MutableStateFlow(false)
 
     fun init(context: Context) {
         val app = context.applicationContext
@@ -134,6 +145,15 @@ object AppGraph {
             log = { android.util.Log.w("Connectors", it) },
         )
         runner = AgentRunner(app, settings, http, chats, uiVisible, usage, memories, memories, SqliteConversationSearch(app), connectors, routes = memories)
+        live = GeminiLiveController(
+            context = app,
+            settings = settings,
+            runner = runner,
+            chats = chats,
+            transportFactory = { GeminiLiveClient(http) },
+            audioFactory = { LiveAudioEngine(app) },
+            foregroundHost = AndroidLiveForegroundHost(app),
+        )
         // A run the previous process died in left its question unanswered: say so in that conversation.
         val startedAt = System.currentTimeMillis()
         scope.launch {
@@ -198,6 +218,7 @@ object AppGraph {
     suspend fun wipeAll(context: Context): List<String> {
         val app = context.applicationContext
         return scope.async {
+            live.stop()
             runner.stopAndWait()
             withContext(Dispatchers.Main.immediate) { ConversationDrafts.clear() }
             FullWipe.run(app)

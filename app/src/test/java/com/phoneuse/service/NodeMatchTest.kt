@@ -18,6 +18,7 @@ class NodeMatchTest {
     }
 
     @Test fun pathNodeWithOtherTextOrClassIsNot() {
+        assertFalse(NodeMatch.atPath(button, button.className, "replaced", button.text, null, button.bounds))
         assertFalse(NodeMatch.atPath(button, "android.widget.Button", "com.app:id/send", "삭제", null, Bounds(0, 0, 10, 10)))
         assertFalse(NodeMatch.atPath(button, "android.widget.TextView", "com.app:id/send", "보내기", null, button.bounds))
         val anonymous = button.copy(text = null, viewId = null)

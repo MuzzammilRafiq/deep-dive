@@ -16,6 +16,11 @@ enum class SettleKind { ACTION, APP, LINK }
 /** Element [index] of the screen list, drawn at [bounds] (display pixels) on a marked screenshot. */
 data class ScreenMark(val index: Int, val bounds: Bounds)
 
+data class SwipePath(val x1: Int, val y1: Int, val x2: Int, val y2: Int)
+
+/** Hash the pixels before adding marks, so plain and labelled reads can be compared. */
+data class ScreenImage(val jpeg: ByteArray, val visualHash: Long)
+
 data class AppInfo(val packageName: String, val label: String)
 
 class ServiceUnavailableException : Exception("accessibility service unavailable")
@@ -34,6 +39,13 @@ interface DeviceController {
      * can match what it sees to the numbered screen list. JPEG; null on a secure screen.
      */
     suspend fun markedScreenshot(marks: List<ScreenMark>): ByteArray? = screenshot()
+    /** Monotonic UI change counter. Read before walking the tree and after encoding its image. */
+    fun screenRevision(): Long = 0
+    suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage? {
+        val jpeg = (if (marks == null) screenshot() else markedScreenshot(marks)) ?: return null
+        return ScreenImage(jpeg, jpeg.contentHashCode().toLong())
+    }
+
     suspend fun tap(x: Int, y: Int): Boolean
     suspend fun longPress(x: Int, y: Int): Boolean
 
@@ -42,6 +54,8 @@ interface DeviceController {
      * overlay that blocks the user's touches, so nothing has to be lifted. False when it cannot; tap instead.
      */
     suspend fun click(node: UiNode, long: Boolean = false): Boolean = false
+    /** The actual path after avoiding Android's edge gesture zones. Risk checks use this start. */
+    fun planSwipe(x1: Int, y1: Int, x2: Int, y2: Int) = SwipePath(x1, y1, x2, y2)
     suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long = 300): Boolean
 
     /** Two fingers around (x, y): spreading apart when [zoomIn] (a map or photo grows), closing in otherwise. */

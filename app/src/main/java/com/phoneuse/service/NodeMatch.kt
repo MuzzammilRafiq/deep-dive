@@ -18,6 +18,7 @@ internal object NodeMatch {
      */
     fun atPath(expected: UiNode, cls: String?, viewId: String?, text: String?, desc: String?, b: Bounds): Boolean {
         if (expected.className != null && cls != expected.className) return false
+        if (expected.viewId != null && viewId != null && expected.viewId != viewId) return false
         if (b == expected.bounds) return true
         val keys = listOf(expected.viewId to viewId, expected.text to text, expected.contentDescription to desc)
         if (keys.all { it.first == null }) return false

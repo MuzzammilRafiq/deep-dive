@@ -7,6 +7,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.runtime.remember
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -84,11 +89,12 @@ fun Composer(
     // A confirmation hides the mic. Keep the words that were already visible.
     LaunchedEffect(voice, showMic) { if (!showMic) voice.interrupt() }
     val hasText = value.text.isNotBlank()
-    val shape = RoundedCornerShape(26.dp)
+    val shape = RoundedCornerShape(30.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
     val border by animateColorAsState(
         when {
-            listening -> c.accentBorder
-            running -> c.line
+            listening || focused -> c.accentBorder
             else -> c.inputBorder
         },
         label = "composerBorder",
@@ -96,11 +102,10 @@ fun Composer(
     Box(
         modifier
             .fillMaxWidth()
-            .then(if (running) Modifier.shadow(3.dp, shape, ambientColor = c.text, spotColor = c.text) else Modifier)
-            .clip(shape)
+            .shadow(if (focused) 7.dp else 4.dp, shape)
             .background(c.surface)
             .border(1.dp, border, shape)
-            .padding(5.dp),
+            .padding(8.dp),
     ) {
         AnimatedContent(
             targetState = listening,
@@ -126,11 +131,12 @@ fun Composer(
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         if (value.text.isEmpty()) {
-                            Text(placeholder, fontSize = 16.sp, lineHeight = 22.sp, color = c.textSub, maxLines = 1)
+                            Text(placeholder, fontSize = 16.sp, lineHeight = 22.sp, color = c.textSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         BasicTextField(
                             value = value,
                             onValueChange = onValueChange,
+                            interactionSource = interaction,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .focusRequester(focusRequester)
@@ -141,9 +147,18 @@ fun Composer(
                             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                         )
                     }
-                    if (showMic) IconBtn(PuIcons.Mic, tr("Voice input", "음성 입력"), onClick = voice::toggle, tint = c.textSub)
+                    if (showMic) IconBtn(PuIcons.Mic, tr("Voice input", "음성 입력"), onClick = voice::toggle, tint = c.text2)
                     if (running && hasText) IconBtn(PuIcons.Send, tr("Send instruction", "지시 보내기"), onSend, tint = c.text, iconSize = 20.dp)
-                    if (running) StopCircle(onStop) else SendCircle(onSend, enabled = hasText || hasAttachments)
+                    AnimatedContent(
+                        targetState = running,
+                        transitionSpec = {
+                            (fadeIn(tween(150)) + scaleIn(tween(180), initialScale = 0.75f)) togetherWith
+                                (fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.75f))
+                        },
+                        label = "composerAction",
+                    ) { stop ->
+                        if (stop) StopCircle(onStop) else SendCircle(onSend, enabled = hasText || hasAttachments)
+                    }
                 }
             }
         }
@@ -158,7 +173,7 @@ private fun AttachButton(open: Boolean, onClick: () -> Unit) {
         Modifier
             .size(44.dp)
             .clip(CircleShape)
-            .background(if (open) c.primary else c.bg)
+            .background(if (open) c.primary else c.segmentBg)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = if (open) tr("Close attachments", "첨부 닫기") else tr("Attach screen, photo or file", "화면, 사진, 파일 첨부") },
         contentAlignment = Alignment.Center,
@@ -167,7 +182,7 @@ private fun AttachButton(open: Boolean, onClick: () -> Unit) {
             if (open) PuIcons.Close else PuIcons.Plus,
             contentDescription = null,
             tint = if (open) c.onPrimary else c.text,
-            modifier = Modifier.size(if (open) 18.dp else 20.dp),
+            modifier = Modifier.size(if (open) 20.dp else 22.dp),
         )
     }
 }

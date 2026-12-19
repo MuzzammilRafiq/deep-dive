@@ -88,7 +88,7 @@ internal object RouteReplay {
         } else if (done > 0) {
             // The part that ran, so the run that finishes by hand learns the whole way again.
             val ran = buildJsonObject { put("actions", actions) }
-            recorder.step(InputItem.FunctionCall(call.callId, "batch", ran.toString()), current, result.output)
+            recorder.step(InputItem.FunctionCall(call.callId, "batch", ran.toString()), current, result.output, fromReplay = true)
         }
         val head = if (ok) "Route $id done." else "Route $id stopped; carry on from this screen yourself."
         return result.copy(output = head + "\n" + result.output)

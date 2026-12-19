@@ -123,6 +123,8 @@ class ToolExecutor(
     appContext: android.content.Context? = null,
     /** Settings "AI 안전 검사": the acting model's inline risk declaration counts (see [RiskJudge]); false = keywords only. */
     private val inlineRisk: Boolean = false,
+    /** Use quick-settle + ScreenWatch speculation (true in AgentLoop; false when caller has no ScreenWatch). */
+    private val speculate: Boolean = true,
     /** Builds the run's tool modules; tests may add one (see [ToolRegistry] for adding a module for real). */
     registry: (ToolDeps) -> List<ToolModule> = ToolRegistry::modules,
 ) {
@@ -284,8 +286,8 @@ class ToolExecutor(
     /** Apps checked this run (see [checkedScreen]): true for a confirmed block, false for a previous success. */
     private val protectedApps = HashMap<String, Boolean>()
 
-    private class ScreenRead(val tree: ScreenSnapshot, val session: Int?) {
-        val screen = TreeCompressor.compress(tree)
+    private class ScreenRead(val tree: ScreenSnapshot, val session: Int?, val revision: Long) {
+        var screen = TreeCompressor.compress(tree)
         var captureSucceeded = false
     }
 
@@ -397,7 +399,7 @@ class ToolExecutor(
             return when (name) {
                 "list_apps" -> listApps(args.str("query"))
                 "screenshot" -> screenshotTool()
-                "get_screen" -> observe()
+                "get_screen" -> if (args.bool("screenshot") == false) screenResult("", refresh(), includeImage = false) else observe()
                 "batch" -> batch(args, current ?: return error("no screen"), context)
                 in BATCH_TOOLS -> {
                     // The settle compares against the live screen the step acted on, when it read one.
@@ -411,7 +413,10 @@ class ToolExecutor(
                         // app may still answer after the quick settle, so it looks once more before touching.
                         if (clickedAt != null) {
                             settled = settled(result, baseline = baseline)
-                            if (unchanged(settled, baseline) && device.tap(clickedAt.first, clickedAt.second)) {
+                            if (unchanged(settled, baseline) && baseline != null && actionSession == device.interruptions() &&
+                                sameContact(clickedAt.first, clickedAt.second, baseline, checkNotNull(settled.screen)) &&
+                                device.tap(clickedAt.first, clickedAt.second)
+                            ) {
                                 settled = settled(result, name, baseline)
                             }
                         }
@@ -486,7 +491,9 @@ class ToolExecutor(
     /** True when [result] shows exactly the screen [baseline] showed: not even a number moved. */
     private fun unchanged(result: ToolResult, baseline: CompressedScreen?): Boolean {
         val after = result.screen ?: return false
-        return baseline != null && ScreenJournal.exactPrint(after) == ScreenJournal.exactPrint(baseline)
+        return baseline != null && !after.captureBlocked && after.packageName == baseline.packageName &&
+            after.displayWidth == baseline.displayWidth && after.displayHeight == baseline.displayHeight &&
+            after.text == baseline.text && after.visualHash == baseline.visualHash
     }
 
     /** The live screen: [live] when the caller just read it (batch steps after the first), else read now. */
@@ -503,6 +510,7 @@ class ToolExecutor(
         args: JsonObject,
         screenOrNull: CompressedScreen?,
         live: CompressedScreen? = null,
+        legacySwipe: Boolean = false,
         onPartial: suspend (ActionFact) -> Unit,
     ): String? {
         actedOn = null
@@ -518,10 +526,12 @@ class ToolExecutor(
                 val judgeAround = atPoint || initial.index?.let { before.fullLabels[it] }.isNullOrBlank()
                 val gate = allowed(tool, initial.index, before, args, if (judgeAround) initial.x to initial.y else null)
                 if (gate == Gate.DENIED) return null
+                if (atPoint && !sameContact(initial.x, initial.y, seen, before)) throw StaleTarget(before)
                 // A confirmation already re-read the screen. A change while the card was up precedes the tap.
                 val now = if (gate == Gate.PASSED) before else checkNotNull(lastRead).screen
                 val t = if (now === before) initial else {
                     val fresh = if (atPoint) {
+                        checkDisplay(before, now)
                         if (!sameContact(initial.x, initial.y, before, now)) throw StaleTarget(now)
                         pointTarget(initial.x, initial.y, now)
                     } else indexedTarget(checkNotNull(initial.index), before, now)
@@ -535,18 +545,24 @@ class ToolExecutor(
                 // An element is clicked as itself first (works under the touch blocker); a point, or an element
                 // that cannot be clicked that way, gets a real touch.
                 val long = tool == "long_press"
-                val clicked = t.index?.let { now.elements[it] }?.let { device.click(it, long) } == true
+                val clicked = !atPoint && t.index?.let { now.elements[it] }?.let { device.click(it, long) } == true
                 // Never a second touch on something the user confirmed: that could send or pay twice.
-                if (clicked && !long && gate == Gate.PASSED) clickFallback = t.x to t.y
+                if (clicked && screenshots && !long && gate == Gate.PASSED && now.visualHash != null) clickFallback = t.x to t.y
                 val ok = clicked || if (long) device.longPress(t.x, t.y) else device.tap(t.x, t.y)
                 if (!ok) throw StepFail("$tool failed")
                 tappedIndex = t.index
             }
             "type_text" -> {
                 val seen = need(screenOrNull)
-                val asked = args.requireInt("index")
+                val asked = args.int("index")
                 val now = liveScreen(live)
-                val index = liveIndex(asked, seen, now)
+                val index = if (asked != null) liveIndex(asked, seen, now) else {
+                    val focused = seen.elements.entries.singleOrNull { it.value.focused && it.value.editable }?.key
+                        ?: throw StepFail("no unique focused editable field; tap a field or provide its index")
+                    liveIndex(focused, seen, now).also {
+                        if (!element(it, now).focused) throw StaleTarget(now)
+                    }
+                }
                 val node = element(index, now)
                 if (node.password || isPasswordField(node)) throw StepFail("password field — use hand_to_user")
                 if (isSensitiveField(node)) throw StepFail("card or ID number field — use hand_to_user")
@@ -562,10 +578,15 @@ class ToolExecutor(
                 ) {
                     return null
                 }
-                if (!device.setText(node, text)) throw StepFail("$tool failed")
+                val verified = checkNotNull(lastRead).screen
+                val field = element(liveIndex(index, now, verified), verified)
+                if (!field.editable || !field.enabled || field.password || isPasswordField(field) || isSensitiveField(field) ||
+                    (asked == null && !field.focused) || field.viewId != node.viewId || field.windowId != node.windowId
+                ) throw StaleTarget(verified)
+                if (!device.setText(field, text)) throw StepFail("$tool failed")
                 if (args.bool("submit") == true) {
                     onPartial(ActionFact.Dispatched(tool, canObserve = false))
-                    if (!device.imeEnter(node)) throw StepFail("$tool failed", ActionFact.TextSubmitFailed)
+                    if (!device.imeEnter(field)) throw StepFail("$tool failed", ActionFact.TextSubmitFailed)
                 }
             }
             "scroll" -> {
@@ -579,28 +600,43 @@ class ToolExecutor(
                 if (!device.scroll(node, direction)) throw StepFail("$tool failed")
             }
             "swipe" -> {
-                need(screenOrNull)
+                val seen = need(screenOrNull)
                 val duration = (args.int("duration_ms") ?: DEFAULT_SWIPE_MS).toLong()
-                val x1 = args.requireInt("x1")
-                val y1 = args.requireInt("y1")
-                val x2 = args.requireInt("x2")
-                val y2 = args.requireInt("y2")
+                // Saved routes from before normalized coordinates contain display pixels.
+                fun endpoint(suffix: String): Pair<Int, Int> {
+                    if (!legacySwipe) return position(args, seen, suffix)
+                    val x = args.requireInt("x$suffix")
+                    val y = args.requireInt("y$suffix")
+                    if (x !in 0 until seen.displayWidth || y !in 0 until seen.displayHeight) throw StaleTarget(seen)
+                    return x to y
+                }
+                val (startX, startY) = endpoint("1")
+                val (endX, endY) = endpoint("2")
+                val path = device.planSwipe(startX, startY, endX, endY)
+                val (x1, y1, x2, y2) = path
                 // A swipe that barely moves lands as a tap and is judged like one; a real swipe may be a slider
                 // ("밀어서 결제"), so its start element and container are judged, never the text around it.
                 val now = liveScreen(live)
+                checkDisplay(seen, now)
                 val asTap = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()) < TAP_SLOP_PX
                 if (allowed(tool, pointTarget(x1, y1, now).index, now, args, x1 to y1, swipe = !asTap) == Gate.DENIED) return null
+                val verified = checkNotNull(lastRead).screen
+                checkDisplay(now, verified)
+                if (device.planSwipe(startX, startY, endX, endY) != path ||
+                    !sameContact(x1, y1, seen, now) || !sameContact(x1, y1, now, verified)
+                ) throw StaleTarget(verified)
                 if (!device.swipe(x1, y1, x2, y2, duration)) throw StepFail("$tool failed")
             }
             "pinch" -> {
-                need(screenOrNull)
+                val seen = need(screenOrNull)
                 val zoomIn = when (args.requireStr("zoom")) {
                     "in" -> true
                     "out" -> false
                     else -> throw ArgException("zoom must be in or out")
                 }
-                liveScreen(live)
-                if (!device.pinch(args.requireInt("x"), args.requireInt("y"), zoomIn)) throw StepFail("$tool failed")
+                val (x, y) = position(args, seen)
+                checkDisplay(seen, liveScreen(live))
+                if (!device.pinch(x, y, zoomIn)) throw StepFail("$tool failed")
             }
             in TWO_FINGER_TOOLS -> return twoFingerStep(tool, args, need(screenOrNull), live, seenInterruptions ?: device.interruptions())
             "press_key" -> {
@@ -623,7 +659,7 @@ class ToolExecutor(
         if (args?.containsKey("target") == true) throw ArgException("two-finger gestures take coordinates only")
     }
 
-    private fun planTwoFinger(tool: String, args: JsonObject): TwoFingerGesture {
+    private fun planTwoFinger(tool: String, args: JsonObject, seen: CompressedScreen): TwoFingerGesture {
         val plan = if (tool == "rotate") {
             val degrees = args.requireInt("degrees")
             if (degrees !in 1..180) throw ArgException("degrees must be between 1 and 180")
@@ -632,16 +668,16 @@ class ToolExecutor(
                 "counterclockwise" -> -degrees
                 else -> throw ArgException("direction must be clockwise or counterclockwise")
             }
-            val spread = args.int("spread_px")
-            if (spread != null && (spread <= 0 || args.prim("spread_px")?.isString == true)) {
-                throw ArgException("spread_px must be a positive integer")
+            val (x, y) = position(args, seen)
+            if ("spread_px" in args) throw ArgException("use normalized spread")
+            val spread = args.int("spread")?.let {
+                if (it !in 1..1000 || args.prim("spread")?.isString == true) throw ArgException("spread must be an integer in 1..1000")
+                seen.coordinates.x(it).coerceAtLeast(1)
             }
-            device.planRotate(args.requireInt("x"), args.requireInt("y"), angle, spread)
+            device.planRotate(x, y, angle, spread)
         } else {
-            val x1 = args.requireInt("x1")
-            val y1 = args.requireInt("y1")
-            val x2 = args.requireInt("x2")
-            val y2 = args.requireInt("y2")
+            val (x1, y1) = position(args, seen, "1")
+            val (x2, y2) = position(args, seen, "2")
             if (x1 == x2 && y1 == y2) throw ArgException("the swipe must move")
             device.planTwoFingerSwipe(x1, y1, x2, y2)
         }
@@ -658,11 +694,12 @@ class ToolExecutor(
         checkSession()
         val duration = if (tool == "rotate") 400 else args.int("duration_ms") ?: DEFAULT_SWIPE_MS
         if (duration !in 1..10_000) throw ArgException("duration_ms must be between 1 and 10000")
-        val plan = planTwoFinger(tool, args)
+        val plan = planTwoFinger(tool, args, seen)
         suspend fun checkScreen(before: CompressedScreen, fresh: CompressedScreen) {
             // Each check needs its own capture: a past success cannot authorize a new view in the same app.
             val visible = requireVisible(fresh, freshCapture = true)
-            if (visible !== fresh) throw StaleTarget(visible)
+            if (visible.elements !== fresh.elements) throw StaleTarget(visible)
+            actedOn = visible
             if (before.packageName != fresh.packageName ||
                 before.displayWidth != fresh.displayWidth || before.displayHeight != fresh.displayHeight ||
                 plan.starts.any { (x, y) -> !sameContact(x, y, before, fresh) }
@@ -699,8 +736,8 @@ class ToolExecutor(
         checkSession()
         if (!device.executeTwoFinger(plan, duration.toLong())) throw StepFail("$tool failed")
         return if (plan is TwoFingerGesture.Rotation) {
-            val (left, right) = plan.starts
-            "OK — pivot (${plan.cx}, ${plan.cy}), finger starts $left and $right"
+            val (left, right) = plan.starts.map { (x, y) -> seen.coordinates.model(x, y) }
+            "OK — pivot ${seen.coordinates.model(plan.cx, plan.cy)}, finger starts $left and $right"
         } else "OK"
     }
 
@@ -735,7 +772,7 @@ class ToolExecutor(
 
     /** Whether [args] of screen tool [name] point at an element number or a screen position. */
     private fun namesSpot(name: String, args: JsonObject): Boolean = when (name) {
-        in COORDINATE_GESTURES -> true
+        "type_text", in COORDINATE_GESTURES -> true
         "batch" -> (args["actions"] as? JsonArray).orEmpty().any { a ->
             val action = a as? JsonObject ?: return@any false
             val tool = (action["tool"] as? JsonPrimitive)?.content
@@ -802,10 +839,22 @@ class ToolExecutor(
     private fun liveTarget(args: JsonObject, seen: CompressedScreen, now: CompressedScreen): Target {
         val index = args.int("index")
         if (index != null) return indexedTarget(index, seen, now)
-        val x = args.int("x")
-        val y = args.int("y")
-        if (x == null || y == null) throw ArgException("index or x and y required")
+        checkDisplay(seen, now)
+        val (x, y) = position(args, seen)
         return pointTarget(x, y, now)
+    }
+
+    private fun position(args: JsonObject, screen: CompressedScreen, suffix: String = ""): Pair<Int, Int> {
+        val x = args.requireInt("x$suffix")
+        val y = args.requireInt("y$suffix")
+        if (x !in 0..1000 || y !in 0..1000) throw ArgException("coordinates must be in 0..1000")
+        if (screen.displayWidth <= 0 || screen.displayHeight <= 0) throw StepFail("display unavailable")
+        return screen.coordinates.x(x) to screen.coordinates.y(y)
+    }
+
+    private fun checkDisplay(seen: CompressedScreen, now: CompressedScreen) {
+        if (seen.packageName != now.packageName || seen.displayWidth != now.displayWidth ||
+            seen.displayHeight != now.displayHeight) throw StaleTarget(now)
     }
 
     private fun indexedTarget(index: Int, seen: CompressedScreen, now: CompressedScreen): Target {
@@ -830,7 +879,12 @@ class ToolExecutor(
      */
     private fun sameElement(index: Int, seen: CompressedScreen, now: CompressedScreen): Int? {
         val want = identity(index, seen) ?: return null
-        if (identity(index, now) == want) return index
+        if (identity(index, now) == want) {
+            val old = seen.elements.getValue(index)
+            val fresh = now.elements.getValue(index)
+            if (old.viewId != null && fresh.viewId != old.viewId) return null
+            return index
+        }
         now.elements.keys.singleOrNull { identity(it, now) == want }?.let { return it }
 
         if (seen.packageName != now.packageName) return null
@@ -870,7 +924,7 @@ class ToolExecutor(
     /** The smallest element containing (x, y), if any. */
     private fun pointTarget(x: Int, y: Int, screen: CompressedScreen): Target {
         val hit = screen.elements.entries
-            .filter { (_, n) -> x >= n.bounds.left && x < n.bounds.right && y >= n.bounds.top && y < n.bounds.bottom }
+            .filter { (_, n) -> (n.uncovered ?: n.bounds).containsPoint(x, y) }
             .minByOrNull { (_, n) -> (n.bounds.right - n.bounds.left).toLong() * (n.bounds.bottom - n.bounds.top) }
         return Target(x, y, hit?.key)
     }
@@ -1066,7 +1120,10 @@ class ToolExecutor(
                     }
                     working = fresh
                 }
-                val result = runStep(tool, stepArgs, working, live = if (n >= 2 || target != null) working else null) { fact ->
+                val result = runStep(
+                    tool, stepArgs, working, live = if (n >= 2 || target != null) working else null,
+                    legacySwipe = replaying && tool == "swipe" && obj["coordinates"] == null,
+                ) { fact ->
                     context.recordFact(ActionFact.Batch(sent, actions.size, fact, readable = false))
                 }
                 if (result == null) {
@@ -1183,7 +1240,7 @@ class ToolExecutor(
                 device.waitForIdle()
                 null
             }
-            else -> if (Speculation.enabled) {
+            else -> if (speculate && Speculation.enabled) {
                 val quick = device.settleQuick(baseline?.text, settleKind(afterTool, baseline))
                 remaining = quick.remainingMs
                 quick.how
@@ -1195,15 +1252,15 @@ class ToolExecutor(
         val readStart = System.nanoTime()
         val screen = readTree()
         clock.read(sinceMs(readStart), screen.text.length)
-        if (remaining > 0) watch = ScreenWatch(screen.text.hashCode(), remaining, ScreenJournal.fingerprint(screen))
+        if (remaining > 0) watch = ScreenWatch(screen.text.hashCode(), remaining, ScreenJournal.treeFingerprint(screen))
         return screen
     }
 
     /**
-     * The live screen's [ScreenJournal.fingerprint] (digits left out), read without waiting and without touching
+     * The live screen's [ScreenJournal.treeFingerprint] (digits left out), read without waiting and without touching
      * the interruption count; for the speculative watch, which ignores a ticking clock or a progress number.
      */
-    suspend fun liveFingerprint(): Int = ScreenJournal.fingerprint(TreeCompressor.compress(device.snapshot()))
+    suspend fun liveFingerprint(): Int = ScreenJournal.treeFingerprint(TreeCompressor.compress(device.snapshot()))
 
     private fun sinceMs(startNs: Long) = (System.nanoTime() - startNs) / 1_000_000
 
@@ -1226,34 +1283,26 @@ class ToolExecutor(
 
     /** Reuse a checked read only while the complete tree, including window IDs and bounds, still matches. */
     private suspend fun readTree(): CompressedScreen {
+        val revision = device.screenRevision()
         val tree = device.snapshot()
         val previous = lastRead
-        if (previous != null && previous.session == seenInterruptions && !tree.truncated &&
+        if (previous != null && previous.revision == revision && previous.session == seenInterruptions && !tree.truncated &&
             tree.packageName != null && tree.roots.isNotEmpty() && previous.tree == tree
         ) return previous.screen
-        return ScreenRead(tree, seenInterruptions).also { lastRead = it }.screen
+        return ScreenRead(tree, seenInterruptions, revision).also { lastRead = it }.screen
     }
 
     private suspend fun settled(head: String, afterTool: String? = null, baseline: CompressedScreen? = null): ToolResult =
         screenResult(head, refresh(afterTool, baseline))
 
-    private suspend fun screenResult(head: String, screen: CompressedScreen): ToolResult {
+    private suspend fun screenResult(head: String, screen: CompressedScreen, includeImage: Boolean = screenshots): ToolResult {
         val prefix = if (head.isEmpty()) "# Screen\n" else "$head\n\n# Screen\n"
         return try {
-            val (visible, image) = checkedScreen(screen, if (screenshots) Capture.MARKED else Capture.PROBE)
+            val (visible, image) = checkedScreen(screen, if (includeImage) Capture.MARKED else Capture.PROBE)
             ToolResult(prefix + visible.text, visible, image, null, fact = ActionFact.Read)
         } catch (e: WithheldScreen) {
             withheldResult(prefix, e.screen)
         }
-    }
-
-    /**
-     * The screenshot that goes with every screen read (vision first): each listed element that can be acted on is
-     * outlined and tagged with its number, so what the model sees matches the list it acts by.
-     */
-    private suspend fun markedScreenshot(screen: CompressedScreen): ByteArray? {
-        val start = System.nanoTime()
-        return device.markedScreenshot(marks(screen)).also { clock.shot(sinceMs(start)) }
     }
 
     /** The elements a marked screenshot tags: the actionable ones, or every listed one on a screen with none. */
@@ -1268,22 +1317,31 @@ class ToolExecutor(
 
     /** A past success cannot authorize a new view in the same app. Each published image doubles as its check. */
     private suspend fun checkedScreen(
-        screen: CompressedScreen, capture: Capture, retryFor: String? = null,
+        screen: CompressedScreen, capture: Capture, retryFor: String? = null, resynced: Boolean = false,
     ): Pair<CompressedScreen, ByteArray?> {
         val pkg = screen.packageName
         val read = lastRead
         read?.captureSucceeded = false
         if (protectedApps[pkg] == true) throw WithheldScreen(screen)
-        val image = when (capture) {
-            Capture.PROBE -> null
-            Capture.MARKED -> markedScreenshot(screen)
-            Capture.PLAIN -> device.screenshot()
+        val start = System.nanoTime()
+        val image = if (capture == Capture.PROBE) null else {
+            val marks = if (capture == Capture.MARKED) marks(screen) else null
+            device.screenImage(marks, screen.displayWidth, screen.displayHeight).also { clock.shot(sinceMs(start)) }
         }
         val visible = if (capture == Capture.PROBE) device.canCaptureScreen() else image != null
         if (visible) {
+            // Include events during the tree walk, overlay frame barrier, rate-limit retry and JPEG encoding.
+            if (read == null || read.screen !== screen || read.revision != device.screenRevision()) {
+                val fresh = readNow()
+                if (!resynced) return checkedScreen(fresh, capture, retryFor, resynced = true)
+                // An animation can keep firing events. Publish only if a final read verifies the same tree.
+                if (read == null || read.tree != lastRead?.tree) throw WithheldScreen(fresh)
+            }
             if (pkg != null) protectedApps[pkg] = false
-            if (read?.screen === screen) read.captureSucceeded = true
-            return screen to image
+            val result = if (image == null && screen.visualHash == null) screen else screen.copy(visualHash = image?.visualHash)
+            lastRead?.let { it.screen = result; it.captureSucceeded = true }
+            watch = watch?.copy(hash = result.text.hashCode(), print = ScreenJournal.treeFingerprint(result))
+            return result to image?.jpeg
         }
         if (pkg == null) throw WithheldScreen(screen)
         val previouslyVisible = protectedApps.remove(pkg) == false
@@ -1295,15 +1353,17 @@ class ToolExecutor(
         if (previouslyVisible) throw WithheldScreen(screen)
         delay(PROTECTED_RETRY_MS)
         // Do not pair a successful retry with labels from a window whose capture failed.
-        return checkedScreen(readNow(), capture, retryFor = pkg)
+        return checkedScreen(readNow(), capture, retryFor = pkg, resynced = resynced)
     }
 
     private suspend fun requireVisible(screen: CompressedScreen, freshCapture: Boolean = false): CompressedScreen {
         val session = seenInterruptions ?: device.interruptions()
         if (session != device.interruptions()) throw ScreenInterruptedException()
         val read = lastRead
-        if (!freshCapture && read?.screen === screen && read.captureSucceeded) return screen
-        val (visible, _) = checkedScreen(screen, Capture.PROBE)
+        if (!freshCapture && read?.screen === screen && read.captureSucceeded && read.revision == device.screenRevision() &&
+            (!screenshots || screen.visualHash != null)
+        ) return screen
+        val (visible, _) = checkedScreen(screen, if (screenshots) Capture.PLAIN else Capture.PROBE)
         if (session != device.interruptions()) throw ScreenInterruptedException()
         if (visible.packageName != screen.packageName) throw StaleTarget(visible)
         return visible

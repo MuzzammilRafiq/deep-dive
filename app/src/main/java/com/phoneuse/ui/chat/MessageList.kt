@@ -137,21 +137,21 @@ fun MessageList(
         modifier = modifier,
         state = state,
         reverseLayout = true,
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.Bottom),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp, Alignment.Bottom),
     ) {
         items(rows, key = { it.key }) { row ->
             val m = row.message
             if (m?.role == MessageRole.USER) {
                 UserMessage(m)
             } else {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     val steps = m?.steps ?: liveSteps
                     // The runner may clear its live rows before the database publishes the saved reply.
                     val panelState = rememberSaveableStateHolder()
                     if (steps.isNotEmpty()) panelState.SaveableStateProvider("steps") { StepsPanel(steps, live = m == null, diagnosticControls) }
                     if (diagnosticControls && m != null) RunExportButton(messages, m)
-                    if (m == null) LiveAnswer(streaming, liveWebSearch)
+                    if (m == null) LiveAnswer(streaming, liveWebSearch, showThinking = steps.isEmpty())
                     else AssistantMessage(m, onCardAction, memoryIds, onForgetMemory, onOpenMemory, memoryTexts, onRestoreMemory, paneCardKey, superseded)
                 }
             }
@@ -224,7 +224,7 @@ private fun AnswerText(text: String) {
     }
 }
 
-private val BubbleShape =RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomEnd = 4.dp, bottomStart = 18.dp)
+private val BubbleShape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomEnd = 6.dp, bottomStart = 22.dp)
 
 /** A user message: its photos and files (if any) above the text bubble. */
 @Composable
@@ -242,13 +242,13 @@ fun UserBubble(text: String) {
         Text(
             text,
             modifier = Modifier
-                .widthIn(max = maxWidth * 0.78f)
+                .widthIn(max = maxWidth * 0.83f)
                 .clip(BubbleShape)
                 .background(pu.bubble)
                 .copyOnLongPress(text)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            fontSize = 15.sp,
-            lineHeight = 22.5.sp,
+                .padding(horizontal = 17.dp, vertical = 12.dp),
+            fontSize = 16.sp,
+            lineHeight = 24.sp,
             color = pu.text,
         )
     }
@@ -439,7 +439,7 @@ private fun NoticeLine(text: String) {
 @Composable
 private fun StepsPanel(steps: List<StepLog>, live: Boolean, diagnostics: Boolean) {
     var open by rememberSaveable { mutableStateOf(false) }
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(18.dp)
     Column(
         Modifier
             .fillMaxWidth()
@@ -450,8 +450,9 @@ private fun StepsPanel(steps: List<StepLog>, live: Boolean, diagnostics: Boolean
         Row(
             Modifier
                 .fillMaxWidth()
-                .height(40.dp)
-                .clickable(onClickLabel = if (open) tr("Collapse steps", "단계 접기") else tr("Expand steps", "단계 펼치기")) { open = !open }
+                .heightIn(min = 48.dp)
+                .semantics { stateDescription = if (open) tr("Expanded", "펼쳐짐") else tr("Collapsed", "접힘") }
+                .clickable(role = Role.Button, onClickLabel = if (open) tr("Collapse steps", "단계 접기") else tr("Expand steps", "단계 펼치기")) { open = !open }
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -467,16 +468,16 @@ private fun StepsPanel(steps: List<StepLog>, live: Boolean, diagnostics: Boolean
                 modifier = Modifier.weight(1f),
                 fontSize = 13.5.sp,
                 fontWeight = FontWeight.Medium,
-                color = if (live) pu.liveText else pu.text,
+                color = if (live) pu.liveText else pu.text2,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             if (live) {
                 Spacer(Modifier.width(8.dp))
                 Text(count, style = MonoStyle, fontSize = 12.5.sp, color = pu.liveText.copy(alpha = 0.8f))
-            } else {
-                Icon(if (open) PuIcons.ChevronUp else PuIcons.ChevronDown, null, tint = pu.textSub, modifier = Modifier.size(16.dp))
             }
+            Spacer(Modifier.width(8.dp))
+            Icon(if (open) PuIcons.ChevronUp else PuIcons.ChevronDown, null, tint = pu.textSub, modifier = Modifier.size(16.dp))
         }
         AnimatedVisibility(open, enter = expandVertically(), exit = shrinkVertically()) {
             StepLines(steps, diagnostics, Modifier.padding(start = 14.dp, end = 14.dp, bottom = 8.dp))
@@ -509,33 +510,42 @@ private fun StepLine(step: StepLog, number: Int, diagnostics: Boolean) {
         .semantics { stateDescription = if (expanded) tr("Expanded", "펼쳐짐") else tr("Collapsed", "접힘") }
     Column {
         Row(
-            Modifier.fillMaxWidth().then(toggle).padding(vertical = 5.dp),
+            Modifier.fillMaxWidth().then(toggle).padding(vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(PuIcons.Step, null, tint = pu.textSub, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(10.dp))
-            Text(if (diagnostics) "$number. ${step.text}" else step.text, Modifier.weight(1f), fontSize = 13.5.sp, lineHeight = 19.sp, color = pu.text2)
+            Text(
+                number.toString(), Modifier.widthIn(min = 24.dp), style = MonoStyle,
+                fontSize = 12.sp, lineHeight = 18.sp, color = pu.textSub,
+            )
+            Text(step.text, Modifier.weight(1f), fontSize = 14.sp, lineHeight = 20.sp, color = pu.text2)
             if (detail != null) {
                 Icon(if (expanded) PuIcons.ChevronUp else PuIcons.ChevronDown, null, tint = pu.textSub, modifier = Modifier.size(16.dp))
             }
         }
         if (expanded && detail != null) {
-            Text(detail, Modifier.padding(start = 24.dp, bottom = 8.dp), fontSize = 13.5.sp, lineHeight = 19.sp, color = pu.text2)
+            Text(
+                detail, Modifier.padding(start = 24.dp, bottom = 8.dp)
+                    .background(pu.sunken, RoundedCornerShape(12.dp)).padding(12.dp),
+                fontSize = 13.sp, lineHeight = 20.sp, color = pu.text2,
+            )
         }
     }
 }
 
 /** Streamed content below the live step panel. */
 @Composable
-private fun LiveAnswer(streaming: String, webSearch: ReplyExtras) {
+private fun LiveAnswer(streaming: String, webSearch: ReplyExtras, showThinking: Boolean) {
     // Queries and cited pages open from the saved reply; until then the count shows that a search ran.
     val search = remember(webSearch) { searchSummary(webSearch) }
     if (search.count > 0) SearchLine(search)
-    if (streaming.isNotBlank()) MarkdownText(Markdown.withoutOpenLink(streaming), Modifier.fillMaxWidth(), color = pu.text2)
-    ThinkingDots()
+    if (streaming.isNotBlank()) {
+        MarkdownText(Markdown.withoutOpenLink(streaming), Modifier.fillMaxWidth(), color = pu.text)
+    } else if (showThinking) {
+        ThinkingDots()
+    }
 }
 
-/** The blue agent dot with its soft halo. */
+/** The pulsing agent dot with its soft halo. */
 @Composable
 fun AgentDot(color: Color = pu.agentDot) {
     val t = rememberInfiniteTransition(label = "agentDot")

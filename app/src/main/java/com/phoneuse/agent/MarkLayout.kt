@@ -15,8 +15,11 @@ object MarkLayout {
     /** Tag text height for a [width] x [height] image: readable at the sizes models look at (about 1/60 of the long edge). */
     fun textSize(width: Int, height: Int): Float = (maxOf(width, height) / 60f).coerceIn(11f, 28f)
 
+    fun place(marks: List<ScreenMark>, scale: Float, width: Int, height: Int, measure: (String) -> Float) =
+        place(marks, scale, width, height, scale, measure)
+
     /** [scale]: image pixels per display pixel; [measure] the drawn width of a label. */
-    fun place(marks: List<ScreenMark>, scale: Float, width: Int, height: Int, measure: (String) -> Float): List<Tag> {
+    fun place(marks: List<ScreenMark>, scale: Float, width: Int, height: Int, scaleY: Float, measure: (String) -> Float): List<Tag> {
         val size = textSize(width, height)
         val pad = size / 6
         val tagH = size + 2 * pad
@@ -24,8 +27,8 @@ object MarkLayout {
         for (m in marks) {
             val b = m.bounds
             val box = Box(
-                (b.left * scale).coerceIn(0f, width.toFloat()), (b.top * scale).coerceIn(0f, height.toFloat()),
-                (b.right * scale).coerceIn(0f, width.toFloat()), (b.bottom * scale).coerceIn(0f, height.toFloat()),
+                (b.left * scale).coerceIn(0f, width.toFloat()), (b.top * scaleY).coerceIn(0f, height.toFloat()),
+                (b.right * scale).coerceIn(0f, width.toFloat()), (b.bottom * scaleY).coerceIn(0f, height.toFloat()),
             )
             if (box.right - box.left < 1f || box.bottom - box.top < 1f) continue
             val label = m.index.toString()

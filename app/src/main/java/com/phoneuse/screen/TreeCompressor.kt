@@ -3,7 +3,7 @@ package com.phoneuse.screen
 import java.util.Collections
 import java.util.IdentityHashMap
 
-class CompressedScreen(
+data class CompressedScreen(
     val text: String,
     val elements: Map<Int, UiNode>,
     /** index -> label shown in that element's line (after truncation). */
@@ -19,7 +19,10 @@ class CompressedScreen(
     val listContinues: Boolean = false,
     /** This observation was redacted after capture failed. Screen actions need a fresh visible observation. */
     val captureBlocked: Boolean = false,
+    /** Computed on the unmarked frame. Null for text-only observations. */
+    val visualHash: Long? = null,
 ) {
+    val coordinates = ScreenCoordinates(displayWidth, displayHeight)
     /** Where to touch element [index]: the centre of its bounds clipped to the display. */
     fun tapPoint(index: Int): Pair<Int, Int> {
         val n = elements.getValue(index)
@@ -42,13 +45,18 @@ object TreeCompressor {
         val absorbed: MutableSet<UiNode> = Collections.newSetFromMap(IdentityHashMap())
         for (root in s.roots) collect(root, s, entries, absorbed)
 
-        val shown = entries.take(maxElements)
+        // Keep a focused editor addressable even on very large pages.
+        val focused = entries.singleOrNull { it.node.editable && it.node.focused }
+        val shown = if (focused != null && maxElements > 0 && entries.indexOf(focused) >= maxElements) {
+            entries.take(maxElements - 1) + focused
+        } else entries.take(maxElements)
         val elements = LinkedHashMap<Int, UiNode>()
         val labels = LinkedHashMap<Int, String>()
         val fullLabels = LinkedHashMap<Int, String>()
         val sb = StringBuilder()
-        sb.append("app: ").append(s.packageName).append(" | screen ")
-            .append(s.displayWidth).append('x').append(s.displayHeight)
+        val coordinates = ScreenCoordinates(s.displayWidth, s.displayHeight)
+        sb.append("app: ").append(s.packageName).append(" | screen 0..1000 x 0..1000")
+        if (s.truncated) sb.append(" | partial tree")
         if (s.keyboardVisible) sb.append(" | keyboard open")
         val continues = shown.any { it.node.scrollable && it.node.moreAfter && !it.node.horizontal }
         if (continues) sb.append(" | $LIST_CONTINUES")
@@ -57,7 +65,7 @@ object TreeCompressor {
             elements[i] = e.node
             labels[i] = e.label
             fullLabels[i] = e.fullLabel
-            sb.append('\n').append(line(i, e, s))
+            sb.append('\n').append(line(i, e, s, coordinates))
         }
         val omitted = entries.size - shown.size
         if (omitted > 0) sb.append("\n... ($omitted more elements omitted)")
@@ -67,7 +75,7 @@ object TreeCompressor {
         )
     }
 
-    private fun line(i: Int, e: Entry, s: ScreenSnapshot): String {
+    private fun line(i: Int, e: Entry, s: ScreenSnapshot, coordinates: ScreenCoordinates): String {
         val n = e.node
         val sb = StringBuilder()
         sb.append('[').append(i).append("] ")
@@ -86,7 +94,8 @@ object TreeCompressor {
         if (n.selected) sb.append(" selected")
         if (n.password) sb.append(" password")
         val c = (n.uncovered ?: n.bounds).clippedTo(s.displayWidth, s.displayHeight)
-        sb.append(" (").append(c.centerX).append(',').append(c.centerY).append(')')
+        val (x, y) = coordinates.model(c.centerX, c.centerY)
+        sb.append(" (").append(x).append(',').append(y).append(')')
         return sb.toString()
     }
 
@@ -97,7 +106,7 @@ object TreeCompressor {
 
     /** On screen = not under a window above, bounds non-empty and intersecting (0,0,displayWidth,displayHeight). */
     private fun visible(n: UiNode, s: ScreenSnapshot): Boolean {
-        if (n.covered) return false
+        if (!n.visibleToUser || n.covered) return false
         val b = n.bounds
         if (b.isEmpty) return false
         return b.left < s.displayWidth && b.right > 0 && b.top < s.displayHeight && b.bottom > 0
@@ -151,6 +160,8 @@ object TreeCompressor {
      */
     fun stabilityHash(s: ScreenSnapshot): Int {
         var h = 17
+        h = 31 * h + s.displayWidth
+        h = 31 * h + s.displayHeight
         h = 31 * h + (s.packageName?.hashCode() ?: 0)
         h = 31 * h + if (s.keyboardVisible) 1 else 0
         for (root in s.appRoots) h = hashNode(root, s, h)

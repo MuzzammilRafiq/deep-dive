@@ -32,8 +32,8 @@ class TreeCompressorTest {
     @Test fun switchLine() {
         val sw = node(text = "다크 모드", cls = "android.widget.Switch", b = Bounds(0, 800, 1080, 824), clickable = true, checkable = true)
         val c = TreeCompressor.compress(ScreenSnapshot("com.android.settings", 1080, 2520, listOf(root(sw))))
-        assertEquals("app: com.android.settings | screen 1080x2520", c.text.lines()[0])
-        assertTrue(c.text.contains("""[1] Switch "다크 모드" clickable unchecked (540,812)"""))
+        assertEquals("app: com.android.settings | screen 0..1000 x 0..1000", c.text.lines()[0])
+        assertTrue(c.text.contains("""[1] Switch "다크 모드" clickable unchecked (500,322)"""))
         assertEquals(sw, c.elements[1])
         assertEquals("다크 모드", c.labels[1])
         assertEquals("com.android.settings", c.packageName)
@@ -46,6 +46,12 @@ class TreeCompressorTest {
         assertEquals(2, c.text.lines().size)
         assertTrue(c.text.contains("""[1] LinearLayout "디스플레이" clickable"""))
         assertEquals(1, c.elements.size)
+    }
+
+    @Test fun hiddenControlsDoNotReceiveIndicesOrMakeAnEmptyScreenLookReady() {
+        val page = snap(node("Hidden", clickable = true).copy(visibleToUser = false))
+        assertTrue(TreeCompressor.compress(page).elements.isEmpty())
+        assertTrue(ScreenBusy.isBlank(page))
     }
 
     @Test fun skipsEmptyAndOffscreenBounds() {
@@ -75,14 +81,14 @@ class TreeCompressorTest {
     @Test fun passwordAndEditableFlags() {
         val e = node(cls = "android.widget.EditText", editable = true, password = true)
         val c = TreeCompressor.compress(snap(e))
-        assertTrue(c.text.contains("""[1] EditText "" editable password (50,50)"""))
+        assertTrue(c.text.contains("""[1] EditText "" editable password (46,20)"""))
     }
 
     @Test fun keyboardHeaderAndMissingClassFallback() {
         val n = node(cls = null, b = Bounds(0, 0, 10, 10), clickable = true)
         val c = TreeCompressor.compress(ScreenSnapshot("p", 10, 20, listOf(n), keyboardVisible = true))
-        assertEquals("app: p | screen 10x20 | keyboard open", c.text.lines()[0])
-        assertTrue(c.text.contains("""[1] View "" clickable (5,5)"""))
+        assertEquals("app: p | screen 0..1000 x 0..1000 | keyboard open", c.text.lines()[0])
+        assertTrue(c.text.contains("""[1] View "" clickable (500,250)"""))
     }
 
     @Test fun fullLabelsKeepUntruncatedText() {
@@ -95,7 +101,7 @@ class TreeCompressorTest {
 
     @Test fun centerIsClippedToDisplay() {
         val c = TreeCompressor.compress(snap(node(text = "아래", b = Bounds(-100, 2400, 300, 2800))))
-        assertTrue(c.text, c.text.contains("""[1] View "아래" (150,2460)"""))
+        assertTrue(c.text, c.text.contains("""[1] View "아래" (139,976)"""))
         assertEquals(150 to 2460, c.tapPoint(1))
     }
 

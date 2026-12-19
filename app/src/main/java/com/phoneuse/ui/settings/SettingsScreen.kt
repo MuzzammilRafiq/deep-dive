@@ -61,6 +61,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -83,6 +86,11 @@ import com.phoneuse.app.ReasoningEffort
 import com.phoneuse.app.ModelProviders
 import com.phoneuse.app.SettingsStore
 import com.phoneuse.app.ThemeMode
+import com.phoneuse.live.DEFAULT_LIVE_MODEL
+import com.phoneuse.live.DEFAULT_LIVE_VOICE
+import com.phoneuse.live.LIVE_MODEL_PRESETS
+import com.phoneuse.live.LIVE_VOICE_PRESETS
+import com.phoneuse.live.LiveTaskMode
 import com.phoneuse.ui.chat.DeleteDialog
 import com.phoneuse.ui.chat.EFFORT_OPTIONS
 import com.phoneuse.ui.chat.FAST_MODE_LABEL
@@ -100,7 +108,9 @@ import com.phoneuse.ui.theme.Segmented
 import com.phoneuse.ui.theme.pu
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -181,8 +191,6 @@ fun SettingsScreen(
     var shorten by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     val modelAuto by settings.modelAuto.collectAsState(true)
     val retention by settings.retentionDays.collectAsState(0)
-    val confirmSend by settings.confirmSend.collectAsState(true)
-    val riskJudge by settings.riskJudge.collectAsState(true)
     val understand by settings.understandNotifications.collectAsState(true)
     val assistAction by settings.assistAction.collectAsState(SettingsStore.DEFAULT_ASSIST_ACTION)
     val speed by settings.controlSpeed.collectAsState(ControlSpeed.NORMAL)
@@ -213,11 +221,11 @@ fun SettingsScreen(
             .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars).only(WindowInsetsSides.Bottom)),
     ) {
         Row(
-            Modifier.fillMaxWidth().height(56.dp).padding(start = 6.dp, end = 6.dp, top = 8.dp),
+            Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconBtn(PuIcons.Back, tr("Back", "뒤로"), onBack)
-            Text(tr("Settings", "설정"), Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.text, textAlign = TextAlign.Center)
+            Text(tr("Settings", "설정"), Modifier.weight(1f), fontSize = 19.sp, letterSpacing = (-0.3).sp, fontWeight = FontWeight.SemiBold, color = c.text, textAlign = TextAlign.Center)
             Spacer(Modifier.width(44.dp))
         }
 
@@ -228,7 +236,10 @@ fun SettingsScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
         ) {
+            Section(tr("Account", "계정"), first = true)
             AccountCard(settings, http, account, scope = scope, onAccountChanged = onAccountChanged, onOpenUsage = onOpenUsage)
+
+            LiveSettings(settings, account, scope, onAccountChanged)
 
             Section("AI")
             Group {
@@ -278,20 +289,7 @@ fun SettingsScreen(
 
             Section(tr("Phone control", "폰 조작"))
             Group {
-                // Money, security and deletion are the user's always-confirm scope.
-                LockRow(tr("Confirm before payments and transfers", "결제 · 송금 전 확인"), first = true)
-                LockRow(tr("You enter passwords yourself", "비밀번호 입력은 직접"))
-                LockRow(tr("Confirm before deleting", "삭제 전 확인"))
-                SwitchRow(
-                    tr("Confirm before sending messages", "메시지 보내기 전 확인"),
-                    tr("Asks before sending messages or mail, calling, posting, or changing alarms and wallpaper. A call, alarm or timer you asked for yourself, or a text you dictated word for word, goes ahead without asking. Off: still confirms in tasks that read SMS or outside content", "메시지·메일·전화·게시, 알람·배경화면을 바꾸기 전에 물어봐요. 직접 요청한 전화·알람·타이머와 내용까지 그대로 불러 준 문자는 묻지 않고 진행해요. 꺼도 문자(SMS)나 외부 내용을 읽은 작업에서는 확인해요"),
-                    confirmSend,
-                ) { v -> scope.launch { settings.setConfirmSend(v) } }
-                SwitchRow(
-                    tr("AI safety check", "AI 안전 검사"),
-                    tr("The AI judges from the screen whether a step pays, sends or deletes, and asks you then. Off: keyword checks only", "AI가 조작하면서 화면을 보고 결제·전송·삭제인지 직접 판단해 그때 확인을 받아요. 끄면 키워드 검사만 해요"),
-                    riskJudge,
-                ) { v -> scope.launch { settings.setRiskJudge(v) } }
+                LockRow(tr("You enter passwords yourself", "비밀번호 입력은 직접"), first = true)
                 ValueRow(tr("Press and hold side button", "측면 버튼 길게 누르기"), label(ASSIST_LABELS, assistAction), onClick = { choice = Choice.ASSIST })
                 ValueRow(tr("Control speed", "조작 속도"), label(SPEED_LABELS, speed), onClick = { choice = Choice.SPEED })
             }
@@ -330,10 +328,11 @@ fun SettingsScreen(
                 SwitchRow(UnderstandText.TITLE, UnderstandText.subtitle(account.mode), understand) { v ->
                     scope.launch { UnderstandScheduler.setEnabled(context, v) }
                 }
+                RowDivider(false)
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 52.dp)
+                        .heightIn(min = 56.dp)
                         .clickable(role = Role.Button, enabled = !exporting) {
                             exporting = true
                             scope.launch {
@@ -349,19 +348,20 @@ fun SettingsScreen(
                                 Toast.makeText(context, message, Toast.LENGTH_LONG).show()
                             }
                         }
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(tr("Export chats", "대화 내보내기"), Modifier.weight(1f), fontSize = 15.sp, color = c.text)
-                    Text(if (exporting) tr("Saving…", "저장 중…") else "JSON ›", fontSize = 13.5.sp, color = c.textSub)
+                    Text(if (exporting) tr("Saving…", "저장 중…") else "JSON", fontSize = 13.5.sp, color = c.textSub)
+                    RowChevron()
                 }
                 RowDivider(false)
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 52.dp)
+                        .heightIn(min = 56.dp)
                         .clickable(role = Role.Button) { deleteAllDialog = true }
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(tr("Delete all chats and memory", "모든 대화와 기억 삭제"), fontSize = 15.sp, color = c.danger)
@@ -371,7 +371,7 @@ fun SettingsScreen(
             Section(tr("About", "정보"))
             Group {
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(tr("Version", "버전"), Modifier.weight(1f), fontSize = 15.sp, color = c.text)
@@ -529,17 +529,16 @@ private fun SubRow(title: String, sub: String, onClick: () -> Unit, first: Boole
     Row(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
+            .heightIn(min = 56.dp)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 15.sp, color = c.text)
-            Text(sub, fontSize = 12.5.sp, color = c.textSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(title, fontSize = 15.sp, lineHeight = 22.sp, fontWeight = FontWeight.Medium, color = c.text)
+            Text(sub, fontSize = 13.sp, lineHeight = 19.sp, color = c.textSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Spacer(Modifier.width(8.dp))
-        Text("›", fontSize = 13.5.sp, color = c.textSub)
+        RowChevron()
     }
 }
 
@@ -579,7 +578,7 @@ private fun StyleDialog(initial: Personalization, onSave: (Personalization) -> U
         shape = RoundedCornerShape(22.dp),
         title = { Text(tr("Tone and name", "말투와 호칭"), fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.text) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(tr("Name to call you", "부를 이름"), fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = c.textSub)
                 DialogField(name, { name = it.take(30) }, tr("e.g. Alex", "예: 지민님"), 48.dp, singleLine = true, label = tr("Name to call you", "부를 이름"))
                 Text(tr("Tone", "말투"), fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = c.textSub)
@@ -656,18 +655,12 @@ private fun AccountCard(
     val context = LocalContext.current
     var loginJob by remember { mutableStateOf<Job?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    var keyText by remember(account.mode) { mutableStateOf("") }
-    var keySaved by remember(account.mode) { mutableStateOf(false) }
     var signingOut by remember { mutableStateOf(false) }
     var planWelcome by rememberSaveable { mutableStateOf(false) }
     val planStore = remember(settings) { com.phoneuse.auth.SettingsPlanStore(settings) }
     val savedAccounts by androidx.compose.runtime.produceState(emptyList<com.phoneuse.auth.PlanRegistration>(), account, loginJob) {
         // Off the main thread: reading them decrypts with the Keystore.
         value = runCatching { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { planStore.registrations() } }.getOrDefault(value)
-    }
-    LaunchedEffect(account.mode) {
-        keyText = settings.providerKey(account.mode).first()
-        keySaved = false
     }
     val openUsage = {
         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(com.phoneuse.auth.PlanConfig.MANAGE_USAGE_URL))) }
@@ -722,153 +715,236 @@ private fun AccountCard(
         )
     }
 
-    val shape = RoundedCornerShape(18.dp)
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(top = 10.dp)
-            .clip(shape)
-            .background(c.surface)
-            .border(1.dp, c.line, shape)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        val choose: (AuthMode) -> Unit = { mode ->
-            scope.launch {
-                settings.setAuthMode(mode)
-                onAccountChanged()
+    Group {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(tr("Task backend", "작업 제공자"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.text)
+            val choose: (AuthMode) -> Unit = { mode ->
+                scope.launch {
+                    settings.setAuthMode(mode)
+                    onAccountChanged()
+                }
             }
-        }
-        Segmented(AuthMode.entries.map { it to ModelProviders.label(it) }, account.mode, choose)
-        when (account.mode) {
-            AuthMode.CHATGPT -> {
-                if (loginJob != null) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(18.dp), color = c.text, strokeWidth = 2.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Text(tr("Approve in the browser on this phone, then return here. If access is denied, check the account and workspace.", "이 기기의 브라우저에서 승인 후 앱으로 돌아오세요. 접근이 거부되면 계정과 워크스페이스를 확인해 주세요."), Modifier.weight(1f), fontSize = 14.sp, color = c.text2)
-                        PuButton(tr("Cancel", "취소"), { loginJob?.cancel() }, kind = ButtonKind.OUTLINE, height = 40.dp, radius = 12.dp, fontSize = 14)
-                    }
-                } else if (account.chatGptSignedIn) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(tr("ChatGPT account", "ChatGPT 계정"), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.text)
-                            Text(account.email ?: tr("Signed in", "로그인됨"), fontSize = 12.5.sp, color = c.textSub)
-                            if (account.planEnabled) {
+            Segmented(AuthMode.entries.map { it to ModelProviders.label(it) }, account.mode, choose)
+            when (account.mode) {
+                AuthMode.CHATGPT -> {
+                    if (loginJob != null) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(18.dp), color = c.text, strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text(tr("Approve in the browser on this phone, then return here. If access is denied, check the account and workspace.", "이 기기의 브라우저에서 승인 후 앱으로 돌아오세요. 접근이 거부되면 계정과 워크스페이스를 확인해 주세요."), Modifier.weight(1f), fontSize = 14.sp, color = c.text2)
+                            PuButton(tr("Cancel", "취소"), { loginJob?.cancel() }, kind = ButtonKind.OUTLINE, height = 40.dp, radius = 12.dp, fontSize = 14)
+                        }
+                    } else if (account.chatGptSignedIn) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(tr("ChatGPT account", "ChatGPT 계정"), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.text)
+                                Text(account.email ?: tr("Signed in", "로그인됨"), fontSize = 12.5.sp, color = c.textSub)
+                                if (account.planEnabled) {
+                                    Text(
+                                        tr("Manage ChatGPT plan usage", "ChatGPT 요금제 사용량 관리"),
+                                        Modifier.clickable(role = Role.Button, onClick = openUsage).padding(vertical = 8.dp),
+                                        fontSize = 13.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium, color = c.accentText,
+                                    )
+                                }
                                 Text(
-                                    tr("Using ChatGPT plan · Manage usage", "ChatGPT 요금제 사용 중 · 사용량 관리"),
-                                    Modifier.clickable { openUsage() },
-                                    fontSize = 12.5.sp, color = c.textSub, textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
+                                    tr("Use a different account", "다른 계정 사용"),
+                                    Modifier
+                                        .clickable(enabled = !signingOut, role = Role.Button) {
+                                            // Like Sign out, a run holding this sign-in stops. The sign-in itself stays
+                                            // until the new one is done, and if that fails or is cancelled (PlanLogin).
+                                            com.phoneuse.app.AppGraph.runner.stop()
+                                            startSignIn(null, false)
+                                        }
+                                        .padding(vertical = 6.dp),
+                                    fontSize = 13.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium, color = c.text2,
                                 )
                             }
-                            Text(
-                                tr("Use a different account", "다른 계정 사용"),
-                                Modifier
-                                    .clickable(enabled = !signingOut, role = Role.Button) {
-                                        // Like Sign out, a run holding this sign-in stops. The sign-in itself stays
-                                        // until the new one is done, and if that fails or is cancelled (PlanLogin).
-                                        com.phoneuse.app.AppGraph.runner.stop()
-                                        startSignIn(null, false)
+                            PuButton(tr("Sign out", "로그아웃"), {
+                                signingOut = true
+                                // Not tied to this screen: the revocation ends in bounded time and its outcome must reach the user.
+                                scope.launch(NonCancellable) {
+                                    // A run still holding the old sign-in stops; its refresh no longer saves back
+                                    // over an emptied store either (PlanAuth).
+                                    com.phoneuse.app.AppGraph.runner.stop()
+                                    // The account's registration stays, so signing in again does not register it again.
+                                    val confirmed = com.phoneuse.auth.PlanAuth(planStore, com.phoneuse.auth.PlanTokenClient(http)).signOut()
+                                    signingOut = false
+                                    onAccountChanged()
+                                    if (!confirmed) {
+                                        val notice = tr(
+                                            "Signed out on this phone, but OpenAI didn't confirm it ended the session. You can disconnect the app in ChatGPT Settings.",
+                                            "이 폰에서는 로그아웃했지만 OpenAI에서 세션 종료를 확인하지 못했어요. ChatGPT 설정에서 앱 연결을 해제할 수 있어요.",
+                                        )
+                                        error = notice
+                                        Toast.makeText(context, notice, Toast.LENGTH_LONG).show()
                                     }
-                                    .padding(vertical = 6.dp),
-                                fontSize = 12.5.sp, color = c.textSub, textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
-                            )
-                        }
-                        PuButton(tr("Sign out", "로그아웃"), {
-                            signingOut = true
-                            // Not tied to this screen: the revocation ends in bounded time and its outcome must reach the user.
-                            scope.launch(NonCancellable) {
-                                // A run still holding the old sign-in stops; its refresh no longer saves back
-                                // over an emptied store either (PlanAuth).
-                                com.phoneuse.app.AppGraph.runner.stop()
-                                // The account's registration stays, so signing in again does not register it again.
-                                val confirmed = com.phoneuse.auth.PlanAuth(planStore, com.phoneuse.auth.PlanTokenClient(http)).signOut()
-                                signingOut = false
-                                onAccountChanged()
-                                if (!confirmed) {
-                                    val notice = tr(
-                                        "Signed out on this phone, but OpenAI didn't confirm it ended the session. You can disconnect the app in ChatGPT Settings.",
-                                        "이 폰에서는 로그아웃했지만 OpenAI에서 세션 종료를 확인하지 못했어요. ChatGPT 설정에서 앱 연결을 해제할 수 있어요.",
-                                    )
-                                    error = notice
-                                    Toast.makeText(context, notice, Toast.LENGTH_LONG).show()
                                 }
-                            }
-                        }, kind = ButtonKind.OUTLINE, height = 40.dp, radius = 12.dp, enabled = !signingOut, loading = signingOut, fontSize = 14)
-                    }
-                    if (!account.planEnabled) {
-                        // Declined or not granted: the sign-in stays, and the choice is this or Gemini above.
+                            }, kind = ButtonKind.OUTLINE, height = 40.dp, radius = 12.dp, enabled = !signingOut, loading = signingOut, fontSize = 14)
+                        }
+                        if (!account.planEnabled) {
+                            // Declined or not granted: the sign-in stays, and the choice is this or Gemini above.
+                            Text(
+                                tr("ChatGPT plan use isn't allowed for this sign-in. Allow it, or choose Gemini above.", "이 로그인은 ChatGPT 요금제 사용이 허용되지 않았어요. 허용하거나 위에서 Gemini를 선택해 주세요."),
+                                fontSize = 12.5.sp, lineHeight = 18.sp, color = c.textSub,
+                            )
+                            PuButton(tr("Allow ChatGPT plan use", "ChatGPT 요금제 사용 허용"), { startSignIn(null, true) }, Modifier.fillMaxWidth(), enabled = !signingOut)
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(tr("ChatGPT account", "ChatGPT 계정"), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.text)
+                            Text(tr("Sign in through your browser to use your ChatGPT plan. Manage usage in ChatGPT settings.", "ChatGPT 요금제 사용: 이 앱의 AI 요청은 ChatGPT 요금제에 포함된 사용량을 쓰고, ChatGPT 설정에서 관리해요. 브라우저에서 로그인해요.") + " " + backgroundUseNote(), fontSize = 12.5.sp, lineHeight = 18.sp, color = c.textSub)
+                        }
+                        // A saved account signs in under its own registration; any other account registers its own.
+                        for (saved in savedAccounts) {
+                            PuButton(tr("Continue with ChatGPT", "ChatGPT로 계속하기") + " · " + saved.label(savedAccounts), { startSignIn(saved, false) }, Modifier.fillMaxWidth())
+                        }
+                        if (savedAccounts.isEmpty()) {
+                            PuButton(tr("Continue with ChatGPT", "ChatGPT로 계속하기"), { startSignIn(null, false) }, Modifier.fillMaxWidth())
+                        } else {
+                            PuButton(tr("Use a different ChatGPT account", "다른 ChatGPT 계정 사용"), { startSignIn(null, false) }, Modifier.fillMaxWidth(), kind = ButtonKind.OUTLINE)
+                        }
+                        // The consent page says this for every app registered through the open-source flow.
                         Text(
-                            tr("ChatGPT plan use isn't allowed for this sign-in. Allow it, or choose Gemini above.", "이 로그인은 ChatGPT 요금제 사용이 허용되지 않았어요. 허용하거나 위에서 Gemini를 선택해 주세요."),
+                            tr("OpenAI may show an unverified app notice on first sign-in. Continue only if you trust this app.", "이 앱은 처음 로그인할 때 OpenAI에 직접 등록해서, OpenAI 동의 화면에 이 앱이 검증되지 않았다고 나올 수 있어요. 믿을 수 있는 경우에만 계속해 주세요."),
                             fontSize = 12.5.sp, lineHeight = 18.sp, color = c.textSub,
                         )
-                        PuButton(tr("Allow ChatGPT plan use", "ChatGPT 요금제 사용 허용"), { startSignIn(null, true) }, Modifier.fillMaxWidth(), enabled = !signingOut)
                     }
-                } else {
+                    error?.let { Text(it, fontSize = 12.5.sp, color = c.danger) }
+                }
+                AuthMode.GEMINI -> {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(tr("ChatGPT account", "ChatGPT 계정"), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.text)
-                        Text(tr("Use your ChatGPT plan: the AI requests of this app use the usage included in your ChatGPT plan, managed in ChatGPT settings. You sign in in the browser.", "ChatGPT 요금제 사용: 이 앱의 AI 요청은 ChatGPT 요금제에 포함된 사용량을 쓰고, ChatGPT 설정에서 관리해요. 브라우저에서 로그인해요.") + " " + backgroundUseNote(), fontSize = 12.5.sp, lineHeight = 18.sp, color = c.textSub)
+                        Text(tr("Gemini API key", "Gemini API 키"), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.text)
+                        Text(tr("The key is stored encrypted on this device.", "키는 기기 안에 암호화해서 저장해요."), fontSize = 12.5.sp, color = c.textSub)
                     }
-                    // A saved account signs in under its own registration; any other account registers its own.
-                    for (saved in savedAccounts) {
-                        PuButton(tr("Continue with ChatGPT", "ChatGPT로 계속하기") + " · " + saved.label(savedAccounts), { startSignIn(saved, false) }, Modifier.fillMaxWidth())
-                    }
-                    if (savedAccounts.isEmpty()) {
-                        PuButton(tr("Continue with ChatGPT", "ChatGPT로 계속하기"), { startSignIn(null, false) }, Modifier.fillMaxWidth())
-                    } else {
-                        PuButton(tr("Use a different ChatGPT account", "다른 ChatGPT 계정 사용"), { startSignIn(null, false) }, Modifier.fillMaxWidth(), kind = ButtonKind.OUTLINE)
-                    }
-                    // The consent page says this for every app registered through the open-source flow.
-                    Text(
-                        tr("This app registers itself with OpenAI the first time you sign in, so OpenAI's consent page may say it hasn't verified this app. Continue only if you trust it.", "이 앱은 처음 로그인할 때 OpenAI에 직접 등록해서, OpenAI 동의 화면에 이 앱이 검증되지 않았다고 나올 수 있어요. 믿을 수 있는 경우에만 계속해 주세요."),
-                        fontSize = 12.5.sp, lineHeight = 18.sp, color = c.textSub,
-                    )
-                }
-                error?.let { Text(it, fontSize = 12.5.sp, color = c.danger) }
-            }
-            AuthMode.GEMINI -> {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(tr("Gemini API key", "Gemini API 키"), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.text)
-                    Text(tr("The key is stored encrypted on this device.", "키는 기기 안에 암호화해서 저장해요."), fontSize = 12.5.sp, color = c.textSub)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val fieldShape = RoundedCornerShape(14.dp)
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .height(44.dp)
-                            .clip(fieldShape)
-                            .border(1.dp, c.inputBorder, fieldShape)
-                            .padding(horizontal = 14.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        if (keyText.isEmpty()) Text(ModelProviders.GEMINI_KEY_HINT, fontSize = 15.sp, color = c.textSub)
-                        BasicTextField(
-                            keyText,
-                            { keyText = it; keySaved = false },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                            textStyle = TextStyle(fontFamily = PlexSans, fontSize = 15.sp, color = c.text),
-                            cursorBrush = SolidColor(c.accent),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    PuButton(if (keySaved) tr("Saved", "저장됨") else tr("Save", "저장"), {
-                        scope.launch {
-                            val entered = keyText.trim()
-                            settings.setProviderKey(account.mode, entered)
-                            keySaved = settings.providerKey(account.mode).first() == entered && keyText.trim() == entered
-                            if (!keySaved) android.widget.Toast.makeText(context,
-                                tr("Could not verify the saved key", "저장한 키를 확인하지 못했어요"), android.widget.Toast.LENGTH_SHORT).show()
-                            onAccountChanged()
-                        }
-                    }, height = 44.dp, radius = 12.dp, fontSize = 14)
+                    GeminiKeyField(settings, scope, onAccountChanged)
                 }
             }
         }
+        RowDivider(false)
         // Board Settings: the way to the Usage screen.
         UsageSummary(onOpenUsage)
+    }
+}
+
+@Composable
+private fun LiveSettings(settings: SettingsStore, account: AccountInfo, scope: CoroutineScope, onAccountChanged: () -> Unit) {
+    val mode by settings.liveTaskMode.collectAsState(LiveTaskMode.DELEGATE)
+    val model by settings.liveModel.collectAsState(DEFAULT_LIVE_MODEL)
+    val voice by settings.liveVoice.collectAsState(DEFAULT_LIVE_VOICE)
+    var pickModel by rememberSaveable { mutableStateOf(false) }
+    var pickVoice by rememberSaveable { mutableStateOf(false) }
+    val modelTitle = tr("Live model", "Live 모델")
+    val voiceTitle = tr("Live voice", "Live 목소리")
+
+    Section("Gemini Live")
+    Group {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(tr("Task mode", "작업 실행 방식"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = pu.text)
+            Segmented(
+                listOf(LiveTaskMode.DIRECT to tr("Live only", "Live만"), LiveTaskMode.DELEGATE to tr("Delegate", "위임")),
+                mode, { scope.launch { settings.setLiveTaskMode(it) } },
+            )
+            Text(
+                if (mode == LiveTaskMode.DIRECT) {
+                    tr("Gemini Live talks and controls your phone directly.", "Gemini Live가 대화하면서 직접 폰을 조작해요.")
+                } else {
+                    val backend = if (account.mode == AuthMode.CHATGPT) "ChatGPT" else "Gemini"
+                    tr("Gemini Live handles voice while $backend runs phone tasks.",
+                        "Gemini Live가 대화하고 ${backend}에 폰 작업을 맡겨요.")
+                },
+                fontSize = 12.5.sp, lineHeight = 18.sp, color = pu.textSub,
+            )
+        }
+        SubRow(modelTitle, model, onClick = { pickModel = true })
+        ValueRow(voiceTitle, voice, onClick = { pickVoice = true })
+        RowDivider(first = false)
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (account.mode == AuthMode.CHATGPT) {
+                Text(tr("Gemini API key for Live", "Live용 Gemini API 키"), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = pu.text)
+                GeminiKeyField(settings, scope, onAccountChanged)
+            } else {
+                Text(
+                    if (account.hasApiKey) tr("Using your Gemini API key above", "위의 Gemini API 키를 사용하고 있어요")
+                    else tr("Add your Gemini API key above to use Live.", "Live를 사용하려면 위에 Gemini API 키를 입력하세요."),
+                    fontSize = 13.sp, color = pu.textSub,
+                )
+            }
+        }
+    }
+    if (pickModel) {
+        ChoiceDialog(modelTitle, LIVE_MODEL_PRESETS.map { it to it }, model, { pickModel = false }) {
+            scope.launch { settings.setLiveModel(it) }
+        }
+    }
+    if (pickVoice) {
+        ChoiceDialog(voiceTitle, LIVE_VOICE_PRESETS.map { it to it }, voice, { pickVoice = false }) {
+            scope.launch { settings.setLiveVoice(it) }
+        }
+    }
+}
+
+@Composable
+private fun GeminiKeyField(settings: SettingsStore, scope: CoroutineScope, onAccountChanged: () -> Unit) {
+    val c = pu
+    val context = LocalContext.current
+    var keyText by remember { mutableStateOf("") }
+    var keySaved by remember { mutableStateOf(false) }
+    var ready by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    suspend fun readKey() = withContext(Dispatchers.IO) { settings.providerKey(AuthMode.GEMINI).first() }
+    LaunchedEffect(settings) {
+        keyText = readKey()
+        keySaved = keyText.isNotBlank()
+        ready = true
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val fieldShape = RoundedCornerShape(14.dp)
+        Box(
+            Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .clip(fieldShape)
+                .background(c.sunken)
+                .border(1.dp, c.inputBorder, fieldShape)
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (keyText.isEmpty()) Text(ModelProviders.GEMINI_KEY_HINT, fontSize = 15.sp, color = c.textSub)
+            BasicTextField(
+                keyText,
+                { keyText = it; keySaved = false },
+                enabled = ready && !saving,
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                textStyle = TextStyle(fontFamily = PlexSans, fontSize = 15.sp, color = c.text),
+                cursorBrush = SolidColor(c.accent),
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = tr("Gemini API key", "Gemini API 키") },
+            )
+        }
+        PuButton(
+            if (keySaved) tr("Saved", "저장됨") else tr("Save", "저장"),
+            onClick = {
+                val entered = keyText.trim()
+                saving = true
+                scope.launch {
+                    try {
+                        settings.setProviderKey(AuthMode.GEMINI, entered)
+                        keySaved = readKey() == entered
+                        if (!keySaved) Toast.makeText(context,
+                            tr("Could not verify the saved key", "저장한 키를 확인하지 못했어요"), Toast.LENGTH_SHORT).show()
+                        onAccountChanged()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        Toast.makeText(context, tr("Could not save the key", "키를 저장하지 못했어요"), Toast.LENGTH_SHORT).show()
+                    } finally {
+                        saving = false
+                    }
+                }
+            },
+            enabled = ready && !saving && !keySaved, loading = saving, height = 48.dp, radius = 14.dp, fontSize = 14,
+        )
     }
 }
 
@@ -878,23 +954,25 @@ private fun UsageSummary(onOpenUsage: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
             .clickable(role = Role.Button, onClickLabel = tr("View usage", "사용량 보기"), onClick = onOpenUsage)
-            .padding(vertical = 4.dp),
+            .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(tr("Usage", "사용량"), Modifier.weight(1f), fontSize = 14.sp, color = c.text)
-        Text("›", fontSize = 13.5.sp, color = c.textSub)
+        Text(tr("Usage", "사용량"), Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.text)
+        RowChevron()
     }
 }
 
 @Composable
-private fun Section(title: String) {
+private fun Section(title: String, first: Boolean = false) {
     Text(
-        title,
-        Modifier.padding(start = 6.dp, end = 6.dp, top = 18.dp, bottom = 6.dp),
-        fontSize = 12.5.sp,
-        fontWeight = FontWeight.Bold,
+        title.uppercase(),
+        Modifier.padding(start = 6.dp, end = 6.dp, top = if (first) 4.dp else 24.dp, bottom = 9.dp)
+            .semantics { heading() },
+        fontSize = 12.sp,
+        lineHeight = 17.sp,
+        letterSpacing = 0.9.sp,
+        fontWeight = FontWeight.SemiBold,
         color = pu.textSub,
     )
 }
@@ -903,14 +981,19 @@ private fun Section(title: String) {
 private fun Group(content: @Composable ColumnScope.() -> Unit) {
     val shape = RoundedCornerShape(18.dp)
     Column(
-        Modifier.fillMaxWidth().clip(shape).background(pu.surface).border(1.dp, pu.line, shape),
+        Modifier.fillMaxWidth().shadow(1.dp, shape).background(pu.surface).border(1.dp, pu.line, shape),
         content = content,
     )
 }
 
 @Composable
 private fun RowDivider(first: Boolean) {
-    if (!first) Box(Modifier.fillMaxWidth().height(1.dp).background(pu.lineSoft))
+    if (!first) Box(Modifier.padding(horizontal = 16.dp).fillMaxWidth().height(1.dp).background(pu.lineSoft))
+}
+
+@Composable
+private fun RowChevron() {
+    Icon(PuIcons.ChevronRight, null, tint = pu.textSub, modifier = Modifier.padding(start = 8.dp).size(16.dp))
 }
 
 /** A row with its current value on the right; [sub] goes under the title, [dot] before the value, [mono] for times. */
@@ -929,28 +1012,32 @@ private fun ValueRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
+            .heightIn(min = 56.dp)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 15.sp, color = c.text)
-            if (sub != null) Text(sub, fontSize = 12.5.sp, color = c.textSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(title, fontSize = 15.sp, lineHeight = 22.sp, fontWeight = FontWeight.Medium, color = c.text)
+            if (sub != null) Text(sub, fontSize = 13.sp, lineHeight = 19.sp, color = c.textSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.width(8.dp))
         if (dot != null) {
             Box(Modifier.size(8.dp).clip(RoundedCornerShape(4.dp)).background(dot))
             Spacer(Modifier.width(6.dp))
         }
-        Text(value, style = if (mono) MonoStyle else TextStyle.Default, fontSize = 13.5.sp, color = c.textSub)
-        Text(" ›", fontSize = 13.5.sp, color = c.textSub)
+        Text(
+            value, Modifier.widthIn(max = 158.dp), style = if (mono) MonoStyle else TextStyle(fontFamily = PlexSans),
+            fontSize = 14.sp, lineHeight = 20.sp, color = c.textSub, textAlign = TextAlign.End,
+            maxLines = 2, overflow = TextOverflow.Ellipsis,
+        )
+        RowChevron()
     }
 }
 
 /** Said wherever the ChatGPT plan is offered: a routine runs on its own schedule, with nobody tapping. */
 private fun backgroundUseNote(): String =
-    tr("Routines can also run in the background and use your plan without you tapping anything.", "루틴은 백그라운드에서도 실행되어 직접 누르지 않아도 요금제를 사용할 수 있어요.")
+    tr("Background routines also count toward your plan.", "루틴은 백그라운드에서도 실행되어 직접 누르지 않아도 요금제를 사용할 수 있어요.")
 
 /** "폰 권한" (board Settings → 연결): each permission with what it is for and the way to grant it. */
 @Composable
@@ -959,11 +1046,11 @@ private fun PermissionsPage(permissions: List<PermissionStatus>, onBack: () -> U
     val context = LocalContext.current
     Column(modifier.fillMaxSize().background(c.bg)) {
         Row(
-            Modifier.fillMaxWidth().height(56.dp).padding(start = 6.dp, end = 6.dp, top = 8.dp),
+            Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconBtn(PuIcons.Back, tr("Back", "뒤로"), onBack)
-            Text(tr("Phone permissions", "폰 권한"), Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.text, textAlign = TextAlign.Center)
+            Text(tr("Phone permissions", "폰 권한"), Modifier.weight(1f), fontSize = 19.sp, letterSpacing = (-0.3).sp, fontWeight = FontWeight.SemiBold, color = c.text, textAlign = TextAlign.Center)
             Spacer(Modifier.width(44.dp))
         }
         Column(
@@ -1007,7 +1094,7 @@ private fun <T> ChoiceDialog(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .height(48.dp)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .selectable(selected = value == selected, role = Role.RadioButton) {
                                 onSelect(value)
@@ -1041,13 +1128,14 @@ private fun SwitchRow(
     val c = pu
     RowDivider(first)
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 15.sp, color = c.text)
-            Text(sub, fontSize = 12.5.sp, color = c.textSub)
+            Text(title, fontSize = 15.sp, lineHeight = 22.sp, fontWeight = FontWeight.Medium, color = c.text)
+            Text(sub, fontSize = 13.sp, lineHeight = 19.sp, color = c.textSub)
         }
+        Spacer(Modifier.width(14.dp))
         PuSwitch(checked, onChange, title, enabled = enabled)
     }
 }
@@ -1057,7 +1145,7 @@ private fun LockRow(title: String, first: Boolean = false) {
     val c = pu
     RowDivider(first)
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(title, Modifier.weight(1f), fontSize = 15.sp, color = c.text)

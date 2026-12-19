@@ -44,7 +44,7 @@ class CoordinateRiskTest {
 
     @Test fun unlabeledPointInAPayAppConfirmsAsMoney() = runTest {
         val s = snap("viva.republica.toss", *filler.toTypedArray())
-        val (gate, dev) = run(s, "tap", """{"x":540,"y":1200}""")
+        val (gate, dev) = run(s, "tap", """{"x":500,"y":500}""")
         assertEquals(RiskCategory.MONEY, gate.confirms.single().first)
         assertTrue(dev.calls.none { it.startsWith("tap") })
     }
@@ -56,7 +56,7 @@ class CoordinateRiskTest {
             node(listOf(2), Bounds(100, 1000, 300, 1100), className = "android.widget.ImageButton", clickable = true),
             node(listOf(3), Bounds(320, 1000, 900, 1100), text = "10,000원 결제하기"),
         )
-        val (gate, dev) = run(s, "tap", """{"x":200,"y":1050}""")
+        val (gate, dev) = run(s, "tap", """{"x":185,"y":438}""")
         assertEquals(RiskCategory.MONEY, gate.confirms.single().first)
         assertTrue(dev.calls.none { it.startsWith("tap") })
     }
@@ -85,9 +85,9 @@ class CoordinateRiskTest {
             ),
         )
         val s = snap("com.browser", *filler.toTypedArray(), web)
-        val (labeled, _) = run(s, "tap", """{"x":300,"y":1050}""")
+        val (labeled, _) = run(s, "tap", """{"x":278,"y":438}""")
         assertTrue(labeled.confirms.toString(), labeled.confirms.isEmpty())
-        val (bare, _) = run(s, "tap", """{"x":800,"y":1050}""")
+        val (bare, _) = run(s, "tap", """{"x":741,"y":438}""")
         assertEquals(RiskCategory.MONEY, bare.confirms.single().first)
     }
 
@@ -99,7 +99,7 @@ class CoordinateRiskTest {
             node(listOf(2), Bounds(0, 300, 1080, 2100), className = "android.webkit.WebView"),
             node(listOf(3), Bounds(100, 1100, 900, 1160), text = "결제하기"),
         )
-        val (gate, dev) = run(s, "swipe", """{"x1":540,"y1":1000,"x2":540,"y2":400}""")
+        val (gate, dev) = run(s, "swipe", """{"x1":500,"y1":417,"x2":500,"y2":167}""")
         assertTrue(gate.confirms.toString(), gate.confirms.isEmpty())
         assertTrue(dev.calls.any { it.startsWith("swipe") })
     }
@@ -121,7 +121,7 @@ class CoordinateRiskTest {
             ),
             density = 2.3f,
         )
-        val (gate, _) = run(fold, "tap", """{"x":200,"y":1050}""")
+        val (gate, _) = run(fold, "tap", """{"x":110,"y":483}""")
         assertTrue(gate.confirms.toString(), gate.confirms.isEmpty())
     }
 
@@ -131,7 +131,7 @@ class CoordinateRiskTest {
             children = listOf(node(listOf(2, 0), Bounds(600, 1000, 1080, 1200), text = "주문 취소")),
         )
         val s = snap("com.shop", *filler.toTypedArray(), row)
-        val (gate, _) = run(s, "tap", """{"x":100,"y":1100}""")
+        val (gate, _) = run(s, "tap", """{"x":93,"y":458}""")
         assertEquals(RiskCategory.MONEY, gate.confirms.single().first)
     }
 
@@ -141,7 +141,7 @@ class CoordinateRiskTest {
             children = listOf(node(listOf(2, 0), Bounds(300, 1800, 800, 1950), text = "밀어서 결제")),
         )
         val s = snap("com.shop", *filler.toTypedArray(), slider)
-        val (gate, dev) = run(s, "swipe", """{"x1":100,"y1":1875,"x2":1000,"y2":1875}""")
+        val (gate, dev) = run(s, "swipe", """{"x1":93,"y1":781,"x2":926,"y2":781}""")
         assertEquals(RiskCategory.MONEY, gate.confirms.single().first)
         assertTrue(dev.calls.none { it.startsWith("swipe") })
     }
@@ -155,10 +155,10 @@ class CoordinateRiskTest {
             // Risky text far away (> 150dp) from the point does not count.
             node(listOf(4), Bounds(100, 2120, 900, 2190), text = "구독 결제"),
         )
-        val (gate, dev) = run(s, "tap", """{"x":200,"y":1050}""")
+        val (gate, dev) = run(s, "tap", """{"x":185,"y":438}""")
         assertTrue(gate.confirms.toString(), gate.confirms.isEmpty())
-        assertTrue(dev.calls.contains("tap(200,1050)"))
-        val (gate2, dev2) = run(s, "swipe", """{"x1":500,"y1":1850,"x2":500,"y2":600}""")
+        assertTrue(dev.calls.contains("tap(200,1051)"))
+        val (gate2, dev2) = run(s, "swipe", """{"x1":463,"y1":771,"x2":463,"y2":250}""")
         assertTrue(gate2.confirms.isEmpty())
         assertTrue(dev2.calls.any { it.startsWith("swipe") })
     }

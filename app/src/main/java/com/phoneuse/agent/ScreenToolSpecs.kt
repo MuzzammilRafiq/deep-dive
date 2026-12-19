@@ -13,8 +13,8 @@ import kotlinx.serialization.json.putJsonObject
  */
 
 private val index = prop("integer", "Element number shown as [n] on the screen.")
-private val coordX = prop("integer", "X pixel coordinate.")
-private val coordY = prop("integer", "Y pixel coordinate.")
+private val coordX = prop("integer", "X, normalized 0..1000 from left to right.")
+private val coordY = prop("integer", "Y, normalized 0..1000 from top to bottom.")
 
 internal const val MAX_LINK_LABEL_LENGTH = 120
 
@@ -24,7 +24,7 @@ private val batchActions = buildJsonObject {
     put("type", "array")
     put(
         "description",
-        "Steps run in order. Allowed tools: tap, long_press, type_text, scroll, swipe, pinch, rotate, two_finger_swipe, press_key, " +
+        "Steps run in order. Coordinates use 0..1000 per axis. Allowed tools: tap, long_press, type_text, scroll, swipe, pinch, rotate, two_finger_swipe, press_key, " +
             "open_app, open_uri, wait. Use rotate or two_finger_swipe only as the first step, with coordinates and no args.target. " +
             "A step that names an element uses args.index (on the screen you saw) or " +
             "args.target, the element's visible label (button text, tab name, field hint). target works on screens " +
@@ -65,9 +65,9 @@ internal object ScreenToolSpecs {
         ),
         ToolSpec(
             "type_text",
-            "Type text into an editable element. Set submit to press the keyboard action key afterwards.",
+            "Type text into an editable element. Omit index only for the focused field. Set submit to press the keyboard action key afterwards.",
             schema(
-                required = listOf("index", "text"),
+                required = listOf("text"),
                 props = mapOf(
                     "index" to index,
                     "text" to prop("string", "Text to enter."),
@@ -109,7 +109,7 @@ internal object ScreenToolSpecs {
         ToolSpec(
             "rotate",
             "Turn a selected sticker or a map by twisting two fingers around (x, y). They start to the left and right of the pivot. " +
-                "Choose a smaller spread_px to fit both fingers on a narrow target. Near an edge the pivot or spread may change. " +
+                "Choose a smaller spread to fit both fingers on a narrow target. Near an edge the pivot or spread may change. " +
                 "The result reports the actual pivot and finger starts. Check the resulting screen before adjusting.",
             schema(
                 required = listOf("x", "y", "direction", "degrees"),
@@ -117,7 +117,7 @@ internal object ScreenToolSpecs {
                     "x" to coordX, "y" to coordY,
                     "direction" to enumProp("Turn as viewed on screen.", listOf("clockwise", "counterclockwise")),
                     "degrees" to prop("integer", "Amount of rotation, from 1 to 180 degrees."),
-                    "spread_px" to prop("integer", "Optional positive distance between finger starts in pixels. Defaults to about a third of the short screen side, also the maximum. Fitted to even pixels (minimum 2)."),
+                    "spread" to prop("integer", "Optional distance between finger starts, 1..1000 as a fraction of screen width. Capped at a third of the short side."),
                 ) + RiskJudge.PROPS,
             ),
         ),

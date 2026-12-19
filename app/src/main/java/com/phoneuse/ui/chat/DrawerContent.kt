@@ -3,11 +3,9 @@ package com.phoneuse.ui.chat
 import com.phoneuse.i18n.tr
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,6 +14,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.imePadding
@@ -42,6 +41,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -78,61 +79,51 @@ fun DrawerContent(
 
     Column(modifier.fillMaxHeight().windowInsetsPadding(WindowInsets.systemBars).imePadding()) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 18.dp, bottom = 8.dp),
+            Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 20.dp, bottom = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            VdBadge()
+            Text(
+                accountLine,
+                Modifier.weight(1f, fill = false).clip(CircleShape).background(c.sunken)
+                    .clickable(role = Role.Button, onClick = onSettings)
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                fontSize = 12.sp, lineHeight = 18.sp, color = c.text2,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Row(
+            Modifier.padding(horizontal = 14.dp).fillMaxWidth()
+                .clip(CircleShape).background(c.primary)
+                .clickable(role = Role.Button, onClick = onNewChat)
+                .heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("OpenPhoneUse", Modifier.weight(1f), fontSize = 18.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp, color = c.text)
-            val pill = RoundedCornerShape(20.dp)
-            Row(
-                Modifier
-                    .height(40.dp)
-                    .clip(pill)
-                    .background(c.surface)
-                    .border(1.dp, c.line, pill)
-                    .clickable(role = Role.Button, onClick = onNewChat)
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(PuIcons.Plus, null, tint = c.text, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(tr("New chat", "새 대화"), fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.text)
-            }
-        }
-
-        if (onRoutines != null) {
-            val tool = RoundedCornerShape(14.dp)
-            Row(
-                Modifier
-                    .padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 4.dp)
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .clip(tool)
-                    .background(c.sunken)
-                    .border(1.dp, c.line, tool)
-                    .clickable(role = Role.Button, onClick = onRoutines)
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(tr("Routines", "루틴"), Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.text)
-                Text("$routinesOn", fontSize = 13.sp, color = c.textSub, style = com.phoneuse.ui.theme.MonoStyle)
-            }
+            Icon(PuIcons.Plus, null, tint = c.onPrimary, modifier = Modifier.size(20.dp))
+            Text(tr("New chat", "새 대화"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.onPrimary)
         }
 
         if (groups.isEmpty()) {
             Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp)) {
                 Text(tr("No chats yet", "아직 대화가 없어요"), fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = c.text)
                 Spacer(Modifier.height(4.dp))
-                Text(tr("Chats pile up here once you ask for something.", "할 일을 말하면 여기에 쌓여요."), fontSize = 13.sp, color = c.textSub)
+                Text(tr("Your conversations will appear here.", "할 일을 말하면 여기에 쌓여요."), fontSize = 13.sp, color = c.textSub)
             }
         } else {
-            LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
                 for ((label, list) in groups) {
                     item(key = "sec-$label") {
                         Text(
-                            label,
+                            label.uppercase(),
                             Modifier.padding(start = 12.dp, end = 12.dp, top = 16.dp, bottom = 6.dp),
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontWeight = FontWeight.SemiBold, letterSpacing = 0.7.sp,
                             color = c.textSub,
                         )
                     }
@@ -149,24 +140,37 @@ fun DrawerContent(
             }
         }
 
-        Box(Modifier.fillMaxWidth().height(1.dp).background(c.lineSoft))
-        Row(
-            Modifier
-                .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 18.dp)
-                .fillMaxWidth()
-                .height(56.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .clickable(role = Role.Button, onClick = onSettings)
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            Modifier.padding(horizontal = 12.dp, vertical = 12.dp)
+                .clip(RoundedCornerShape(18.dp)).background(c.sunken),
         ) {
-            Box(Modifier.size(36.dp).clip(CircleShape).background(c.bubble), contentAlignment = Alignment.Center) {
-                Icon(PuIcons.Gear, null, tint = c.text2, modifier = Modifier.size(18.dp))
+            if (onRoutines != null) {
+                Row(
+                    Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onRoutines)
+                        .heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(PuIcons.Calendar, null, tint = c.text2, modifier = Modifier.size(20.dp))
+                    Text(tr("Routines", "루틴"), Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.text)
+                    Text(
+                        "$routinesOn", Modifier.background(c.surface, CircleShape).padding(horizontal = 9.dp, vertical = 3.dp),
+                        fontSize = 13.sp, color = c.text2, style = MonoStyle,
+                    )
+                }
             }
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(tr("Settings", "설정"), fontSize = 14.5.sp, fontWeight = FontWeight.Medium, color = c.text)
-                Text(accountLine, fontSize = 12.5.sp, color = c.textSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(
+                Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onSettings)
+                    .heightIn(min = 64.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(PuIcons.Gear, null, tint = c.text2, modifier = Modifier.size(20.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(tr("Settings", "설정"), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.text)
+                    Text(tr("Account, memory and usage", "계정, 메모리 및 사용량"), fontSize = 12.5.sp, lineHeight = 18.sp, color = c.textSub)
+                }
+                Icon(PuIcons.ChevronRight, null, tint = c.textSub, modifier = Modifier.size(16.dp))
             }
         }
     }
@@ -193,9 +197,10 @@ private fun ConversationRow(conv: Conversation, selected: Boolean, time: String,
     Row(
         Modifier
             .fillMaxWidth()
-            .height(44.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (selected) c.bubble else Color.Transparent)
+            .heightIn(min = 50.dp)
+            .clip(CircleShape)
+            .background(if (selected) c.accentSoft else Color.Transparent)
+            .semantics { this.selected = selected }
             .combinedClickable(
                 onClick = onClick,
                 onLongClickLabel = tr("Delete chat", "대화 삭제"),
@@ -210,9 +215,9 @@ private fun ConversationRow(conv: Conversation, selected: Boolean, time: String,
         Text(
             conv.title.ifBlank { tr("New chat", "새 대화") },
             Modifier.weight(1f),
-            fontSize = 14.5.sp,
-            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-            color = c.text,
+            fontSize = 15.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) c.accentText else c.text,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

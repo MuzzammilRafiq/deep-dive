@@ -85,6 +85,28 @@ class IdleWaiterTest {
         assertTrue("returned at $currentTime", currentTime in 100..300)
     }
 
+    @Test fun noEventStillWaitsForAnAlreadyVisibleSpinner() = runTest {
+        val result = waiter().settle(policy, waitForChange = false) {
+            if (currentTime < 550) ScreenSample(1, busy = true) else new
+        }
+        assertEquals(Settled.QUIET, result)
+        assertTrue(currentTime in 550..800)
+    }
+
+    @Test fun sameClockTickEventsInvalidateTheTreeIndependently() = runTest {
+        val w = waiter()
+        w.onEvent()
+        val revision = w.revision
+        w.onEvent()
+        assertEquals(revision + 1, w.revision)
+        w.onEvent(eventType = IdleWaiter.TYPE_VIEW_TEXT_CHANGED)
+        assertEquals(revision + 2, w.revision)
+        val keyboard = listOf(com.phoneuse.screen.Bounds(0, 500, 400, 900))
+        w.keyboardChanged(keyboard)
+        w.keyboardChanged(keyboard)
+        assertEquals(revision + 3, w.revision)
+    }
+
     @Test fun clickEventAloneIsNotAChange() = runTest {
         val w = waiter()
         launch {

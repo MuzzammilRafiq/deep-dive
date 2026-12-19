@@ -8,9 +8,13 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -122,6 +126,10 @@ fun ChatScreen(
     onOpenDigest: () -> Unit = {},
     /** Scroll position and attach sheet; held by the caller so they survive flex mode, where no chat is drawn. */
     paneState: ChatPaneState = remember { ChatPaneState() },
+    liveActive: Boolean = false,
+    liveStatusText: String? = null,
+    onOpenLive: () -> Unit = {},
+    onStopLive: () -> Unit = {},
 ) {
     val c = pu
     val messages by vm.messages.collectAsState()
@@ -189,7 +197,10 @@ fun ChatScreen(
         if (progress) {
             ProgressHeader(onStop = { vm.stop() })
         } else {
-            TopBar(model, fast, showMenuButton, onMenu, onModelChip, onNewChat = onNewChat)
+            TopBar(model, fast, showMenuButton, onMenu, onModelChip, onNewChat, onOpenLive)
+        }
+        if (liveActive) {
+            LiveCallBanner(liveStatusText, onOpenLive, onStopLive)
         }
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -269,7 +280,7 @@ fun ChatScreen(
             Modifier
                 .fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars).only(WindowInsetsSides.Bottom))
-                .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp),
+                .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             AnimatedVisibility(
@@ -318,7 +329,7 @@ fun ChatScreen(
                 },
                 // Stop and steering belong to the run shown here; another conversation's run has the banner.
                 running = runningHere,
-                showMic = card !is ChatCard.Confirm,
+                showMic = !liveActive && card !is ChatCard.Confirm,
                 onSend = { submit() },
                 onStop = { vm.stop() },
                 focusRequester = focus,
@@ -338,26 +349,34 @@ private fun TopBar(
     onMenu: () -> Unit,
     onModelChip: () -> Unit,
     onNewChat: () -> Unit,
+    onOpenLive: () -> Unit,
 ) {
     val c = pu
     Row(
-        Modifier.fillMaxWidth().height(56.dp).padding(start = 6.dp, end = 6.dp, top = 8.dp),
+        Modifier.fillMaxWidth().heightIn(min = 68.dp).padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (showMenuButton) IconBtn(PuIcons.Menu, tr("Conversations", "대화 목록"), onMenu) else Spacer(Modifier.width(44.dp))
-        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+        if (showMenuButton) IconBtn(PuIcons.Menu, tr("Conversations", "대화 목록"), onMenu, Modifier.size(48.dp))
+        BoxWithConstraints(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            val compact = maxWidth < 172.dp
             Row(
                 Modifier
-                    .height(34.dp)
-                    .clip(RoundedCornerShape(17.dp))
+                    .padding(horizontal = 6.dp)
+                    .clip(CircleShape)
+                    .background(c.surface)
+                    .border(1.dp, c.line, CircleShape)
                     .clickable(role = Role.Button, onClick = onModelChip)
                     .semantics { contentDescription = tr("Model: ${modelDisplayName(model)}${if (fast) ", fast mode" else ""}. Change", "모델: ${modelDisplayName(model)}${if (fast) ", 빠른 모드" else ""}. 바꾸기") }
-                    .padding(horizontal = 12.dp),
+                    .heightIn(min = 40.dp)
+                    .padding(horizontal = 13.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    modelChipName(model),
+                    modelChipName(model).let { name ->
+                        if (name.startsWith("gemini-")) "Gemini " + name.removePrefix("gemini-").replace('-', ' ')
+                        else name
+                    },
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = c.text,
@@ -365,11 +384,69 @@ private fun TopBar(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                if (fast) FastTag()
+                if (fast) {
+                    if (compact) Icon(PuIcons.Bolt, null, tint = c.accent, modifier = Modifier.size(14.dp))
+                    else FastTag()
+                }
                 Icon(PuIcons.ChevronDown, null, tint = c.textSub, modifier = Modifier.size(14.dp))
             }
         }
-        IconBtn(PuIcons.Plus, tr("New chat", "새 대화"), onNewChat)
+        Row(
+            Modifier.clip(CircleShape)
+                .background(c.liveBg)
+                .border(1.dp, c.liveBorder, CircleShape)
+                .clickable(role = Role.Button, onClick = onOpenLive)
+                .heightIn(min = 40.dp)
+                .padding(horizontal = 13.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                Modifier.size(18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                for (bar in listOf(6, 14, 10, 5)) {
+                    Box(Modifier.size(2.dp, bar.dp).background(c.liveText, CircleShape))
+                }
+            }
+            Text("Live", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.liveText)
+        }
+        Spacer(Modifier.width(4.dp))
+        IconBtn(PuIcons.Plus, tr("New chat", "새 대화"), onNewChat, Modifier.size(48.dp), iconSize = 24.dp)
+    }
+}
+
+@Composable
+private fun LiveCallBanner(status: String?, onOpen: () -> Unit, onEnd: () -> Unit) {
+    val c = pu
+    Row(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+            .shadow(3.dp, CircleShape).background(c.surface).border(1.dp, c.line, CircleShape)
+            .padding(end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            Modifier.weight(1f)
+                .clickable(role = Role.Button, onClickLabel = tr("Return to call", "통화로 돌아가기"), onClick = onOpen)
+                .padding(start = 16.dp, top = 15.dp, bottom = 15.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AgentDot()
+            Text(
+                listOfNotNull("Gemini Live", status?.takeIf { it.isNotBlank() }).joinToString(" · "),
+                color = c.text, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Text(
+            tr("End", "종료"),
+            Modifier.clip(CircleShape).background(c.dangerSoft)
+                .clickable(role = Role.Button, onClick = onEnd).padding(horizontal = 18.dp, vertical = 9.dp),
+            color = c.danger, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold,
+        )
     }
 }
 

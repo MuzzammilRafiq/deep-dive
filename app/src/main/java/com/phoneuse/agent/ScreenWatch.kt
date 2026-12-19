@@ -12,7 +12,7 @@ data class QuickSettle(val how: String, val remainingMs: Long)
  * change the model call is cancelled and sent again with the new screen. So the model starts thinking as soon as
  * the screen looks settled, and still never acts on a screen older than a full settle would have given it.
  *
- * [print] is the shown screen's [ScreenJournal.fingerprint] (digits left out): when the live text differs from
+ * [print] is the shown screen's [ScreenJournal.treeFingerprint] (digits left out): when the live text differs from
  * [hash] only in digits (a clock, a timer, "45%"), it is not a change. Null compares [hash] alone.
  */
 data class ScreenWatch(val hash: Int, val windowMs: Long, val print: Int? = null)

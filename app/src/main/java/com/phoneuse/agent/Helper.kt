@@ -30,6 +30,7 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
         val screen: CompressedScreen?,
         val scrolls: Int,
         val steps: Int,
+        val screenshot: ByteArray? = null,
     )
 
     /**
@@ -58,6 +59,7 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
     ): Result {
         val start = executor.observe()
         var current = start.screen
+        var screenshot = start.screenshot
         val input = ArrayList<InputItem>()
         input += InputItem.UserText(taskText(task, doneWhen))
         var screenAt = input.size
@@ -70,7 +72,7 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
         var lastText: String? = null
         for (step in 1..maxSteps) {
             if (interrupted()) {
-                return Result(false, "stopped: the user sent a new instruction; last note: ${lastText ?: "none"}", current, scrolls, step - 1)
+                return Result(false, "stopped: the user sent a new instruction; last note: ${lastText ?: "none"}", current, scrolls, step - 1, screenshot)
             }
             // Told before its last call, so what it collected is reported instead of lost at the step limit.
             if (step == maxSteps && maxSteps > 1) input += InputItem.UserText(LAST_STEP)
@@ -80,14 +82,14 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
                 throw e
             } catch (e: ModelException) {
                 available = false
-                return Result(false, "helper unavailable (${e.message}); do this yourself", current, scrolls, step - 1)
+                return Result(false, "helper unavailable (${e.message}); do this yourself", current, scrolls, step - 1, screenshot)
             }
             turn.usage?.let { onUsage(it) }
             // A reference is for the turn right after an action. The helper is never sent one, so its own turn spends it.
             observations.clear()
             input += turn.reasoning
             turn.text?.let { lastText = it; input += InputItem.AssistantText(it) }
-            if (turn.calls.isEmpty()) return Result(true, turn.text ?: "(no report)", current, scrolls, step)
+            if (turn.calls.isEmpty()) return Result(true, turn.text ?: "(no report)", current, scrolls, step, screenshot)
             // One call per turn, as in the main loop: a later call's element numbers were chosen on a screen the
             // first one may have changed. The others go back unrun.
             val call = turn.calls.first()
@@ -95,7 +97,7 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
                 val args = parse(call.argumentsJson)
                 val ok = (args?.get("ok") as? JsonPrimitive)?.content != "false"
                 val text = (args?.get("result") as? JsonPrimitive)?.content ?: "(empty report)"
-                return Result(ok, text, current, scrolls, step)
+                return Result(ok, text, current, scrolls, step, screenshot)
             }
             val unrun = turn.calls.drop(1)
             fun sendBackUnrun() = unrun.forEach {
@@ -118,6 +120,7 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
                 screenAt = input.size
                 shown = screen
                 current = screen
+                screenshot = result.screenshot
                 journal.revisit(step, call.name + " " + call.argumentsJson.take(60), screen)?.let { seen ->
                     out = ScreenJournal.withNote(out, seen)
                 }
@@ -126,11 +129,11 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
             sendBackUnrun()
             // A declined confirmation is the user's answer: the helper does not try again.
             if (out.startsWith("CANCELLED") || out.contains(": CANCELLED")) {
-                return Result(false, "the user cancelled a step; stopped", current, scrolls, step)
+                return Result(false, "the user cancelled a step; stopped", current, scrolls, step, screenshot)
             }
             if (!out.startsWith("ERROR")) scrolls += scrollsIn(call)
         }
-        return Result(false, "step limit reached; last note: ${lastText ?: "none"}", current, scrolls, maxSteps)
+        return Result(false, "step limit reached; last note: ${lastText ?: "none"}", current, scrolls, maxSteps, screenshot)
     }
 
     private fun parse(json: String): JsonObject? = try {

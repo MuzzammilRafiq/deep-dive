@@ -13,7 +13,9 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import com.phoneuse.BuildConfig
+import com.phoneuse.app.AppGraph
 import com.phoneuse.overlay.AgentPhase
+import com.phoneuse.overlay.LiveBubbleOverlay
 import com.phoneuse.overlay.OverlayManager
 import com.phoneuse.overlay.OverlayUserGate
 import com.phoneuse.risk.RiskCategory
@@ -21,11 +23,14 @@ import com.phoneuse.routine.RoutineDeviceWatcher
 import com.phoneuse.screen.TreeCompressor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
@@ -43,6 +48,9 @@ class PhoneUseAccessibilityService : AccessibilityService() {
     /** Created on connect; null while the service is not connected. */
     var overlay: OverlayManager? = null
         private set
+    var liveBubble: LiveBubbleOverlay? = null
+        private set
+    private var liveBubbleJob: Job? = null
 
     /** The controller shared by everything in the process; it routes gestures/screenshots through [overlay]. */
     val controller = AccessibilityDeviceController(this)
@@ -66,10 +74,19 @@ class PhoneUseAccessibilityService : AccessibilityService() {
      * from the current connection). Main thread.
      */
     fun rebuildOverlay(): OverlayManager {
-        overlay?.destroy()
+        destroyOverlays()
         val manager = OverlayManager(this)
         overlay = manager
         controller.overlay = manager
+        liveBubble = LiveBubbleOverlay(this)
+        liveBubbleJob = scope.launch {
+            combine(AppGraph.live.state, AppGraph.liveScreenVisible) { state, visible ->
+                state.active to (state.active && !visible)
+            }.distinctUntilChanged().collect { (_, show) ->
+                if (show) liveBubble?.show() else liveBubble?.hide()
+                overlay?.refreshLiveState()
+            }
+        }
         return manager
     }
 
@@ -118,9 +135,14 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         val screenArea = m.widthPixels.toLong() * m.heightPixels
         val r = Rect()
         val ignored = HashSet<Int>()
+        val keyboard = ArrayList<com.phoneuse.screen.Bounds>()
         for (w in ws) {
             val noise = when (w.type) {
-                AccessibilityWindowInfo.TYPE_INPUT_METHOD,
+                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> {
+                    w.getBoundsInScreen(r)
+                    keyboard.add(com.phoneuse.screen.Bounds(r.left, r.top, r.right, r.bottom))
+                    true
+                }
                 AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
                 AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY,
                 AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER,
@@ -134,6 +156,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
             if (noise) ignored.add(w.id)
         }
         idleWaiter.ignoredWindows = ignored
+        idleWaiter.keyboardChanged(keyboard)
         overlay?.onHandoffWindowsChanged(ws)
     }
 
@@ -150,9 +173,17 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    private fun clear() {
+    private fun destroyOverlays() {
+        liveBubbleJob?.cancel()
+        liveBubbleJob = null
+        liveBubble?.destroy()
+        liveBubble = null
         overlay?.destroy()
         overlay = null
+    }
+
+    private fun clear() {
+        destroyOverlays()
         controller.overlay = null
         debugReceiver?.let { runCatching { unregisterReceiver(it) } }
         debugReceiver = null

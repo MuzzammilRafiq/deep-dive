@@ -8,7 +8,7 @@ package com.phoneuse.screen
  * activities, only the status bar left) is busy too: it is a transition, not a page. Our own app in front is not.
  */
 object ScreenBusy {
-    private val LOADING_WORDS = listOf("로딩", "불러오는 중", "loading")
+    private val LOADING_WORDS = listOf("로딩", "불러오는 중", "loading", "please wait", "fetching", "connecting")
 
     /** A loading label is short; longer text is content. */
     private const val MAX_LABEL = 20
@@ -26,7 +26,7 @@ object ScreenBusy {
         !snapshot.activeIsSystem && snapshot.appRoots.none { hasContent(it, snapshot.displayWidth, snapshot.displayHeight) }
 
     private fun hasContent(node: UiNode, width: Int, height: Int): Boolean {
-        if (node.covered) return false
+        if (node.covered || !node.visibleToUser) return false
         val shown = visible(node.bounds, width, height) &&
             (node.isActionable || !node.text.isNullOrBlank() || !node.contentDescription.isNullOrBlank())
         return shown || node.children.any { hasContent(it, width, height) }

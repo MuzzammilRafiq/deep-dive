@@ -237,6 +237,10 @@ class AgentLoop(
         var shownScreen: CompressedScreen? = null
         fun addOutput(item: InputItem, screen: CompressedScreen?) {
             if (screen != null) {
+                // A redacted or tree-only observation must also retire the preceding screenshot.
+                for (i in input.indices) {
+                    if (input[i] is InputItem.UserImage) input[i] = InputItem.UserText(OMITTED_SCREENSHOT)
+                }
                 shownScreen?.let { if (screenAt >= 0) input[screenAt] = elideScreen(input[screenAt], it) }
                 screenAt = input.size
                 shownScreen = screen
@@ -290,7 +294,7 @@ class AgentLoop(
             var changed = false
             for ((i, item) in input.withIndex()) {
                 moved[i] = out.size
-                if (i >= keepFrom || i == lastPlan || i == screenAt) {
+                if (i >= keepFrom || i == lastPlan || i == screenAt || item is InputItem.UserImage) {
                     out += item
                     continue
                 }
@@ -357,9 +361,10 @@ class AgentLoop(
                 // The screen changed after the model was sent it: show the new one and ask again.
                 restarts++
                 val observed = executor.observe()
-                observations.refresh(if (executor.canDescribeScreen(observed)) observed.screen else null)
+                observations.refresh(if (executor.canDescribeScreen(observed)) observed.screen else null, treeOnly = observed.screenshot == null)
                 observed.screen?.let { current = it }
                 addOutput(InputItem.UserText(SCREEN_CHANGED + observed.output.removePrefix("# Screen\n")), observed.screen)
+                observed.screenshot?.let { addImage(input, it) }
                 watch = executor.takeWatch()
             }
             watch = null
@@ -461,6 +466,7 @@ class AgentLoop(
                     val r = runHelper(helper, call, step, progress, observations)
                     recorder.step(call, screenBefore, Helper.output(r))
                     addOutput(InputItem.FunctionOutput(call.callId, annotate(Helper.output(r), step, description, r.screen)), r.screen)
+                    r.screenshot?.let { addImage(input, it) }
                     r.screen?.let { current = it }
                     continue
                 }
@@ -739,9 +745,6 @@ class AgentLoop(
     }
 
     private fun addImage(input: MutableList<InputItem>, bytes: ByteArray) {
-        for (i in input.indices) {
-            if (input[i] is InputItem.UserImage) input[i] = InputItem.UserText(OMITTED_SCREENSHOT)
-        }
         input += InputItem.UserImage(Base64.getEncoder().encodeToString(bytes), "image/jpeg")
     }
 
@@ -818,6 +821,23 @@ class AgentLoop(
             return openLinkHost(uri)?.let { "$label · $it" } ?: label
         }
         if (call.name == "set_volume") return ControlsModule.volumeLabel(args, korean)
+        if (args != null && call.name in LOOP_GUARDED) {
+            fun number(key: String) = (args[key] as? JsonPrimitive)?.content?.toDoubleOrNull()
+                ?.takeIf { it.isFinite() }?.let { Math.round(it) }
+            fun point(suffix: String) = "(${number("x$suffix")},${number("y$suffix")})"
+            val detail = when (call.name) {
+                "scroll" -> listOfNotNull(number("index")?.let { "[$it]" }, (args["direction"] as? JsonPrimitive)?.content).joinToString(" ")
+                "swipe", "two_finger_swipe" -> "${point("1")} → ${point("2")}"
+                "pinch" -> "${point("")} ${(args["zoom"] as? JsonPrimitive)?.content}"
+                "rotate" -> "${point("")} ${(args["direction"] as? JsonPrimitive)?.content} ${number("degrees")}° ${number("spread") ?: ""}".trim()
+                "tap", "long_press" -> if (number("index") == null && number("x") != null) point("") else null
+                "type_text" -> if (number("index") == null) {
+                    current?.elements?.entries?.singleOrNull { it.value.focused && it.value.editable }?.let { "[${it.key}]" } ?: return verb
+                } else null
+                else -> null
+            }
+            if (!detail.isNullOrBlank()) return "$verb: $detail"
+        }
         val target = args?.let { a ->
             (a["index"] as? JsonPrimitive)?.intOrNull?.let { current?.labels?.get(it) }
                 ?: TARGET_KEYS.firstNotNullOfOrNull { k -> (a[k] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() } }

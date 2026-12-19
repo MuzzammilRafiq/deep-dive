@@ -102,12 +102,22 @@ class AgentLoopTest {
         return Rig(dev, steering, AgentLoop(model, ToolExecutor(dev, gate), steering, maxSteps, helperModel = helper))
     }
 
+    @Test fun differentPointsAndScrollDirectionsAreIndependentLoopActions() = runTest {
+        fun point(x: Int) = turn(call("tap", """{"x":$x,"y":500}"""))
+        fun scroll(direction: String) = turn(call("scroll", """{"direction":"$direction"}"""))
+        val model = FakeModelClient(listOf(point(100), point(100), point(200), scroll("up"), scroll("up"), scroll("down"), finish()))
+        val rig = rig(model)
+        rig.loop.run(emptyList(), "t", observeFirst = true).toList()
+        assertEquals(3, rig.dev.calls.count { it.startsWith("tap(") })
+        assertEquals(3, rig.dev.calls.count { it.startsWith("scroll(") })
+    }
+
     @Test fun modelCallRestartsWhenScreenChangesWhileItThinks() = runTest {
         val changed = ScreenSnapshot("com.app", 1080, 2400, listOf(button("New page", 100)))
         var polled = false
         val dev = FakeDeviceController(listOf(snap)).apply {
             quickWindowMs = 1000
-            liveHash = { polled = true; 42 } // never the hash of the screen the model was sent
+            liveHash = { polled = true; screenshotResult = byteArrayOf(42); 42 } // never the hash of the screen the model was sent
             // What the watch reads after a differing hash: another page (not just other digits).
             snapshotHook = { s -> if (polled) changed.also { polled = false } else s }
         }
@@ -116,6 +126,7 @@ class AgentLoopTest {
         assertEquals(AgentEvent.Finished("완료"), events.last())
         // Each tap's step is sent, cancelled when the screen differs, then sent again with the new screen.
         assertEquals(5, model.calls)
+        assertEquals("Kg==", model.inputs[2].filterIsInstance<InputItem.UserImage>().single().base64)
         val retried = model.inputs[2].filterIsInstance<InputItem.UserText>().last()
         assertTrue(retried.text, retried.text.startsWith("# Screen changed while you were deciding"))
     }
@@ -945,7 +956,13 @@ class AgentLoopTest {
             ),
         )
         val r = rig(main, helper = helper)
+        r.dev.snapshotHook = {
+            if (r.dev.calls.any { it.startsWith("scroll(") }) r.dev.screenshotResult = byteArrayOf(42)
+            it
+        }
         val events = r.loop.run(emptyList(), "최저가 찾아줘", observeFirst = true).toList()
+        assertEquals("Kg==", main.inputs[1].filterIsInstance<InputItem.UserImage>().single().base64)
+        assertTrue(helper.inputs.flatten().none { it is InputItem.UserImage })
         assertTrue(r.dev.calls.any { it.startsWith("scroll") })
         assertTrue((helper.inputs[0][0] as InputItem.UserText).text.startsWith("Task: 결과 목록"))
         assertTrue("helper offers only in-app tools", helper.toolNames[0].containsAll(listOf("scroll", "tap", "report")))
@@ -959,7 +976,7 @@ class AgentLoopTest {
             val props = tool.parameters["properties"] as JsonObject
             assertFalse(tool.name, "user_authorized" in props)
         }
-        val back = main.inputs[1].last() as InputItem.FunctionOutput
+        val back = main.inputs[1].filterIsInstance<InputItem.FunctionOutput>().last()
         assertTrue(back.output, back.output.startsWith("DELEGATE DONE (helper steps: 2, scrolls: 1)\nA 1000원"))
         assertTrue(back.output.contains("# Screen"))
         assertTrue(events.filterIsInstance<AgentEvent.Acting>().any { it.description == "빠른 도우미: 결과 목록을 끝까지 내리며 상품명과 가격을 모아" })
@@ -993,7 +1010,7 @@ class AgentLoopTest {
         val main = FakeModelClient(listOf(delegate(), delegate(), finish()))
         val helper = FakeModelClient(listOf(ModelException(400, "unknown model")))
         rig(main, helper = helper).loop.run(emptyList(), "찾아줘", observeFirst = true).toList()
-        val back = main.inputs[1].last() as InputItem.FunctionOutput
+        val back = main.inputs[1].filterIsInstance<InputItem.FunctionOutput>().last()
         assertTrue(back.output, back.output.startsWith("DELEGATE INCOMPLETE") && back.output.contains("helper unavailable"))
         // delegate stays listed (the prompt cache), and answers with an error without calling the helper again.
         assertEquals(main.toolNames[0], main.toolNames[1])
@@ -1008,7 +1025,7 @@ class AgentLoopTest {
             listOf(ModelException(null, "io"), ModelException(429, "slow"), turn(call("report", """{"result":"A 1000원","ok":true}"""))),
         )
         rig(main, helper = helper).loop.run(emptyList(), "찾아줘", observeFirst = true).toList()
-        val back = main.inputs[1].last() as InputItem.FunctionOutput
+        val back = main.inputs[1].filterIsInstance<InputItem.FunctionOutput>().last()
         assertTrue(back.output, back.output.startsWith("DELEGATE DONE"))
         assertEquals(3, helper.calls)
     }
@@ -1032,7 +1049,7 @@ class AgentLoopTest {
         rig(main, helper = helper).loop.run(emptyList(), "t", observeFirst = true).toList()
         assertTrue(helper.inputs[0].none { it is InputItem.UserText && it.text.startsWith("This is your last step") })
         assertTrue(helper.inputs[1].any { it is InputItem.UserText && it.text.startsWith("This is your last step") })
-        val back = main.inputs[1].last() as InputItem.FunctionOutput
+        val back = main.inputs[1].filterIsInstance<InputItem.FunctionOutput>().last()
         assertTrue(back.output, back.output.contains("A, B"))
     }
 
@@ -1158,7 +1175,7 @@ class AgentLoopTest {
         r.loop.run(emptyList(), "t", observeFirst = true).toList()
         assertTrue(r.dev.calls.none { it.startsWith("launchApp") || it.startsWith("tap") })
         assertEquals(1, gate.confirms.size)
-        val back = main.inputs[1].last() as InputItem.FunctionOutput
+        val back = main.inputs[1].filterIsInstance<InputItem.FunctionOutput>().last()
         assertTrue(back.output, back.output.startsWith("DELEGATE INCOMPLETE") && back.output.contains("cancelled"))
     }
 
@@ -1246,7 +1263,7 @@ class AgentLoopTest {
         assertEquals(2, r.dev.calls.count { it.startsWith("scroll") })
         assertEquals(2, r.dev.calls.count { it.startsWith("tap") })
         assertTrue(gate.confirms.toString(), gate.confirms.isEmpty())
-        val report = main.inputs[1].last() as InputItem.FunctionOutput
+        val report = main.inputs[1].filterIsInstance<InputItem.FunctionOutput>().last()
         assertTrue(report.output, report.output.startsWith("DELEGATE DONE (helper steps: 3, scrolls: 2)"))
         assertTrue(events.last().toString(), events.last() is AgentEvent.Finished)
     }

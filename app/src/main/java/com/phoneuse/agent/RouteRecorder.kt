@@ -36,7 +36,7 @@ class RouteRecorder {
     }
 
     /** One call of the run: [before] is the screen it acted on, [output] its result. */
-    fun step(call: InputItem.FunctionCall, before: CompressedScreen?, output: String) {
+    fun step(call: InputItem.FunctionCall, before: CompressedScreen?, output: String, fromReplay: Boolean = false) {
         if (broken) return
         if (call.name in UNRECORDABLE) { broken = true; return }
         // Reading, data and phone tools (contacts, calendar, alarms, connectors) do not move the screen.
@@ -52,7 +52,8 @@ class RouteRecorder {
                 if (tool in UNRECORDABLE) { broken = true; return }
                 if (tool !in RECORDED) continue
                 // A batch's indices all refer to the screen it started on.
-                add(tool, obj["args"] as? JsonObject ?: JsonObject(emptyMap()), before)
+                val legacySwipe = fromReplay && tool == "swipe" && obj["coordinates"] == null
+                add(tool, obj["args"] as? JsonObject ?: JsonObject(emptyMap()), before, legacySwipe)
                 if (broken) return
             }
             return
@@ -61,7 +62,7 @@ class RouteRecorder {
         add(call.name, args, before)
     }
 
-    private fun add(tool: String, args: JsonObject, before: CompressedScreen?) {
+    private fun add(tool: String, args: JsonObject, before: CompressedScreen?, legacySwipe: Boolean = false) {
         val risk = (args["risk"] as? JsonPrimitive)?.content?.trim()?.lowercase()
         if (!risk.isNullOrEmpty() && risk != "none") { broken = true; return }
         if ((args["user_authorized"] as? JsonPrimitive)?.content == "true") { broken = true; return }
@@ -84,7 +85,7 @@ class RouteRecorder {
             slot = "{{$slots}}"
             kept["text"] = JsonPrimitive(slot)
         }
-        actions += step(tool, JsonObject(kept))
+        actions += step(tool, JsonObject(kept), legacySwipe)
         val what = when (tool) {
             "open_app" -> (args["name"] as? JsonPrimitive ?: args["package"] as? JsonPrimitive)?.content
             "scroll" -> (args["direction"] as? JsonPrimitive)?.content
@@ -133,7 +134,8 @@ class RouteRecorder {
         return Recorded(JsonArray(all), slots, line.joinToString(" → "))
     }
 
-    private fun step(tool: String, args: JsonObject) = buildJsonObject {
+    private fun step(tool: String, args: JsonObject, legacySwipe: Boolean = false) = buildJsonObject {
+        if (tool == "swipe" && !legacySwipe) put("coordinates", JsonPrimitive("normalized"))
         put("tool", JsonPrimitive(tool))
         put("args", args)
     }

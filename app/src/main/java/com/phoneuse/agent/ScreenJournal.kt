@@ -72,9 +72,17 @@ class ScreenJournal {
         private const val DIGEST_LABEL_CHARS = 24
 
         /** The screen as it is, digits included: what a step changed, however small. */
-        fun exactPrint(screen: CompressedScreen): Int = (screen.packageName + "\n" + screen.text).hashCode()
+        fun exactPrint(screen: CompressedScreen): Int =
+            31 * (screen.packageName + "\n" + screen.text).hashCode() + frameHash(screen)
 
         fun fingerprint(screen: CompressedScreen): Int =
+            31 * treeFingerprint(screen) + frameHash(screen)
+
+        private fun frameHash(screen: CompressedScreen): Int =
+            31 * (31 * screen.displayWidth + screen.displayHeight) + (screen.visualHash?.hashCode() ?: -1)
+
+        /** Speculation polls only accessibility, so compare tree to tree there. */
+        fun treeFingerprint(screen: CompressedScreen): Int =
             (screen.packageName + "\n" + screen.text.replace(Regex("[0-9]"), "")).hashCode()
 
         /** [output] (a tool result) with [note] just before its screen tree, or at the end when it has none. */

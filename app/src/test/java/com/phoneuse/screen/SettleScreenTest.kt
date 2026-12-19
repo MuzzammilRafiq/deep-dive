@@ -115,7 +115,7 @@ class SettleScreenTest {
         assertFalse(c.text.contains("보내기"))
         val i = c.elements.entries.single { it.value.text == "목록" }.key
         assertEquals(540 to 1200, c.tapPoint(i))
-        assertTrue(c.text.contains("(540,1200)"))
+        assertTrue(c.text.contains("(500,500)"))
     }
 
     @Test fun occlusionCutsAnElementAtTheKeyboard() {

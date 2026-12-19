@@ -11,3 +11,5 @@ interface OverlayHooks {
     /** Shows where the agent touches: a ripple at ([x], [y]), a trail to ([x2], [y2]) for a swipe. Visual only. */
     fun showTouch(x: Int, y: Int, x2: Int? = null, y2: Int? = null, long: Boolean = false) = Unit
 }
+
+internal class OverlayTimeoutException : Exception("Overlay has not settled. Read the screen again.")

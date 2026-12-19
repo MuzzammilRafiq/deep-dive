@@ -49,9 +49,9 @@ internal class StepObservations(private var enabled: Boolean, private val fromHe
     }
 
     /** A speculative turn was discarded. Only the new screen may now be described. */
-    fun refresh(screen: CompressedScreen?) {
+    fun refresh(screen: CompressedScreen?, treeOnly: Boolean = true) {
         val last = pending ?: return
-        if (screen == null) clear() else issue(last.id, last.source, screen, treeOnly = true, targetLabel = last.targetLabel)
+        if (screen == null) clear() else issue(last.id, last.source, screen, treeOnly = treeOnly, targetLabel = last.targetLabel)
     }
 
     /** Relinquish this owner's reference when returning control. A different screen cannot speak for it. */

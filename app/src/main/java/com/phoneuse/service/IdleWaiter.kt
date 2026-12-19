@@ -27,6 +27,8 @@ data class SettlePolicy(
     val stableGapMs: Long = 120,
     val animatedCapMs: Long = 700,
     val sampleFromMs: Long = 0,
+    /** Extended cap used only while the latest sample explicitly shows a loading indicator (`busy == true`). */
+    val busyCapMs: Long = capMs,
 ) {
     /**
      * The decision at [now] for a wait that began at [start] (one clock, ms); null = keep waiting. [lastEvent] is
@@ -54,7 +56,7 @@ data class SettlePolicy(
         val gaps = maxOf(scale, 1.0)
         return SettlePolicy(
             ms(firstEventMs, scale), ms(quietMs, gaps), ms(capMs, scale), ms(stableGapMs, gaps),
-            ms(animatedCapMs, scale), ms(sampleFromMs, scale),
+            ms(animatedCapMs, scale), ms(sampleFromMs, scale), ms(busyCapMs, scale),
         )
     }
 }
@@ -84,8 +86,22 @@ class IdleWaiter(private val clock: () -> Long) {
     @Volatile
     private var lastEvent = Long.MIN_VALUE
 
+    /** Separate from the clock so two updates in one millisecond still invalidate a capture. */
+    @Volatile
+    var revision = 0L
+        private set
+
     /** When the latest counted UI event came (clock ms), or [Long.MIN_VALUE] when none has. */
     val lastEventAt: Long get() = lastEvent
+
+    /** Keyboard appearance changes occlusion, even if its keystrokes do not affect settling. */
+    private var keyboardBounds: List<com.phoneuse.screen.Bounds> = emptyList()
+
+    fun keyboardChanged(bounds: List<com.phoneuse.screen.Bounds>) {
+        if (keyboardBounds == bounds) return
+        keyboardBounds = bounds
+        revision++
+    }
 
     /** Window ids whose events never count (system bars, keyboard, our overlay); kept up to date by the service. */
     @Volatile
@@ -119,9 +135,11 @@ class IdleWaiter(private val clock: () -> Long) {
         windowId: Int = -1,
         className: CharSequence? = null,
     ) {
-        if (eventType and CHANGE_TYPES == 0) return
         if (packageName?.toString() == OWN_PACKAGE) return
         if (windowId != -1 && windowId in ignoredWindows) return
+        // Focus/text can change the tree during capture without counting as a settled page.
+        if (eventType == TYPE_VIEW_FOCUSED || eventType == TYPE_VIEW_TEXT_CHANGED) revision++
+        if (eventType and CHANGE_TYPES == 0) return
         val now = clock()
         val own = ownChangeAt
         if (eventType == TYPE_WINDOWS_CHANGED && packageName == null &&
@@ -131,6 +149,7 @@ class IdleWaiter(private val clock: () -> Long) {
         // before it is read); content changes may be an animation.
         if (eventType != TYPE_WINDOW_CONTENT_CHANGED) {
             lastEvent = now
+            revision++
             return
         }
         val cls = className?.toString()
@@ -139,6 +158,7 @@ class IdleWaiter(private val clock: () -> Long) {
             return
         }
         lastEvent = now
+        revision++
     }
 
     /** Updates the streak of this source; true once it has fired with no gap over [STREAK_GAP_MS] for long. */
@@ -174,6 +194,7 @@ class IdleWaiter(private val clock: () -> Long) {
     ): Settled {
         val start = clock()
         val deadline = start + policy.capMs
+        val busyDeadline = start + maxOf(policy.capMs, policy.busyCapMs)
         var last: ScreenSample? = null
         var previous: ScreenSample? = null
         var lastAt = Long.MIN_VALUE
@@ -182,28 +203,32 @@ class IdleWaiter(private val clock: () -> Long) {
             val now = clock()
             val event = lastEvent.takeIf { it != Long.MIN_VALUE && it >= start }
             val decision = policy.decide(start, now, event, waitForChange)
-            if (decision == Settled.CAP || decision == Settled.NO_CHANGE) return decision
-            if (sample == null || event == null || now - start < policy.sampleFromMs) {
-                if (decision != null) return decision
-                delay(pause(now, deadline))
+            val extendingForBusy = sample != null && last?.busy == true && now < busyDeadline
+            val activeDeadline = if (extendingForBusy) busyDeadline else deadline
+            if (decision == Settled.NO_CHANGE && !extendingForBusy && (sample == null || last != null)) return decision
+            if (decision == Settled.CAP && !extendingForBusy) return decision
+            if (sample == null || (event == null && decision == null && !extendingForBusy) || now - start < policy.sampleFromMs) {
+                if (sample == null && decision != null) return decision
+                delay(pause(now, activeDeadline))
                 continue
             }
             // A sample is due every stableGapMs, and a QUIET end needs one taken after the latest event.
             val due = lastAt == Long.MIN_VALUE || now - lastAt >= policy.stableGapMs ||
-                (decision == Settled.QUIET && lastAt < event)
-            if (due && now + cost < deadline) {
+                (decision == Settled.QUIET && event != null && lastAt < event)
+            if (due && now + cost < activeDeadline) {
                 previous = last
                 val t0 = clock()
-                last = sample(deadline)
+                last = sample(activeDeadline)
                 lastAt = clock()
                 cost = lastAt - t0
                 continue
             }
             val s = last
             if (s != null && !s.busy && !s.truncated) {
+                if (now >= deadline) return Settled.QUIET
                 val tooEarly = baseline != null && s.hash == baseline && lastAt - start < policy.firstEventMs
                 if (!tooEarly) {
-                    if (decision == Settled.QUIET && lastAt >= event) return Settled.QUIET
+                    if (decision == Settled.QUIET && (event == null || lastAt >= event)) return Settled.QUIET
                     val p = previous
                     if (p != null && !p.truncated && p.hash == s.hash) return Settled.STABLE
                     if (now - start >= policy.animatedCapMs && animatingSince(now - ANIMATED_RECENT_MS)) {
@@ -211,7 +236,7 @@ class IdleWaiter(private val clock: () -> Long) {
                     }
                 }
             }
-            delay(pause(now, deadline))
+            delay(pause(now, activeDeadline))
         }
     }
 
@@ -238,6 +263,7 @@ class IdleWaiter(private val clock: () -> Long) {
         const val TYPE_VIEW_CLICKED = 0x1
         const val TYPE_VIEW_FOCUSED = 0x8
         const val TYPE_WINDOW_STATE_CHANGED = 0x20
+        const val TYPE_VIEW_TEXT_CHANGED = 0x10
         const val TYPE_WINDOW_CONTENT_CHANGED = 0x800
         const val TYPE_VIEW_SCROLLED = 0x1000
         const val TYPE_WINDOWS_CHANGED = 0x400000

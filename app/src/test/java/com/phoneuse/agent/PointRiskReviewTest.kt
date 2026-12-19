@@ -47,34 +47,34 @@ class PointRiskReviewTest {
     )
 
     @Test fun unlabeledIconNextToFilledFieldIsSend() = runTest {
-        val (gate, dev) = run(composer("안녕하세요 오늘 회의"), "tap", """{"x":990,"y":2050}""")
+        val (gate, dev) = run(composer("안녕하세요 오늘 회의"), "tap", """{"x":917,"y":854}""")
         assertEquals(RiskCategory.SEND, gate.confirms.single().first)
         assertTrue(dev.calls.none { it.startsWith("tap") })
     }
 
     @Test fun unlabeledIconNextToEmptyFieldIsNotSend() = runTest {
-        val (gate, _) = run(composer(null), "tap", """{"x":990,"y":2050}""")
+        val (gate, _) = run(composer(null), "tap", """{"x":917,"y":854}""")
         assertTrue(gate.confirms.toString(), gate.confirms.isEmpty())
     }
 
     @Test fun unlabeledIconInAnotherRowIsNotSend() = runTest {
-        val (gate, _) = run(composer("안녕", iconTop = 1000), "tap", """{"x":990,"y":1050}""")
+        val (gate, _) = run(composer("안녕", iconTop = 1000), "tap", """{"x":917,"y":438}""")
         assertTrue(gate.confirms.toString(), gate.confirms.isEmpty())
     }
 
     @Test fun unlabeledSliderSwipeInBankAppConfirms() = runTest {
         val s = snap("com.kbstar.kbbank", *filler, node(listOf(2), Bounds(0, 1800, 1080, 1950), clickable = true))
-        val (gate, dev) = run(s, "swipe", """{"x1":100,"y1":1875,"x2":1000,"y2":1875}""")
+        val (gate, dev) = run(s, "swipe", """{"x1":93,"y1":781,"x2":926,"y2":781}""")
         assertEquals(RiskCategory.MONEY, gate.confirms.single().first)
         assertTrue(dev.calls.none { it.startsWith("swipe") })
     }
 
     @Test fun swipeInNonPayAppOrScrollableListIsFree() = runTest {
         val plain = snap("com.shop", *filler, node(listOf(2), Bounds(0, 300, 1080, 2100), clickable = true))
-        val (g1, _) = run(plain, "swipe", """{"x1":540,"y1":1000,"x2":540,"y2":400}""")
+        val (g1, _) = run(plain, "swipe", """{"x1":500,"y1":417,"x2":500,"y2":167}""")
         assertTrue(g1.confirms.isEmpty())
         val list = snap("viva.republica.toss", *filler, node(listOf(2), Bounds(0, 300, 1080, 2100), scrollable = true))
-        val (g2, _) = run(list, "swipe", """{"x1":540,"y1":1000,"x2":540,"y2":400}""")
+        val (g2, _) = run(list, "swipe", """{"x1":500,"y1":417,"x2":500,"y2":167}""")
         assertTrue(g2.confirms.toString(), g2.confirms.isEmpty())
     }
 }

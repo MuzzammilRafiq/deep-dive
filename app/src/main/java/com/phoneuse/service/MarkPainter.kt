@@ -16,8 +16,8 @@ object MarkPainter {
         Color.rgb(145, 30, 180), Color.rgb(0, 128, 128), Color.rgb(170, 110, 40), Color.rgb(128, 0, 0),
     )
 
-    /** [scale]: bitmap pixels per display pixel (the shot may have been scaled down). */
-    fun paint(bitmap: Bitmap, marks: List<ScreenMark>, scale: Float) {
+    /** Bounds are in display pixels, even when Android returns a lower resolution buffer. */
+    fun paint(bitmap: Bitmap, marks: List<ScreenMark>, displayWidth: Int, displayHeight: Int) {
         if (!bitmap.isMutable) return
         val canvas = Canvas(bitmap)
         val textSize = MarkLayout.textSize(bitmap.width, bitmap.height)
@@ -31,7 +31,10 @@ object MarkPainter {
             strokeWidth = maxOf(1.5f, textSize / 9)
         }
         val fill = Paint().apply { style = Paint.Style.FILL }
-        val tags = MarkLayout.place(marks, scale, bitmap.width, bitmap.height) { text.measureText(it) }
+        val tags = MarkLayout.place(
+            marks, bitmap.width.toFloat() / displayWidth, bitmap.width, bitmap.height,
+            scaleY = bitmap.height.toFloat() / displayHeight,
+        ) { text.measureText(it) }
         for (t in tags) {
             val c = COLORS[t.index % COLORS.size]
             outline.color = c

@@ -22,7 +22,9 @@ import com.phoneuse.agent.QuickSettle
 import com.phoneuse.agent.AppInfo
 import com.phoneuse.agent.DeviceController
 import com.phoneuse.agent.GlobalAction
+import com.phoneuse.agent.ScreenImage
 import com.phoneuse.agent.ScreenMark
+import com.phoneuse.agent.SwipePath
 import com.phoneuse.agent.TwoFingerGesture
 import com.phoneuse.agent.ServiceUnavailableException
 import com.phoneuse.overlay.HandoffControls
@@ -92,20 +94,13 @@ class AccessibilityDeviceController(
     private val readLock = Any()
     private var inFlight: InFlight? = null
 
-    /**
-     * The newest complete read that started after [minStart], kept for the read the model gets next (see
-     * [reusable]). Set when any read completes, also one nobody waits for any more. Taken by [snapshot].
-     */
+    /** The newest settle read, only for deciding whether an app window has appeared. */
     @Volatile
     private var settledSample: Read? = null
 
     /** Reads that started before this (the start of the current settle) show the screen before the action. */
     @Volatile
     private var minStart = Long.MIN_VALUE
-
-    /** How the last settle ended; null once the read after it was taken. */
-    @Volatile
-    private var lastSettled: Settled? = null
 
     /** The last few reads handed out by [snapshot], newest first: the screens the model was shown. */
     private val shown = ArrayDeque<Read>()
@@ -118,14 +113,8 @@ class AccessibilityDeviceController(
 
     override suspend fun snapshot(): ScreenSnapshot {
         val s = service()
-        val kept = settledSample
-        settledSample = null
-        val lastEvent = s.idleWaiter.lastEventAt
-        // Right after a settle that gave up or saw no change, a read the settle started is as good as a new one.
-        val notBefore = if (gaveUp()) minStart else lastEvent
-        val read = if (kept != null && reusable(kept, lastEvent)) kept else read(s, notBefore = notBefore, whole = true)
-        // The settle's verdict covers only the read right after it.
-        lastSettled = null
+        // A settle sample can predate rendering (even NO_CHANGE on a canvas).
+        val read = read(s, notBefore = SystemClock.uptimeMillis(), whole = true)
         synchronized(shown) {
             shown.addFirst(read)
             while (shown.size > SHOWN_KEPT) shown.removeLast()
@@ -133,20 +122,12 @@ class AccessibilityDeviceController(
         return read.snap
     }
 
-    /**
-     * Whether [kept] can stand in for a fresh read: complete, just finished, and nothing counted changed since it
-     * started. Right after a settle that gave up (CAP, ANIMATED) or saw no change, events during the read do not
-     * matter: a newer read would be no more settled, and costs as much again on a busy app.
-     */
-    private fun reusable(kept: Read, lastEventAt: Long): Boolean {
-        if (kept.snap.truncated) return false
-        if (SystemClock.uptimeMillis() - kept.doneAt > SAMPLE_REUSE_MS) return false
-        if (lastEventAt < kept.startedAt) return true
-        return kept.startedAt >= minStart && gaveUp()
+    override fun screenRevision(): Long {
+        val s = service()
+        // Include rotation/fold changes even if Android coalesces a windows-changed event with our overlay.
+        val bounds = displayBounds(s)
+        return (s.idleWaiter.revision shl 32) or (bounds.width().toLong() shl 16) or bounds.height().toLong()
     }
-
-    /** The last settle ended without the screen holding still (CAP, ANIMATED) or saw nothing change. */
-    private fun gaveUp(): Boolean = lastSettled.let { it == Settled.CAP || it == Settled.ANIMATED || it == Settled.NO_CHANGE }
 
     /** The structural hash of a screen the model was shown with text hash [textHash], if it is still known. */
     private fun shownStability(textHash: Int): Int? =
@@ -208,25 +189,40 @@ class AccessibilityDeviceController(
     override suspend fun canCaptureScreen(): Boolean = capture(copyPixels = false) == ShotResult.Allowed
 
     override suspend fun markedScreenshot(marks: List<ScreenMark>): ByteArray? {
+        val display = displayBounds(service())
+        return screenImage(marks, display.width(), display.height())?.jpeg
+    }
+
+    override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage? {
         val bitmap = (capture(copyPixels = true) as? ShotResult.Ok)?.bitmap ?: return null
-        val longest = maxOf(bitmap.width, bitmap.height)
-        val scaled = if (longest > MAX_EDGE) {
-            val f = MAX_EDGE.toFloat() / longest
-            Bitmap.createScaledBitmap(
-                bitmap,
-                (bitmap.width * f).toInt().coerceAtLeast(1),
-                (bitmap.height * f).toInt().coerceAtLeast(1),
-                true,
-            )
-        } else {
-            bitmap
+        try {
+            val longest = maxOf(bitmap.width, bitmap.height)
+            val scaled = if (longest <= MAX_EDGE) bitmap else {
+                val f = MAX_EDGE.toFloat() / longest
+                Bitmap.createScaledBitmap(bitmap, (bitmap.width * f).toInt().coerceAtLeast(1),
+                    (bitmap.height * f).toInt().coerceAtLeast(1), true)
+            }
+            try {
+                val hash = visualHash(scaled)
+                if (!marks.isNullOrEmpty()) MarkPainter.paint(scaled, marks, width, height)
+                val out = ByteArrayOutputStream()
+                if (!scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)) return null
+                return ScreenImage(out.toByteArray(), hash)
+            } finally {
+                if (scaled !== bitmap) scaled.recycle()
+            }
+        } finally {
+            bitmap.recycle()
         }
-        if (marks.isNotEmpty()) MarkPainter.paint(scaled, marks, scaled.width.toFloat() / bitmap.width)
-        val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
-        if (scaled !== bitmap) scaled.recycle()
-        bitmap.recycle()
-        return out.toByteArray()
+    }
+
+    private fun visualHash(bitmap: Bitmap): Long {
+        val size = VisualHash.SIZE
+        val tiny = Bitmap.createScaledBitmap(bitmap, size, size, true)
+        val pixels = IntArray(size * size)
+        tiny.getPixels(pixels, 0, size, 0, 0, size, size)
+        if (tiny !== bitmap) tiny.recycle()
+        return VisualHash.of(pixels)
     }
 
     private sealed interface ShotResult {
@@ -245,7 +241,11 @@ class AccessibilityDeviceController(
             } else first
         }
         val o = overlay
-        return if (o != null) o.hiddenForCapture(run) else run()
+        return try {
+            if (o != null) o.hiddenForCapture(run) else run()
+        } catch (_: OverlayTimeoutException) {
+            ShotResult.Error(-2)
+        }
     }
 
     /** The GPU readback and copy run off the main thread, so the overlay and event delivery do not stall. */
@@ -309,6 +309,11 @@ class AccessibilityDeviceController(
             cur = n.parent
         }
         return false
+    }
+
+    override fun planSwipe(x1: Int, y1: Int, x2: Int, y2: Int): SwipePath {
+        val stroke = keepOffEdges(service(), EdgeGuard.Stroke(x1, y1, x2, y2))
+        return SwipePath(stroke.x1, stroke.y1, stroke.x2, stroke.y2)
     }
 
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
@@ -441,15 +446,20 @@ class AccessibilityDeviceController(
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         val live = reader.resolve(node)
-        if (live != null && live.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
+        if (live != null) {
+            if (!live.isEditable || live.isPassword || !live.isEnabled || !live.isVisibleToUser) return false
+            if (live.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
+        }
         // Fallback: tap the field and type into whatever took input focus, if it is safe to.
         val d = displayBounds(s)
-        val b = node.bounds.clippedTo(d.width(), d.height())
+        val b = (node.uncovered ?: node.bounds).clippedTo(d.width(), d.height())
         if (!tap(b.centerX, b.centerY)) return false
         delay(200)
         val focused = s.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
         val ownWindow = focused.packageName?.toString() == AccessibilityTreeReader.OWN_PACKAGE
-        if (focused.isPassword || !focused.isEditable || ownWindow) return false
+        if (focused.isPassword || !focused.isEditable || ownWindow || !focused.isVisibleToUser ||
+            focused.windowId != node.windowId || (node.viewId != null && node.viewId != focused.viewIdResourceName)
+        ) return false
         // Only the field that was tapped: a missed tap leaves focus where it was, and that field's text must not
         // be replaced.
         val fr = Rect()
@@ -459,7 +469,9 @@ class AccessibilityDeviceController(
     }
 
     override suspend fun imeEnter(node: UiNode): Boolean {
-        val live = AccessibilityTreeReader(service()).resolve(node) ?: return false
+        // The field's text has just changed, so match by class, window, id and position.
+        val live = AccessibilityTreeReader(service()).resolve(node.copy(text = null)) ?: return false
+        if (live.isPassword || !live.isEditable || !live.isVisibleToUser) return false
         return live.performAction(AccessibilityAction.ACTION_IME_ENTER.id)
     }
 
@@ -487,7 +499,7 @@ class AccessibilityDeviceController(
                 }
                 if (done) return true
             }
-            val b = node.bounds
+            val b = node.uncovered ?: node.bounds
             val d = displayBounds(s)
             val l = maxOf(b.left, 0)
             val t = maxOf(b.top, 0)
@@ -595,10 +607,11 @@ class AccessibilityDeviceController(
     /** A plain screen read: a short quiet (or a stable tree, not while loading), capped by [timeoutMs]. */
     override suspend fun waitForIdle(timeoutMs: Long) {
         val scaled = SETTLE.scaled(SettleSpeed.scale)
-        val policy = scaled.copy(capMs = minOf(scaled.capMs, timeoutMs))
+        val cap = minOf(scaled.capMs, timeoutMs)
+        val policy = scaled.copy(capMs = cap, busyCapMs = minOf(timeoutMs, scaled.busyCapMs))
         settledSample = null
         minStart = SystemClock.uptimeMillis()
-        lastSettled = service().idleWaiter.settle(policy, waitForChange = false, sample = ::sample)
+        service().idleWaiter.settle(policy, waitForChange = false, sample = ::sample)
     }
 
     override suspend fun settleAfterAction(baseline: String?, kind: SettleKind): String {
@@ -611,8 +624,10 @@ class AccessibilityDeviceController(
         val (quick, full) = policies(kind, quick = true)
         val scale = SettleSpeed.scale
         val how = settle(quick.scaled(scale), baseline) + awaitAppWindow()
-        val remaining = full.scaled(scale).capMs - (SystemClock.uptimeMillis() - start)
-        return QuickSettle(how, remaining.coerceAtLeast(0))
+        val elapsed = SystemClock.uptimeMillis() - start
+        // Keep watching while the LLM thinks so a screen that finishes loading 1-4s later restarts immediately.
+        val remaining = (full.scaled(scale).busyCapMs - elapsed).coerceAtLeast(MIN_WATCH_WINDOW_MS)
+        return QuickSettle(how, remaining)
     }
 
     /** The policy for [kind] (quick or full) and the full one. */
@@ -638,7 +653,6 @@ class AccessibilityDeviceController(
         // The samples hash structure, not text: find the baseline's structural hash among the screens shown.
         val base = baseline?.let { shownStability(it.hashCode()) }
         val how = waiter.settle(policy, waitForChange = true, baseline = base, sample = ::sample)
-        lastSettled = how
         return how.name.lowercase()
     }
 
@@ -647,12 +661,12 @@ class AccessibilityDeviceController(
      * app still starting after the settle gave up on events. Reading then would show only the status bar. Returns
      * "" when there was an app window right away, else "+window" with the wait, for the step timings. A window
      * with nothing in it yet (a new page not laid out) counts as none. The read is the one the settle left
-     * running, if any, and is kept for the model's read right after (see [snapshot]).
+     * running, if any, and snapshot always reads afresh.
      */
     private suspend fun awaitAppWindow(): String {
         val kept = settledSample
-        if (kept != null && !kept.snap.truncated && hasWindow(kept.snap)) return ""
         val s = service()
+        if (kept != null && kept.startedAt > s.idleWaiter.lastEventAt && !kept.snap.truncated && hasWindow(kept.snap)) return ""
         val start = SystemClock.uptimeMillis()
         var polls = 0
         while (true) {
@@ -712,16 +726,23 @@ class AccessibilityDeviceController(
         const val EDGE_BOTTOM_DP = 56
         val DIRECTIONS = setOf("up", "down", "left", "right")
         val SETTINGS_ACTION = Regex("""^android\.settings\.[A-Z_]+$""")
-        val SETTLE = SettlePolicy()
+        val SETTLE = SettlePolicy(busyCapMs = 4000)
 
         /**
          * Opening an app: a cold start can sit on a quiet splash screen, so a stable screen counts only after
          * [SettlePolicy.firstEventMs]; before that only quiet ends the wait.
          */
-        val APP_SETTLE = SettlePolicy(firstEventMs = 1500, quietMs = 300, capMs = 3000, animatedCapMs = 2000, sampleFromMs = 1500)
+        val APP_SETTLE = SettlePolicy(
+            firstEventMs = 1500, quietMs = 300, capMs = 3000, animatedCapMs = 2000, sampleFromMs = 1500, busyCapMs = 6000,
+        )
 
         /** Opening a link or intent: like an app, but a link that changes nothing gives up after 800 ms. */
-        val LINK_SETTLE = SettlePolicy(firstEventMs = 800, quietMs = 300, capMs = 3000, animatedCapMs = 1500, sampleFromMs = 800)
+        val LINK_SETTLE = SettlePolicy(
+            firstEventMs = 800, quietMs = 300, capMs = 3000, animatedCapMs = 1500, sampleFromMs = 800, busyCapMs = 6000,
+        )
+
+        /** Minimum time ScreenWatch keeps checking for late screen loads while the LLM is thinking. */
+        const val MIN_WATCH_WINDOW_MS = 3500L
 
         /**
          * Quick settles for speculative steps (see [Speculation]): they end at the first quiet point or a short
@@ -730,12 +751,6 @@ class AccessibilityDeviceController(
         val QUICK_SETTLE = SettlePolicy(firstEventMs = 250, quietMs = 150, capMs = 600, animatedCapMs = 400)
         val QUICK_APP_SETTLE = SettlePolicy(firstEventMs = 600, quietMs = 300, capMs = 1200, animatedCapMs = 900, sampleFromMs = 600)
         val QUICK_LINK_SETTLE = SettlePolicy(firstEventMs = 400, quietMs = 300, capMs = 1200, animatedCapMs = 800, sampleFromMs = 400)
-
-        /** How old a settle sample may be and still stand in for the read after the settle. */
-        const val SAMPLE_REUSE_MS = 400L
-
-        /** After a settle that gave up (CAP / ANIMATED), a sample this fresh stands in even though events came. */
-        const val CAP_REUSE_MS = 250L
 
         /** The longest a model read may take; it is cut short (marked truncated) after that. */
         const val READ_BUDGET_MS = 4000L

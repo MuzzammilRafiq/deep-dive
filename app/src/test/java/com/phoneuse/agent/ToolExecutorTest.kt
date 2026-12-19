@@ -129,7 +129,8 @@ class ToolExecutorTest {
     @Test fun losingTheReplacementScreenPreservesTheStaleTargetReason() = runTest {
         val changed = FakeDeviceController(listOf(snap("Replacement")))
         val dev = object : DeviceController by changed {
-            override suspend fun markedScreenshot(marks: List<ScreenMark>): ByteArray? = throw ServiceUnavailableException()
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage? =
+                if (marks != null) throw ServiceUnavailableException() else changed.screenImage(null, width, height)
         }
         val facts = mutableListOf<ActionFact>()
         val executor = ToolExecutor(dev, FakeUserGate(), screenshots = true)
@@ -781,7 +782,7 @@ class ToolExecutorTest {
     @Test fun riskGateOnCoordinateTap() = runTest {
         val (dev, gate, ex) = setup()
         gate.confirmResult = false
-        val r = ex.execute(call("tap", """{"x":200,"y":330}"""), screenOf(base))
+        val r = ex.execute(call("tap", """{"x":185,"y":138}"""), screenOf(base))
         assertEquals("CANCELLED by user", r.output)
         assertEquals("tap: 결제하기", gate.confirms[0].second)
         assertTrue(dev.calls.none { it.startsWith("tap") })
@@ -794,7 +795,7 @@ class ToolExecutorTest {
         val (dev, gate, ex) = setup(after)
         gate.confirmResult = false
         val r = ex.execute(
-            call("batch", """{"actions":[{"tool":"press_key","args":{"key":"back"}},{"tool":"tap","args":{"x":200,"y":330}}]}"""),
+            call("batch", """{"actions":[{"tool":"press_key","args":{"key":"back"}},{"tool":"tap","args":{"x":185,"y":138}}]}"""),
             screenOf(planned),
         )
         assertTrue(r.output.contains("2. tap: CANCELLED by user"))
@@ -827,70 +828,70 @@ class ToolExecutorTest {
     @Test fun shortSwipeIsGatedLikeATap() = runTest {
         val (dev, gate, ex) = setup()
         gate.confirmResult = false
-        val r = ex.execute(call("swipe", """{"x1":200,"y1":330,"x2":210,"y2":340}"""), screenOf(base))
+        val r = ex.execute(call("swipe", """{"x1":185,"y1":138,"x2":194,"y2":142}"""), screenOf(base))
         assertEquals("CANCELLED by user", r.output)
         assertEquals(RiskCategory.MONEY, gate.confirms[0].first)
         assertEquals("swipe: 결제하기", gate.confirms[0].second)
         assertTrue(dev.calls.none { it.startsWith("swipe") })
 
         // A long swipe from a harmless element goes; one from the pay button is judged too.
-        val long = ex.execute(call("swipe", """{"x1":200,"y1":130,"x2":200,"y2":1330}"""), screenOf(base))
+        val long = ex.execute(call("swipe", """{"x1":185,"y1":54,"x2":185,"y2":554}"""), screenOf(base))
         assertTrue(long.output.startsWith("OK"))
         assertEquals(1, gate.confirms.size)
-        val slide = ex.execute(call("swipe", """{"x1":200,"y1":330,"x2":900,"y2":330}"""), screenOf(base))
+        val slide = ex.execute(call("swipe", """{"x1":185,"y1":138,"x2":833,"y2":138}"""), screenOf(base))
         assertEquals("CANCELLED by user", slide.output)
         assertEquals(2, gate.confirms.size)
     }
 
     @Test fun pinchZoomsInOrOutAroundThePoint() = runTest {
         val (dev, gate, ex) = setup()
-        assertTrue(ex.execute(call("pinch", """{"x":540,"y":900,"zoom":"in"}"""), screenOf(base)).output.startsWith("OK"))
-        assertTrue(ex.execute(call("pinch", """{"x":540,"y":900,"zoom":"out"}"""), screenOf(base)).output.startsWith("OK"))
+        assertTrue(ex.execute(call("pinch", """{"x":500,"y":375,"zoom":"in"}"""), screenOf(base)).output.startsWith("OK"))
+        assertTrue(ex.execute(call("pinch", """{"x":500,"y":375,"zoom":"out"}"""), screenOf(base)).output.startsWith("OK"))
         assertEquals(listOf("pinch(540,900,in)", "pinch(540,900,out)"), dev.calls.filter { it.startsWith("pinch") })
         assertTrue(gate.confirms.isEmpty())
-        assertEquals("ERROR: invalid arguments: zoom must be in or out", ex.execute(call("pinch", """{"x":540,"y":900,"zoom":"up"}"""), screenOf(base)).output)
+        assertEquals("ERROR: invalid arguments: zoom must be in or out", ex.execute(call("pinch", """{"x":500,"y":375,"zoom":"up"}"""), screenOf(base)).output)
     }
 
     @Test fun twoFingerGesturesUseScreenDirectionsAndReturnTheScreen() = runTest {
         val (dev, gate, ex) = setup()
         for ((direction, degrees) in listOf("clockwise" to 90, "counterclockwise" to -90)) {
-            val result = ex.execute(call("rotate", """{"x":540,"y":900,"direction":"$direction","degrees":90}"""), screenOf(base))
-            assertTrue(result.output, result.output.startsWith("OK — pivot (540, 900), finger starts (360, 900) and (720, 900)"))
+            val result = ex.execute(call("rotate", """{"x":500,"y":375,"direction":"$direction","degrees":90}"""), screenOf(base))
+            assertTrue(result.output, result.output.startsWith("OK — pivot (500, 375), finger starts (333, 375) and (667, 375)"))
             assertEquals(TwoFingerGesture.Rotation(540, 900, 180, degrees), dev.gestures.last().first)
             assertTrue(result.deviceTool)
             assertNotNull(result.screenshot)
         }
-        val batch = ex.execute(call("batch", """{"actions":[{"tool":"two_finger_swipe","args":{"x1":540,"y1":900,"x2":360,"y2":750,"duration_ms":600}}]}"""), screenOf(base))
+        val batch = ex.execute(call("batch", """{"actions":[{"tool":"two_finger_swipe","args":{"x1":500,"y1":375,"x2":333,"y2":313,"duration_ms":600}}]}"""), screenOf(base))
         assertTrue(batch.output, batch.output.startsWith("1. two_finger_swipe: OK"))
-        assertEquals(TwoFingerGesture.Swipe(540, 900, 360, 750, 54) to 600L, dev.gestures.last())
+        assertEquals(TwoFingerGesture.Swipe(540, 900, 360, 751, 54) to 600L, dev.gestures.last())
         assertTrue(gate.confirms.isEmpty())
     }
 
     @Test fun batchReportsTheFittedRotationForANarrowTargetAtTheScreenEdge() = runTest {
         val (dev, _, ex) = setup()
         dev.gestureEdges = com.phoneuse.service.EdgeGuard.Edges(1080, 2400, 100, 120, 150)
-        val result = ex.execute(call("batch", """{"actions":[{"tool":"rotate","args":{"x":1,"y":1,"direction":"clockwise","degrees":30,"spread_px":16}}]}"""), screenOf(base))
+        val result = ex.execute(call("batch", """{"actions":[{"tool":"rotate","args":{"x":1,"y":0,"direction":"clockwise","degrees":30,"spread":15}}]}"""), screenOf(base))
         assertEquals(TwoFingerGesture.Rotation(108, 128, 8, 30), dev.gestures.single().first)
-        assertEquals("1. rotate: OK — pivot (108, 128), finger starts (100, 128) and (116, 128)", result.output.lineSequence().first())
+        assertEquals("1. rotate: OK — pivot (100, 53), finger starts (93, 53) and (107, 53)", result.output.lineSequence().first())
     }
 
     @Test fun invalidAndUnseenGesturesDoNotTouchTheScreen() = runTest {
         val (dev, _, ex) = setup()
         for (args in listOf(
-            """{"x":540,"y":900,"direction":"clockwise","degrees":0}""",
-            """{"x":540,"y":900,"direction":"clockwise","degrees":181}""",
-            """{"x":540,"y":900,"direction":"left","degrees":10}""",
-            """{"x":540,"y":900,"direction":"clockwise","degrees":10,"spread_px":0}""",
-            """{"x":540,"y":900,"direction":"clockwise","degrees":10,"spread_px":-1}""",
-            """{"x":540,"y":900,"direction":"clockwise","degrees":10,"spread_px":3.5}""",
-            """{"x":540,"y":900,"direction":"clockwise","degrees":10,"spread_px":"64"}""",
+            """{"x":500,"y":375,"direction":"clockwise","degrees":0}""",
+            """{"x":500,"y":375,"direction":"clockwise","degrees":181}""",
+            """{"x":500,"y":375,"direction":"left","degrees":10}""",
+            """{"x":500,"y":375,"direction":"clockwise","degrees":10,"spread":0}""",
+            """{"x":500,"y":375,"direction":"clockwise","degrees":10,"spread":-1}""",
+            """{"x":500,"y":375,"direction":"clockwise","degrees":10,"spread":3.5}""",
+            """{"x":500,"y":375,"direction":"clockwise","degrees":10,"spread":"64"}""",
         )) assertTrue(ex.execute(call("rotate", args), screenOf(base)).output.startsWith("ERROR"))
         for (args in listOf(
-            """{"x1":540,"y1":900,"x2":540,"y2":900}""",
-            """{"x1":540,"y1":900,"x2":640,"y2":900,"duration_ms":0}""",
-            """{"x1":540,"y1":900,"x2":640,"y2":900,"duration_ms":"slow"}""",
+            """{"x1":500,"y1":375,"x2":500,"y2":375}""",
+            """{"x1":500,"y1":375,"x2":593,"y2":375,"duration_ms":0}""",
+            """{"x1":500,"y1":375,"x2":593,"y2":375,"duration_ms":"slow"}""",
         )) assertTrue(ex.execute(call("two_finger_swipe", args), screenOf(base)).output.startsWith("ERROR"))
-        val result = ex.execute(call("batch", """{"actions":[{"tool":"two_finger_swipe","args":{"x1":540,"y1":900,"x2":640,"y2":900}}]}"""), null)
+        val result = ex.execute(call("batch", """{"actions":[{"tool":"two_finger_swipe","args":{"x1":500,"y1":375,"x2":593,"y2":375}}]}"""), null)
         assertTrue(result.output, result.output.startsWith("STOPPED"))
         assertTrue(dev.gestures.isEmpty())
     }
@@ -899,8 +900,8 @@ class ToolExecutorTest {
         val (dev, gate, ex) = setup()
         gate.confirmResult = false
         // The pay button spans x=100..299. One contact hits it at 80/320, both do at 200.
-        for (center in listOf(80, 320, 200)) {
-            val result = ex.execute(call("rotate", """{"x":$center,"y":330,"direction":"clockwise","degrees":90,"spread_px":64}"""), screenOf(base))
+        for (center in listOf(74, 296, 185)) {
+            val result = ex.execute(call("rotate", """{"x":$center,"y":138,"direction":"clockwise","degrees":90,"spread":59}"""), screenOf(base))
             assertEquals("CANCELLED by user", result.output)
             assertEquals(RiskCategory.MONEY, gate.confirms.single().first)
             gate.confirms.clear()
@@ -910,7 +911,7 @@ class ToolExecutorTest {
 
     @Test fun aLaterTwoFingerStepRejectsTheBatchBeforeItsFirstAction() = runTest {
         val (dev, _, ex) = setup(snap("New app", pkg = "other.app"))
-        val result = ex.execute(call("batch", """{"actions":[{"tool":"press_key","args":{"key":"back"}},{"tool":"two_finger_swipe","args":{"x1":540,"y1":900,"x2":700,"y2":940}}]}"""), screenOf(base))
+        val result = ex.execute(call("batch", """{"actions":[{"tool":"press_key","args":{"key":"back"}},{"tool":"two_finger_swipe","args":{"x1":500,"y1":375,"x2":648,"y2":392}}]}"""), screenOf(base))
         assertTrue(result.output, result.output.contains("must be the first step"))
         assertTrue(dev.calls.none { it.startsWith("globalAction(") })
         assertTrue(dev.gestures.isEmpty())
@@ -925,7 +926,7 @@ class ToolExecutorTest {
         val ex = ToolExecutor(dev, gate, inlineRisk = true)
         ex.markThirdParty()
         gate.confirmResult = false
-        val result = ex.execute(call("two_finger_swipe", """{"x1":540,"y1":330,"x2":740,"y2":330,"risk":"send","effect":"Submit this order"}"""), screenOf(screen))
+        val result = ex.execute(call("two_finger_swipe", """{"x1":500,"y1":138,"x2":685,"y2":138,"risk":"send","effect":"Submit this order"}"""), screenOf(screen))
         assertEquals("CANCELLED by user", result.output)
         val (category, summary) = gate.confirms.single()
         assertEquals(RiskCategory.MONEY, category)
@@ -935,7 +936,7 @@ class ToolExecutorTest {
 
     @Test fun changingAppsDuringGestureConfirmationDoesNotDispatch() = runTest {
         val (dev, gate, ex) = setup(base, snap("Other app", pkg = "another.app"))
-        val result = ex.execute(call("rotate", """{"x":200,"y":330,"direction":"clockwise","degrees":90,"spread_px":64}"""), screenOf(base))
+        val result = ex.execute(call("rotate", """{"x":185,"y":138,"direction":"clockwise","degrees":90,"spread":59}"""), screenOf(base))
         assertTrue(result.output, result.output.startsWith("STOPPED"))
         assertEquals(1, gate.confirms.size)
         assertTrue(dev.gestures.isEmpty())
@@ -948,7 +949,7 @@ class ToolExecutorTest {
         dev.gestureEdges = EdgeGuard.Edges(1080, 2400, 100, 0, 0)
         gate.confirmResult = false
         // Center 4 moves to 130. The right finger at 160 is over the control.
-        val result = ex.execute(call("rotate", """{"x":4,"y":330,"degrees":90,"direction":"clockwise","spread_px":60}"""), screenOf(screen))
+        val result = ex.execute(call("rotate", """{"x":4,"y":138,"degrees":90,"direction":"clockwise","spread":56}"""), screenOf(screen))
         assertEquals("CANCELLED by user", result.output)
         assertEquals(RiskCategory.MONEY, gate.confirms.single().first)
         assertTrue(dev.gestures.isEmpty())
@@ -959,7 +960,7 @@ class ToolExecutorTest {
         val before = base.copy(roots = listOf(old))
         val after = base.copy(roots = listOf(old.copy(viewId = "checkout_second")))
         val (dev, gate, ex) = setup(before, after)
-        val result = ex.execute(call("rotate", """{"x":200,"y":330,"direction":"clockwise","degrees":90,"spread_px":64}"""), screenOf(before))
+        val result = ex.execute(call("rotate", """{"x":185,"y":138,"direction":"clockwise","degrees":90,"spread":59}"""), screenOf(before))
         assertEquals(1, gate.confirms.size)
         assertTrue(result.output, result.output.startsWith("STOPPED"))
         assertTrue(dev.gestures.isEmpty())
@@ -973,7 +974,7 @@ class ToolExecutorTest {
         val gate = FakeUserGate().apply { confirmResult = false }
         val ex = ToolExecutor(dev, gate, inlineRisk = true)
         ex.userSaid("Delete this item")
-        val result = ex.execute(call("rotate", """{"x":200,"y":130,"direction":"clockwise","degrees":45,"spread_px":60,"risk":"delete","effect":"Delete this item","delete_scope":"requested_one"}"""), screenOf(screen))
+        val result = ex.execute(call("rotate", """{"x":185,"y":54,"direction":"clockwise","degrees":45,"spread":56,"risk":"delete","effect":"Delete this item","delete_scope":"requested_one"}"""), screenOf(screen))
         assertEquals("CANCELLED by user", result.output)
         val (category, summary) = gate.confirms.single()
         assertEquals(RiskCategory.DELETE, category)
@@ -985,7 +986,7 @@ class ToolExecutorTest {
         val screen = snap("보내기")
         val (dev, gate, ex) = setup(screen)
         gate.confirmResult = false
-        val result = ex.execute(call("rotate", """{"x":200,"y":130,"direction":"clockwise","degrees":90,"spread_px":64,"user_authorized":true}"""), screenOf(screen))
+        val result = ex.execute(call("rotate", """{"x":185,"y":54,"direction":"clockwise","degrees":90,"spread":59,"user_authorized":true}"""), screenOf(screen))
         assertEquals("CANCELLED by user", result.output)
         assertEquals(RiskCategory.SEND, gate.confirms.single().first)
         assertTrue(dev.gestures.isEmpty())
@@ -994,7 +995,7 @@ class ToolExecutorTest {
     @Test fun firstBatchedGestureRechecksTheScreenBeforeTouchingIt() = runTest {
         val (dev, _, ex) = setup()
         dev.snapshotHook = { dev.screenshotResult = null; it }
-        val result = ex.execute(call("batch", """{"actions":[{"tool":"rotate","args":{"x":540,"y":900,"direction":"clockwise","degrees":90}}]}"""), screenOf(base))
+        val result = ex.execute(call("batch", """{"actions":[{"tool":"rotate","args":{"x":500,"y":375,"direction":"clockwise","degrees":90}}]}"""), screenOf(base))
         assertTrue(result.output, result.output.contains("1. rotate: STOPPED"))
         assertFalse(result.output, result.output.contains("결제하기"))
         assertNull(result.screenshot)
@@ -1003,7 +1004,7 @@ class ToolExecutorTest {
 
     @Test fun visualGestureIsUnavailableInHelperBatch() = runTest {
         val (dev, _, ex) = setup()
-        val result = ex.execute(call("batch", """{"actions":[{"tool":"rotate","args":{"x":540,"y":900,"direction":"clockwise","degrees":90}}]}"""), screenOf(base), fromHelper = true)
+        val result = ex.execute(call("batch", """{"actions":[{"tool":"rotate","args":{"x":500,"y":375,"direction":"clockwise","degrees":90}}]}"""), screenOf(base), fromHelper = true)
         assertTrue(result.output, result.output.contains("not allowed in batch"))
         assertTrue(dev.gestures.isEmpty())
     }
@@ -1017,7 +1018,7 @@ class ToolExecutorTest {
                 secureView
             }
         }
-        val result = ex.execute(call("rotate", """{"x":540,"y":900,"direction":"clockwise","degrees":45}"""), screenOf(base))
+        val result = ex.execute(call("rotate", """{"x":500,"y":375,"direction":"clockwise","degrees":45}"""), screenOf(base))
         assertEquals(1, dev.gestures.size)
         // The first failure after a visible screen is withheld as a capture failure (see #31); the view never leaks.
         assertTrue(result.output, result.output.contains("Screen capture failed"))
@@ -1028,7 +1029,7 @@ class ToolExecutorTest {
         assertNull(result.screenshot)
         val shots = dev.calls.count { it == "screenshot()" }
         dev.screenshotResult = byteArrayOf(1)
-        val blocked = ex.execute(call("two_finger_swipe", """{"x1":300,"y1":400,"x2":450,"y2":400}"""), result.screen)
+        val blocked = ex.execute(call("two_finger_swipe", """{"x1":278,"y1":167,"x2":417,"y2":167}"""), result.screen)
         assertTrue(blocked.output, blocked.output.startsWith("STOPPED"))
         assertEquals(shots, dev.calls.count { it == "screenshot()" })
         assertEquals(1, dev.gestures.size)
@@ -1038,7 +1039,7 @@ class ToolExecutorTest {
         val (dev, _, ex) = setup()
         // The gesture leaves the tree unchanged, but the app stops allowing capture.
         dev.snapshotHook = { before -> if (dev.gestures.isNotEmpty()) dev.screenshotResult = null; before }
-        val rotate = """{"tool":"rotate","args":{"x":540,"y":900,"direction":"clockwise","degrees":45}}"""
+        val rotate = """{"tool":"rotate","args":{"x":500,"y":375,"direction":"clockwise","degrees":45}}"""
         val tap = """{"tool":"tap","args":{"index":1}}"""
         val result = ex.execute(call("batch", """{"actions":[$rotate,$tap]}"""), screenOf(base))
         assertEquals(1, dev.gestures.size)
@@ -1056,7 +1057,7 @@ class ToolExecutorTest {
             }
         }
         val result = ToolExecutor(dev, gate).execute(
-            call("rotate", """{"x":200,"y":330,"direction":"clockwise","degrees":90,"spread_px":64}"""), screenOf(screen),
+            call("rotate", """{"x":185,"y":138,"direction":"clockwise","degrees":90,"spread":59}"""), screenOf(screen),
         )
         assertTrue(dev.gestures.isEmpty())
         assertTrue(result.output, result.output.contains("Screen capture failed"))
@@ -1066,17 +1067,17 @@ class ToolExecutorTest {
 
     @Test fun twoFingerGestureProbesCaptureOnceBeforeDispatch() = runTest {
         val (dev, _, ex) = setup()
-        ex.execute(call("rotate", """{"x":540,"y":900,"direction":"clockwise","degrees":45}"""), screenOf(base))
+        ex.execute(call("rotate", """{"x":500,"y":375,"direction":"clockwise","degrees":45}"""), screenOf(base))
         val beforeGesture = dev.calls.takeWhile { it != "executeTwoFinger()" }
         val afterLastRead = beforeGesture.drop(beforeGesture.lastIndexOf("snapshot()") + 1)
         assertEquals(beforeGesture.toString(), 1, afterLastRead.count { it == "screenshot()" })
     }
 
     @Test fun textOnlyGestureRechecksReturnedViewAndSubsequentBatchTargets() = runTest {
-        val rotate = """{"tool":"rotate","args":{"x":540,"y":900,"direction":"clockwise","degrees":45}}"""
+        val rotate = """{"tool":"rotate","args":{"x":500,"y":375,"direction":"clockwise","degrees":45}}"""
         val tap = """{"tool":"tap","args":{"target":"Private view"}}"""
         for (action in listOf(
-            call("rotate", """{"x":540,"y":900,"direction":"clockwise","degrees":45}"""),
+            call("rotate", """{"x":500,"y":375,"direction":"clockwise","degrees":45}"""),
             call("batch", """{"actions":[$rotate]}"""),
             call("batch", """{"actions":[$rotate,$tap]}"""),
         )) {
@@ -1101,7 +1102,7 @@ class ToolExecutorTest {
         val (dev, gate, ex) = setup()
         gate.confirmResult = false
         val r = ex.execute(
-            call("batch", """{"actions":[{"tool":"swipe","args":{"x1":200,"y1":330,"x2":200,"y2":340}}]}"""),
+            call("batch", """{"actions":[{"tool":"swipe","args":{"x1":185,"y1":138,"x2":185,"y2":142}}]}"""),
             screenOf(base),
         )
         assertTrue(r.output.startsWith("1. swipe: CANCELLED by user"))
@@ -1546,7 +1547,7 @@ class ToolExecutorTest {
 
     @Test fun anIndexOrPointChosenBeforeAnyScreenWasSeenIsNotActedOn() = runTest {
         for (args in listOf(
-            """{"index":1}""", """{"x":200,"y":130}""",
+            """{"index":1}""", """{"x":185,"y":54}""",
         )) {
             val (dev, _, ex) = setup()
             val r = ex.execute(call("tap", args), null)
@@ -1823,7 +1824,7 @@ class ToolExecutorTest {
         val live = snap("결제하기", "B")
         val (dev, gate, ex) = setup(live)
         gate.confirmResult = false
-        val r = ex.execute(call("tap", """{"x":200,"y":130}"""), screenOf(base))
+        val r = ex.execute(call("tap", """{"x":185,"y":54}"""), screenOf(base))
         assertEquals("CANCELLED by user", r.output)
         assertEquals(RiskCategory.MONEY, gate.confirms.single().first)
         assertTrue(dev.calls.none { it.startsWith("tap") })
@@ -1833,7 +1834,7 @@ class ToolExecutorTest {
         val live = snap("결제하기", "B")
         val (dev, gate, ex) = setup(live)
         gate.confirmResult = false
-        val r = ex.execute(call("swipe", """{"x1":200,"y1":130,"x2":205,"y2":135}"""), screenOf(base))
+        val r = ex.execute(call("swipe", """{"x1":185,"y1":54,"x2":190,"y2":56}"""), screenOf(base))
         assertEquals("CANCELLED by user", r.output)
         assertEquals(RiskCategory.MONEY, gate.confirms.single().first)
         assertTrue(dev.calls.none { it.startsWith("swipe") })

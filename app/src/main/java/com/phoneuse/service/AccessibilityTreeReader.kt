@@ -31,7 +31,8 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
 
     /** As above, with a [budget] that another thread may extend or stop while the read runs. */
     fun snapshot(displayWidth: Int, displayHeight: Int, density: Float, budget: ReadBudget): ScreenSnapshot {
-        val windows = service.windows
+        // Exclude accessibility overlays before both traversal and occlusion, including during Live startup.
+        val windows = service.windows.filterNot { it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }
         // What each window covers, for the windows below it.
         val covers = windows.map { w -> w.layer to (if (coversBelow(w)) regionRects(w) else emptyList()) }
         val appRoots = ArrayList<UiNode>()
@@ -48,7 +49,6 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
                 keyboard = true
                 continue
             }
-            if (w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
             val root = w.root ?: continue
             val pkg = root.packageName?.toString()
             val isApp = w.type == AccessibilityWindowInfo.TYPE_APPLICATION
@@ -72,6 +72,18 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
             }
         }
         val packageName = activePackage ?: firstAppPackage
+        // A virtual editor can have input focus without appearing under getChild(), or lie beyond the walk budget.
+        // Only include a visible editor belonging to an app window we actually read.
+        if (keyboard && !activeIsSystem && appRoots.none { it.hasFocusedEditor() }) {
+            val focus = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            val window = windows.firstOrNull { it.id == focus?.windowId }
+            if (focus != null && window != null && focus.isVisibleToUser && focus.isEditable &&
+                focus.packageName?.toString() == packageName && appRoots.any { it.windowId == window.id }
+            ) {
+                val above = covers.filter { it.first > window.layer }.flatMap { it.second }
+                appRoots.add(convert(focus, window.id, FOCUS_PATH, above, displayWidth, displayHeight, budget))
+            }
+        }
         return ScreenSnapshot(
             packageName = packageName,
             displayWidth = displayWidth,
@@ -85,6 +97,9 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
             truncated = budget.truncated,
         )
     }
+
+    private fun UiNode.hasFocusedEditor(): Boolean =
+        (editable && focused && visibleToUser && !covered) || children.any { it.hasFocusedEditor() }
 
     /** Windows that take the touches over the windows below them (not our overlay, which passes them through). */
     private fun coversBelow(w: AccessibilityWindowInfo): Boolean = when (w.type) {
@@ -129,7 +144,7 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
             (bounds.right <= 0 || bounds.bottom <= 0 || bounds.left >= width || bounds.top >= height)
         val children = ArrayList<UiNode>()
         // A hidden view off the screen (a pre-laid-out page, an off-screen pager tab) shows nothing below it.
-        if (!(offScreen && !visibleToUser) && !budget.spent()) {
+        if (path != FOCUS_PATH && !(offScreen && !visibleToUser) && !budget.spent()) {
             for (i in 0 until n.childCount) {
                 if (budget.truncated) break
                 val c = n.getChild(i) ?: continue
@@ -185,6 +200,11 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
      */
     fun resolve(node: UiNode): AccessibilityNodeInfo? {
         val window = service.windows.firstOrNull { it.id == node.windowId } ?: return null
+        if (node.path == FOCUS_PATH) {
+            return service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf {
+                it.windowId == node.windowId && it.isVisibleToUser && it.isEditable && matchesAtPath(it, node)
+            }
+        }
         val root = window.root ?: return null
         var cur: AccessibilityNodeInfo? = root
         for (i in node.path) {
@@ -216,7 +236,9 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
         val b = boundsOf(n)
         if (!b.isEmpty && !b.containsPoint(node.bounds.centerX, node.bounds.centerY)) return null
         var best: Pair<AccessibilityNodeInfo, Int>? =
-            if (NodeMatch.byPosition(node, n.className?.toString(), b)) n to depth else null
+            if (NodeMatch.byPosition(node, n.className?.toString(), b) &&
+                (node.viewId == null || n.viewIdResourceName == node.viewId)
+            ) n to depth else null
         if (depth >= maxDepth) return best
         for (i in 0 until n.childCount) {
             val c = n.getChild(i) ?: continue
@@ -231,6 +253,7 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
 
         /** A read stops after this many nodes (the model is shown at most a few hundred elements). */
         const val MAX_NODES = 3000
+        private val FOCUS_PATH = listOf(-1)
         private const val MAX_SEARCH_DEPTH = 60
     }
 }
