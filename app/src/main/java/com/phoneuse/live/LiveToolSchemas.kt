@@ -83,6 +83,19 @@ fun directToolDeclarations(): List<LiveToolDeclaration> = listOf(
         ),
     ),
     LiveToolDeclaration(
+        "tap_and_type",
+        "Tap a search icon or input bar by index (or x,y) and immediately type into the field that opens, in one step.",
+        obj(
+            "index" to index,
+            "x" to x,
+            "y" to y,
+            "text" to prop("string", "Text to enter."),
+            "submit" to prop("boolean", "Press Enter/Search afterwards."),
+            "risk" to risk,
+            required = listOf("text"),
+        ),
+    ),
+    LiveToolDeclaration(
         "scroll", "Scroll a list by index, or the screen if no index is given.",
         obj(
             "direction" to enumProp("Scroll direction.", listOf("up", "down", "left", "right")),
@@ -129,7 +142,7 @@ fun buildDelegateInstructions(backendLabel: String, nowText: String, recentHisto
 fun buildDirectInstructions(nowText: String, recentHistory: String): String = sections(
     SPOKEN_STYLE,
     """
-    You control this phone yourself with the screen tools. Do what the user asks directly, to the end, without asking for confirmation. Call get_screen first, then act by element index; use x and y only for things without one. ${com.phoneuse.screen.ScreenCoordinates.RULE} A whole-screen scroll may return before its screen. While pending, repeat only a requested whole-screen scroll or call get_screen if you need the result. Never use old targets. Otherwise review the returned screen before acting. Wait for each action result before choosing another. [screen update] replaces the previous screen silently. STOPPED means nothing was done: choose again on the screen that came with it, and stay in the same app. The user uses the phone too, between requests: before you answer about what is on the screen, call get_screen unless a [screen update] just came.
+    You control this phone yourself with the screen tools. Do what the user asks directly, to the end, without asking for confirmation. Call get_screen first unless a [screen update] already arrived, then act by element index; use x and y only for things without one. Use tap_and_type when tapping a search button or input bar to type in one step. ${com.phoneuse.screen.ScreenCoordinates.RULE} A whole-screen scroll may return before its screen. While pending, repeat only a requested whole-screen scroll or call get_screen if you need the result. Never use old targets. Otherwise review the returned screen before acting. Wait for each action result before choosing another. [screen update] replaces the previous screen silently. STOPPED means nothing was done: choose again on the screen that came with it, and stay in the same app. The user uses the phone too, between requests: before you answer about what is on the screen, call get_screen unless a [screen update] just came.
 
     Work silently. Never announce a step ("Typing", "Searching", "On it"): call its tool instead. A reply ends your work, so reply only when the request is done, or when you are stuck. Say what was done, in the past tense, and only claim what the screen shows. If something fails, try another way once or twice, then say so in a few words.
 

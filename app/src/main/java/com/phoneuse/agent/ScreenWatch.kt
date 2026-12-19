@@ -15,15 +15,18 @@ data class QuickSettle(val how: String, val remainingMs: Long)
  * [print] is the shown screen's [ScreenJournal.treeFingerprint] (digits left out): when the live text differs from
  * [hash] only in digits (a clock, a timer, "45%"), it is not a change. Null compares [hash] alone.
  */
-data class ScreenWatch(val hash: Int, val windowMs: Long, val print: Int? = null)
+data class ScreenWatch(val hash: Int, val windowMs: Long, val print: Int? = null, val revision: Long = 0L)
 
 /** Whether steps start the model before the screen has fully settled (a debug broadcast can switch it off to compare). */
 object Speculation {
     @Volatile
     var enabled: Boolean = true
 
-    /** Live screen checks while the model thinks, at most this often. */
+    /** Live screen checks while the model thinks, at most this often (fallback when device lacks event wakeup). */
     const val POLL_MS = 120L
+
+    /** Short coalesce pause after an event-driven wakeup so burst layout updates settle before reading the tree. */
+    const val EVENT_COALESCE_MS = 35L
 
     /** Restarts per step; after that the step waits like before. */
     const val MAX_RESTARTS = 2

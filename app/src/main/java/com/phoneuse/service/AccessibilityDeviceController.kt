@@ -24,6 +24,7 @@ import com.phoneuse.agent.QuickSettle
 import com.phoneuse.agent.AppInfo
 import com.phoneuse.agent.DeviceController
 import com.phoneuse.agent.GlobalAction
+import com.phoneuse.agent.ScreenEventWaiter
 import com.phoneuse.agent.ScreenImage
 import com.phoneuse.agent.ScreenMark
 import com.phoneuse.agent.SwipePath
@@ -60,6 +61,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
 import java.net.URISyntaxException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 import kotlin.coroutines.resume
@@ -71,7 +73,7 @@ import kotlin.coroutines.resume
  */
 class AccessibilityDeviceController(
     @Suppress("unused") service: PhoneUseAccessibilityService? = null,
-) : DeviceController, VisualOnlyCapture {
+) : DeviceController, VisualOnlyCapture, ScreenEventWaiter {
 
     @Volatile
     var overlay: OverlayHooks? = null
@@ -249,6 +251,13 @@ class AccessibilityDeviceController(
         return (s.idleWaiter.revision shl 32) or (bounds.width().toLong() shl 16) or bounds.height().toLong()
     }
 
+    override suspend fun awaitScreenChange(afterRevision: Long, timeoutMs: Long): Boolean {
+        val s = service()
+        if (screenRevision() != afterRevision) return true
+        val revOnly = afterRevision ushr 32
+        return s.idleWaiter.awaitRevisionChange(revOnly, timeoutMs) || screenRevision() != afterRevision
+    }
+
     /** The structural hash of a screen the model was shown with text hash [textHash], if it is still known. */
     private fun shownStability(textHash: Int): Int? =
         synchronized(shown) { shown.firstOrNull { it.textHash == textHash || it.appTextHash == textHash } }?.stability
@@ -330,7 +339,7 @@ class AccessibilityDeviceController(
 
     override suspend fun screenVisual(width: Int, height: Int): ScreenImage? {
         val start = System.nanoTime()
-        val shot = capture(copyPixels = true)
+        val shot = capture(copyPixels = true, exactSquare = VisualHash.SIZE)
         val bitmap = (shot as? ShotResult.Ok)?.bitmap
         if (bitmap == null) {
             AppLog.w(TAG) { "no visual check after ${msSince(start)} ms: ${shotError((shot as? ShotResult.Error)?.code)}" }
@@ -389,7 +398,8 @@ class AccessibilityDeviceController(
 
     private suspend fun captureScaled(): ScaledShot? {
         val start = System.nanoTime()
-        val shot = capture(copyPixels = true)
+        val maxEdge = if (!includeSystemWindows()) LIVE_MAX_EDGE else MAX_EDGE
+        val shot = capture(copyPixels = true, targetMaxEdge = maxEdge)
         val bitmap = (shot as? ShotResult.Ok)?.bitmap
         if (bitmap == null) {
             AppLog.w(TAG) { "no screenshot after ${msSince(start)} ms: ${shotError((shot as? ShotResult.Error)?.code)}" }
@@ -397,10 +407,10 @@ class AccessibilityDeviceController(
         }
         return try {
             val longest = maxOf(bitmap.width, bitmap.height)
-            val scaled = if (longest <= MAX_EDGE) {
+            val scaled = if (longest <= maxEdge) {
                 if (bitmap.isMutable) bitmap else bitmap.copy(Bitmap.Config.ARGB_8888, true)
             } else {
-                val f = MAX_EDGE.toFloat() / longest
+                val f = maxEdge.toFloat() / longest
                 Bitmap.createScaledBitmap(
                     bitmap,
                     (bitmap.width * f).toInt().coerceAtLeast(1),
@@ -445,7 +455,11 @@ class AccessibilityDeviceController(
 
     private fun tiles(bitmap: Bitmap): IntArray {
         val size = VisualHash.SIZE
-        val tiny = Bitmap.createScaledBitmap(bitmap, size, size, false)
+        val tiny = if (bitmap.width == size && bitmap.height == size) {
+            bitmap
+        } else {
+            Bitmap.createScaledBitmap(bitmap, size, size, false)
+        }
         val pixels = IntArray(size * size)
         tiny.getPixels(pixels, 0, size, 0, 0, size, size)
         if (tiny !== bitmap) tiny.recycle()
@@ -458,19 +472,19 @@ class AccessibilityDeviceController(
         class Error(val code: Int) : ShotResult
     }
 
-    private suspend fun capture(copyPixels: Boolean): ShotResult {
+    private suspend fun capture(copyPixels: Boolean, targetMaxEdge: Int = 0, exactSquare: Int = 0): ShotResult {
         val s = service()
         val run: suspend () -> ShotResult = {
-            val first = takeScreenshotOnce(s, copyPixels)
+            val first = takeScreenshotOnce(s, copyPixels, targetMaxEdge, exactSquare)
             if (first is ShotResult.Error && first.code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
                 val elapsed = SystemClock.uptimeMillis() - lastShotAt
                 val waitMs = (SHOT_MIN_INTERVAL_MS - elapsed).coerceIn(40L, 350L)
                 AppLog.v(TAG) { "Android allows no screenshot this soon after the last; trying again in $waitMs ms" }
                 delay(waitMs)
-                val second = takeScreenshotOnce(s, copyPixels)
+                val second = takeScreenshotOnce(s, copyPixels, targetMaxEdge, exactSquare)
                 if (second is ShotResult.Error && second.code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
                     delay(220L)
-                    takeScreenshotOnce(s, copyPixels)
+                    takeScreenshotOnce(s, copyPixels, targetMaxEdge, exactSquare)
                 } else second
             } else first
         }
@@ -498,10 +512,21 @@ class AccessibilityDeviceController(
     }
 
     /** The GPU readback and copy run off the main thread, so the overlay and event delivery do not stall. */
-    private suspend fun takeScreenshotOnce(s: PhoneUseAccessibilityService, copyPixels: Boolean): ShotResult =
-        withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) { takeScreenshotUnbounded(s, copyPixels) } ?: ShotResult.Error(-2)
+    private suspend fun takeScreenshotOnce(
+        s: PhoneUseAccessibilityService,
+        copyPixels: Boolean,
+        targetMaxEdge: Int = 0,
+        exactSquare: Int = 0,
+    ): ShotResult =
+        withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) { takeScreenshotUnbounded(s, copyPixels, targetMaxEdge, exactSquare) }
+            ?: ShotResult.Error(-2)
 
-    private suspend fun takeScreenshotUnbounded(s: PhoneUseAccessibilityService, copyPixels: Boolean): ShotResult =
+    private suspend fun takeScreenshotUnbounded(
+        s: PhoneUseAccessibilityService,
+        copyPixels: Boolean,
+        targetMaxEdge: Int,
+        exactSquare: Int,
+    ): ShotResult =
         suspendCancellableCoroutine { cont ->
             s.takeScreenshot(
                 Display.DEFAULT_DISPLAY,
@@ -515,15 +540,17 @@ class AccessibilityDeviceController(
                             if (cont.isActive) cont.resume(ShotResult.Allowed)
                             return
                         }
-                        val r: ShotResult = try {
-                            val hw = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
-                            val copy = hw?.copy(Bitmap.Config.ARGB_8888, false)
-                            hw?.recycle()
-                            if (copy != null) ShotResult.Ok(copy) else ShotResult.Error(-1)
+                        val hw = try {
+                            Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
                         } catch (_: Throwable) {
+                            null
+                        }
+                        val r: ShotResult = if (hw == null) {
+                            try { buffer.close() } catch (_: Throwable) { }
                             ShotResult.Error(-1)
-                        } finally {
-                            buffer.close()
+                        } else {
+                            // Ownership of both [hw] and [buffer] transfers exclusively to [gpuDownscaleOrCopy].
+                            gpuDownscaleOrCopy(hw, buffer, targetMaxEdge, exactSquare)
                         }
                         if (cont.isActive) cont.resume(r) else (r as? ShotResult.Ok)?.bitmap?.recycle()
                     }
@@ -534,6 +561,60 @@ class AccessibilityDeviceController(
                 },
             )
         }
+
+    /**
+     * Downscales [hw] on the GPU before CPU readback when possible, falling back cleanly to a software copy.
+     * Uses a 2-ref counter so [hw] and [buffer] are recycled/closed only after BOTH the caller and the GPU worker
+     * have finished with them—preventing native use-after-free even if the GPU worker times out.
+     */
+    private fun gpuDownscaleOrCopy(
+        hw: Bitmap,
+        buffer: android.hardware.HardwareBuffer,
+        targetMaxEdge: Int,
+        exactSquare: Int,
+    ): ShotResult {
+        val dstW: Int
+        val dstH: Int
+        if (exactSquare > 0) {
+            dstW = exactSquare
+            dstH = exactSquare
+        } else if (targetMaxEdge > 0) {
+            val longest = maxOf(hw.width, hw.height)
+            dstW = if (longest <= targetMaxEdge) hw.width else (hw.width * (targetMaxEdge.toFloat() / longest)).toInt().coerceAtLeast(1)
+            dstH = if (longest <= targetMaxEdge) hw.height else (hw.height * (targetMaxEdge.toFloat() / longest)).toInt().coerceAtLeast(1)
+        } else {
+            return try {
+                val copy = hw.copy(Bitmap.Config.ARGB_8888, false)
+                if (copy != null) ShotResult.Ok(copy) else ShotResult.Error(-1)
+            } catch (_: Throwable) {
+                ShotResult.Error(-1)
+            } finally {
+                try { hw.recycle() } catch (_: Throwable) { }
+                try { buffer.close() } catch (_: Throwable) { }
+            }
+        }
+        val refs = AtomicInteger(2)
+        val release = {
+            if (refs.decrementAndGet() == 0) {
+                try { hw.recycle() } catch (_: Throwable) { }
+                try { buffer.close() } catch (_: Throwable) { }
+            }
+        }
+        return try {
+            when (val scaled = GpuScaler.scaleToSoftware(hw, dstW, dstH, release)) {
+                is GpuScaler.ScaleResult.Ok -> ShotResult.Ok(scaled.bitmap)
+                GpuScaler.ScaleResult.TimedOut -> ShotResult.Error(-2)
+                GpuScaler.ScaleResult.Fallback -> {
+                    val copy = hw.copy(Bitmap.Config.ARGB_8888, false)
+                    if (copy != null) ShotResult.Ok(copy) else ShotResult.Error(-1)
+                }
+            }
+        } catch (_: Throwable) {
+            ShotResult.Error(-1)
+        } finally {
+            release()
+        }
+    }
 
     override suspend fun tap(x: Int, y: Int): Boolean = logged({ "tap at ($x, $y)" }, { mark(x, y) }) {
         mutatingAction {
@@ -1080,6 +1161,8 @@ class AccessibilityDeviceController(
         const val BLANK_WAIT_MS = 800L
         const val LONG_PRESS_MS = 550L
         const val MAX_EDGE = 1280
+        /** Gemini Live tokenizes frames into a fixed tile budget; 960 px cuts pixel/upload cost ~40% with sharp marks. */
+        const val LIVE_MAX_EDGE = 960
         const val JPEG_QUALITY = 62
         const val JPEG_INITIAL_BYTES = 96 * 1024
         const val SHOT_MIN_INTERVAL_MS = 340L

@@ -317,6 +317,13 @@ class ToolExecutor(
     /** The live screen's hash (see [DeviceController.screenHash]). */
     suspend fun liveScreenHash(): Int? = device.screenHash()
 
+    /** The device's current screen revision for event-driven [ScreenWatch]. */
+    fun liveScreenRevision(): Long = device.screenRevision()
+
+    /** Event-driven wait for [ScreenWatch]; returns null when the device uses timer polling. */
+    suspend fun awaitScreenChange(afterRevision: Long, timeoutMs: Long): Boolean? =
+        (device as? ScreenEventWaiter)?.awaitScreenChange(afterRevision, timeoutMs)
+
     suspend fun observe(): ToolResult {
         markThirdParty()
         val (screen, pending) = refreshWithCapture(wantCapture = screenshots)
@@ -1104,12 +1111,22 @@ class ToolExecutor(
     private suspend fun batch(args: JsonObject, current: CompressedScreen, context: ToolContext): ToolResult {
         val actions = args["actions"] as? JsonArray ?: throw ArgException("actions must be an array")
         if (actions.isEmpty()) throw ArgException("actions is empty")
-        // A gesture's coordinates refer to the initial screen. Reject a malformed batch before moving it.
+        // Validate step arguments upfront so a malformed later step never executes an earlier tap/gesture.
         actions.forEachIndexed { i, action ->
             val step = action as? JsonObject ?: return@forEachIndexed
-            if ((step["tool"] as? JsonPrimitive)?.content in TWO_FINGER_TOOLS) {
+            val stepTool = (step["tool"] as? JsonPrimitive)?.content
+            val stepArgs = step["args"] as? JsonObject ?: JsonObject(emptyMap())
+            if (stepTool in TWO_FINGER_TOOLS) {
                 if (i != 0) throw ArgException("a two-finger gesture must be the first step in a batch")
-                checkGestureTarget(step["args"] as? JsonObject)
+                checkGestureTarget(stepArgs)
+            } else if (stepTool == "type_text") {
+                stepArgs.requireStr("text")
+                stepArgs.bool("submit")
+                stepArgs.int("index")
+            } else if (stepTool == "tap" || stepTool == "long_press") {
+                stepArgs.int("index")
+                stepArgs.num("x")
+                stepArgs.num("y")
             }
         }
         val lines = ArrayList<String>()
@@ -1121,6 +1138,18 @@ class ToolExecutor(
         var finalScreen: CompressedScreen? = null
         // The last step that ran; the UI is settled after it before the next step and before the final read.
         var acted: String? = null
+        // Track pre-tap state so a following focus-targeted type_text cannot submit into an already-focused
+        // composer or into a different app if the tap was ignored or switched apps.
+        var preTapPackage: String? = null
+        var preTapFocused: UiNode? = null
+        var tappedNode: UiNode? = null
+        fun sameNodeIdentity(a: UiNode?, b: UiNode?): Boolean =
+            a != null && b != null && a.windowId == b.windowId && a.path == b.path && a.viewId == b.viewId
+        fun hasValidFocusedEditor(screen: CompressedScreen): Boolean {
+            if (preTapPackage != null && screen.packageName != preTapPackage) return false
+            val cand = screen.elements.values.singleOrNull { it.focused && it.editable } ?: return false
+            return preTapFocused == null || sameNodeIdentity(cand, tappedNode) || !sameNodeIdentity(cand, preTapFocused)
+        }
         for ((i, action) in actions.withIndex()) {
             val n = i + 1
             val obj = action as? JsonObject
@@ -1167,9 +1196,44 @@ class ToolExecutor(
                     }
                     stepArgs = JsonObject(stepArgs + ("index" to JsonPrimitive(found)))
                 } else if (n >= 2) {
-                    val next = refresh(afterTool = acted, baseline = working)
+                    var next = refresh(afterTool = acted, baseline = working)
+                    // After tapping a search icon or input bar, wait for a newly focused editor in the same app
+                    // (or confirm the tapped editor itself kept focus), never typing into an unrelated pre-focused composer.
+                    if (tool == "type_text" && stepArgs.int("index") == null && acted == "tap") {
+                        val pollSession = seenInterruptions ?: device.interruptions()
+                        var waited = 0L
+                        var rev = device.screenRevision()
+                        while (!hasValidFocusedEditor(next) && waited < FOCUSED_FIELD_WAIT_MS) {
+                            val stepWait = minOf(FOCUSED_FIELD_POLL_MS, FOCUSED_FIELD_WAIT_MS - waited)
+                            val beforeNs = System.nanoTime()
+                            val arrived = awaitScreenChange(rev, stepWait)
+                            if (arrived == null) {
+                                delay(stepWait)
+                                waited += stepWait
+                            } else if (arrived) {
+                                delay(FOCUSED_FIELD_SETTLE_MS)
+                                waited += maxOf(sinceMs(beforeNs), FOCUSED_FIELD_SETTLE_MS)
+                                rev = device.screenRevision()
+                            } else {
+                                waited += stepWait
+                            }
+                            if (device.interruptions() != pollSession) throw ScreenInterruptedException()
+                            next = readNow()
+                        }
+                        if (!hasValidFocusedEditor(next)) {
+                            if (preTapPackage != null && next.packageName != preTapPackage) {
+                                throw StaleTarget(next)
+                            }
+                            throw StepFail("tapped element did not open a new editable field")
+                        }
+                    }
                     // A two-finger gesture can change what the app allows to be captured without changing the tree.
                     val fresh = if (tool in SCREEN_TOOLS) requireVisible(next, freshCapture = acted in TWO_FINGER_TOOLS) else next
+                    // Revalidate after requireVisible() in case capture resynced to a different screen or editor.
+                    if (tool == "type_text" && stepArgs.int("index") == null && acted == "tap" && !hasValidFocusedEditor(fresh)) {
+                        if (preTapPackage != null && fresh.packageName != preTapPackage) throw StaleTarget(fresh)
+                        throw StepFail("tapped element did not open a new editable field")
+                    }
                     val index = stepArgs.int("index")
                     if (index != null) {
                         // Indices refer to the screen the model saw; find that same element now.
@@ -1200,6 +1264,15 @@ class ToolExecutor(
                 context.recordFact(ActionFact.Batch(sent, actions.size, null, readable = false))
                 acted = tool
                 actedOn?.let { working = it }
+                if (tool == "tap") {
+                    preTapPackage = working.packageName
+                    preTapFocused = working.elements.values.singleOrNull { it.focused && it.editable }
+                    tappedNode = tappedIndex?.let { working.elements[it] }
+                } else {
+                    preTapPackage = null
+                    preTapFocused = null
+                    tappedNode = null
+                }
             } catch (e: ScreenInterruptedException) {
                 AppLog.w(LOG, e) { "batch step $n ($tool): the user took the screen over by voice input" }
                 stop = ActionFact.Interrupted
@@ -1353,7 +1426,12 @@ class ToolExecutor(
             throw t
         }
         clock.read(sinceMs(readStart), screen.text.length)
-        if (remaining > 0) watch = ScreenWatch(screen.text.hashCode(), remaining, ScreenJournal.treeFingerprint(screen))
+        if (remaining > 0) {
+            watch = ScreenWatch(
+                screen.text.hashCode(), remaining, ScreenJournal.treeFingerprint(screen),
+                revision = lastRead?.revision ?: preRev,
+            )
+        }
         return screen to pending
     }
 
@@ -1546,7 +1624,11 @@ class ToolExecutor(
             if (pkg != null) protectedApps[pkg] = false
             val result = if (image == null && shown.visualHash == null) shown else shown.copy(visualHash = image?.visualHash, picture = image?.tiles)
             lastRead?.let { it.screen = result; it.captureSucceeded = true }
-            watch = watch?.copy(hash = result.text.hashCode(), print = ScreenJournal.treeFingerprint(result))
+            watch = watch?.copy(
+                hash = result.text.hashCode(),
+                print = ScreenJournal.treeFingerprint(result),
+                revision = lastRead?.revision ?: device.screenRevision(),
+            )
             return result to if (capture == Capture.VISUAL) null else image?.jpeg
         }
         AppLog.w(LOG) { "the screen of $pkg could not be captured" + if (retryFor != null) ", twice: it counts as protected" else "" }
@@ -1777,6 +1859,9 @@ class ToolExecutor(
         /** How long a batch step's target label may take to appear, and how often the screen is re-read. */
         const val TARGET_WAIT_MS = 3000L
         const val TARGET_POLL_MS = 50L
+        private const val FOCUSED_FIELD_WAIT_MS = 320L
+        private const val FOCUSED_FIELD_POLL_MS = 80L
+        private const val FOCUSED_FIELD_SETTLE_MS = 25L
 
         /**
          * The element labelled [label] on [screen]: an exact label (ignoring case and spacing) before one that

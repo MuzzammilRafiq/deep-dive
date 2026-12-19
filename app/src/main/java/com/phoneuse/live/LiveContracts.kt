@@ -82,6 +82,11 @@ data class LiveSetupConfig(
     val tools: List<LiveToolDeclaration> = emptyList(),
     val thinkingLevel: String? = null,
     val resumptionHandle: String? = null,
+    /** Optional server-side end-of-speech silence duration (ms) for faster VAD; null uses Gemini's default. */
+    val endOfSpeechSilenceMs: Int? = null,
+    /** Sliding-window context compression trigger and target token budgets (64-bit strings per wire schema). */
+    val compressTriggerTokens: String = "60000",
+    val compressTargetTokens: String = "30000",
 )
 
 data class LiveToolCall(

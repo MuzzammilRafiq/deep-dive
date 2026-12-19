@@ -103,6 +103,46 @@ class GeminiLiveClientTest {
         assertEquals(json("""{"handle":"h1"}"""), setup(config(handle = "h1")).at("sessionResumption"))
     }
 
+    @Test
+    fun setupIncludesVadAndCustomCompressionWhenConfigured() {
+        val cfg = LiveSetupConfig(
+            model = "gemini-3.8-live",
+            voiceName = "Kore",
+            systemInstruction = "Be brief.",
+            endOfSpeechSilenceMs = 350,
+            compressTriggerTokens = "28000",
+            compressTargetTokens = "14000",
+        )
+        val s = setup(cfg)
+        assertEquals(
+            json(
+                """{"automaticActivityDetection":{
+                "disabled":false,
+                "startOfSpeechSensitivity":"START_SENSITIVITY_HIGH",
+                "endOfSpeechSensitivity":"END_SENSITIVITY_HIGH",
+                "prefixPaddingMs":120,
+                "silenceDurationMs":350}}""",
+            ),
+            s.at("realtimeInputConfig"),
+        )
+        assertEquals(json("""{"triggerTokens":"28000","slidingWindow":{"targetTokens":"14000"}}"""), s.at("contextWindowCompression"))
+    }
+
+    @Test
+    fun mutedClientSkipsAudioBase64DecodingWhileStillSignalingAudioDelta() {
+        val muted = GeminiLiveClient(OkHttpClient(), decodeAudio = false)
+        // Non-Base64 payload proves Base64.decode() is not invoked when decodeAudio = false.
+        val events = muted.parseServerMessage(
+            """{"serverContent":{"modelTurn":{"parts":[
+            {"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"not-decoded-payload!"}}]},
+            "outputTranscription":{"text":"Done"}}}""",
+        )
+        assertEquals(2, events.size)
+        val audio = events[0] as LiveServerEvent.AudioDelta
+        assertEquals(0, audio.pcm24kMono.size)
+        assertEquals(LiveServerEvent.OutputTranscript("Done"), events[1])
+    }
+
     // ---- outbound --------------------------------------------------------------------------------
 
     @Test

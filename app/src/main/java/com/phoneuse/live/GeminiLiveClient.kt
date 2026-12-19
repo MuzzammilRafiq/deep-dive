@@ -36,8 +36,9 @@ import okio.ByteString
 class GeminiLiveClient internal constructor(
     private val http: OkHttpClient,
     private val endpoint: String,
+    private val decodeAudio: Boolean = true,
 ) : LiveTransport {
-    constructor(http: OkHttpClient) : this(http, ENDPOINT)
+    constructor(http: OkHttpClient, decodeAudio: Boolean = true) : this(http, ENDPOINT, decodeAudio)
 
     // The buffer grows on demand. A reply arrives faster than it plays, and losing a tool call or a turn's end to a
     // burst of audio would leave the call stuck, so nothing is ever dropped.
@@ -235,25 +236,41 @@ class GeminiLiveClient internal constructor(
                 }
                 putJsonObject("inputAudioTranscription") {}
                 putJsonObject("outputAudioTranscription") {}
+                config.endOfSpeechSilenceMs?.let { silenceMs ->
+                    putJsonObject("realtimeInputConfig") {
+                        putJsonObject("automaticActivityDetection") {
+                            put("disabled", false)
+                            put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                            put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                            put("prefixPaddingMs", VAD_PREFIX_PADDING_MS)
+                            put("silenceDurationMs", silenceMs)
+                        }
+                    }
+                }
                 // Without it a long call outgrows the context window and the free tier's tokens per minute.
                 // Its own default waits for 80% of the window: each step resends everything before it, screens included.
                 putJsonObject("contextWindowCompression") {
-                    put("triggerTokens", COMPRESS_AT_TOKENS)
-                    putJsonObject("slidingWindow") { put("targetTokens", COMPRESS_TO_TOKENS) }
+                    put("triggerTokens", config.compressTriggerTokens)
+                    putJsonObject("slidingWindow") { put("targetTokens", config.compressTargetTokens) }
                 }
                 putJsonObject("sessionResumption") { config.resumptionHandle?.let { put("handle", it) } }
             }
         }.toString()
     }
 
-    internal fun mediaJson(field: String, mimeType: String, data: ByteArray): String = buildJsonObject {
-        putJsonObject("realtimeInput") {
-            putJsonObject(field) {
-                put("mimeType", mimeType)
-                put("data", Base64.getEncoder().encodeToString(data))
-            }
-        }
-    }.toString()
+    /** Zero-JsonObject framing for high-frequency mic PCM chunks and JPEG frames. */
+    internal fun mediaJson(field: String, mimeType: String, data: ByteArray): String {
+        val encoded = Base64.getEncoder().encodeToString(data)
+        return StringBuilder(48 + field.length + mimeType.length + encoded.length)
+            .append("{\"realtimeInput\":{\"")
+            .append(field)
+            .append("\":{\"mimeType\":\"")
+            .append(mimeType)
+            .append("\",\"data\":\"")
+            .append(encoded)
+            .append("\"}}}")
+            .toString()
+    }
 
     internal fun clientTextJson(text: String, turnComplete: Boolean): String = buildJsonObject {
         putJsonObject("clientContent") {
@@ -336,8 +353,12 @@ class GeminiLiveClient internal constructor(
     private fun audioOf(part: JsonObject): ByteArray? {
         val inline = part.obj("inlineData") ?: return null
         if (inline.text("mimeType")?.startsWith("audio/pcm", ignoreCase = true) != true) return null
+        val data = inline.text("data").orEmpty()
+        if (data.isEmpty()) return null
+        // When speaker playback is muted, skip Base64 decoding MBs of discarded PCM while keeping AudioDelta signaling.
+        if (!decodeAudio) return EMPTY_AUDIO
         return try {
-            Base64.getDecoder().decode(inline.text("data").orEmpty()).takeIf { it.isNotEmpty() }
+            Base64.getDecoder().decode(data).takeIf { it.isNotEmpty() }
         } catch (_: IllegalArgumentException) {
             null
         }
@@ -354,13 +375,8 @@ class GeminiLiveClient internal constructor(
         private const val ENDPOINT =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
         private const val MAX_QUEUED_AUDIO_BYTES = 512 * 1024L
-
-        /**
-         * A Direct step adds 2 to 3 thousand tokens, so this leaves some twenty steps before the oldest half goes, and
-         * keeps the last ten or so with the request they are for. Strings: Gemini's JSON writes 64-bit numbers so.
-         */
-        private const val COMPRESS_AT_TOKENS = "60000"
-        private const val COMPRESS_TO_TOKENS = "30000"
+        private const val VAD_PREFIX_PADDING_MS = 120
+        private val EMPTY_AUDIO = ByteArray(0)
 
         // Whole words: "rate" is also in "bidiGenerateContent", which Gemini names when it doesn't know a model.
         private val QUOTA = Regex("""quota|\brate\b|exhausted|\b429\b""", RegexOption.IGNORE_CASE)

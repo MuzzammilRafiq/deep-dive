@@ -20,6 +20,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,8 +35,10 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
+import java.net.InetAddress
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.Collections
 import java.util.Locale
 
 /**
@@ -119,6 +123,18 @@ class GeminiLiveController(
 
         /** When Gemini will end this session; it is replaced before that. 0: not announced. */
         var replaceBy = 0L
+
+        /** True when the current connection's setup included explicit VAD tuning (for automatic 1007 fallback). */
+        var sentVadConfig = false
+
+        /** True while retrying without VAD tuning after a 1007 close; cached only once the retry connects. */
+        var vadFallbackTried = false
+
+        /** Opener message preserved across an automatic setup retry (e.g. stale handle or VAD fallback). */
+        var pendingOpener: String? = null
+
+        /** Monotonic counter incremented on speech/turn/tool transitions to gate stale screen prefetches. */
+        var speechGeneration = 0L
 
         /** The session is set up: until then the mic is closed, so nobody talks into a dead line. */
         @Volatile var greeted = false
@@ -209,6 +225,8 @@ class GeminiLiveController(
         if (said.isEmpty()) return
         scope.launch {
             val c = call?.takeIf { it.connected } ?: return@launch
+            c.speechGeneration++
+            c.direct?.cancelRefresh()
             c.userLine = null
             addLine(LiveTranscriptLine.Role.USER, said)
             c.lastHeardAt = now()
@@ -243,18 +261,28 @@ class GeminiLiveController(
 
     private suspend fun dial(c: Call) {
         try {
-            c.apiKey = withContext(Dispatchers.IO) { settings.providerKey(AuthMode.GEMINI).first() }.trim()
+            // Warm DNS for Gemini Live while settings and audio initialize in parallel.
+            c.scope.launch(Dispatchers.IO) {
+                try { InetAddress.getAllByName(LIVE_HOST) } catch (_: Exception) { }
+            }
+            val (apiKey, model) = coroutineScope {
+                val keyJob = async(Dispatchers.IO) { settings.providerKey(AuthMode.GEMINI).first().trim() }
+                val modelJob = async { settings.liveModel.first() }
+                keyJob.await() to modelJob.await()
+            }
+            c.apiKey = apiKey
             if (c.apiKey.isEmpty()) return fail(c, "Add your Gemini API key in Settings to use Gemini Live.")
             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 return fail(c, "Allow microphone access to talk with Gemini Live.")
             }
-            c.model = settings.liveModel.first()
+            c.model = model
             foregroundHost.start(onHangUp = { stop() })
             foregroundHost.updateStatus("Connecting…")
             val audio = audioFactory()
             c.audio = audio
             audio.setMuted(_state.value.muted)
             audio.start { pcm, level -> onMic(c, pcm, level) }
+            // Read the latest task mode right before connecting so a toggle during slow key/audio init is never lost.
             connect(c, settings.liveTaskMode.first(), opener = null)
             c.scope.launch { tick(c) }
         } catch (e: CancellationException) {
@@ -278,17 +306,24 @@ class GeminiLiveController(
         c.dropTurn = false
         c.speaking = false
         c.replaceBy = 0
+        c.sentVadConfig = false
+        c.pendingOpener = opener
         // Nothing may reach the old one during the reads below.
         c.transport = null
         refresh(c)
 
-        val voice = settings.liveVoice.first()
-        val history = history(c)
+        val (voice, history) = coroutineScope {
+            val voiceJob = async { settings.liveVoice.first() }
+            val historyJob = async { history(c) }
+            voiceJob.await() to historyJob.await()
+        }
         // From here to the dialing nothing suspends, so an attempt that is still the newest stays it.
         if (c.attempt != attempt || call !== c) return
         val thinking = isThinkingLiveModel(c.model)
         prepareTools(c, mode, asyncTools = !thinking)
         val now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy, h:mm a", Locale.US))
+        val vadSilenceMs = if (c.vadFallbackTried || c.model in vadRejectedModels) null else LIVE_VAD_SILENCE_MS
+        c.sentVadConfig = vadSilenceMs != null
         val config = LiveSetupConfig(
             model = c.model,
             voiceName = voice,
@@ -302,6 +337,9 @@ class GeminiLiveController(
             },
             thinkingLevel = if (thinking) "LOW" else null,
             resumptionHandle = c.handle,
+            endOfSpeechSilenceMs = vadSilenceMs,
+            compressTriggerTokens = LIVE_COMPRESS_TRIGGER_TOKENS,
+            compressTargetTokens = LIVE_COMPRESS_TARGET_TOKENS,
         )
         val transport = transportFactory()
         c.transport = transport
@@ -413,7 +451,8 @@ class GeminiLiveController(
             }
             is LiveServerEvent.UserVoice -> {
                 c.speaking = event.speaking
-                if (event.speaking) showScreenAsItIs(c)
+                c.speechGeneration++
+                if (event.speaking) showScreenAsItIs(c) else c.direct?.cancelRefresh()
             }
             is LiveServerEvent.InputTranscript -> {
                 c.lastHeardAt = now()
@@ -454,6 +493,9 @@ class GeminiLiveController(
         c.connected = true
         c.everConnected = true
         c.greeted = true // No greeting: the user can talk at once.
+        c.pendingOpener = null
+        // Cache VAD rejection only after a retry without VAD actually succeeded on this model.
+        if (c.vadFallbackTried && !c.sentVadConfig) vadRejectedModels.add(c.model)
         if (c.connectedAt == 0L) c.connectedAt = now()
         refresh(c)
         if (opener != null) c.transport?.sendClientText(opener, turnComplete = true)
@@ -462,17 +504,27 @@ class GeminiLiveController(
     private fun onClosed(c: Call, event: LiveServerEvent.Closed) {
         Log.w(TAG, "Gemini Live closed (${event.code} ${event.reason})")
         val mode = c.mode
+        val opener = c.pendingOpener
         val announced = c.connected && c.replaceBy > 0
-        // A handle Gemini no longer takes: once more without it, starting from the transcript.
+        // Handle a stale resumption handle BEFORE blaming VAD tuning.
         val staleHandle = !c.connected && c.everConnected && c.handle != null
         if (mode != null && (announced || staleHandle)) {
             if (staleHandle) c.handle = null
-            return reconnect(c, mode, null)
+            return reconnect(c, mode, opener)
+        }
+        // If a Live model rejects explicit VAD setup with 1007 (not an API-key error), retry once without VAD
+        // and only blacklist the model if that fallback connection succeeds.
+        val looksLikeKeyError = event.reason.contains("api", ignoreCase = true) || event.reason.contains("key", ignoreCase = true)
+        if (mode != null && !c.connected && event.code == 1007 && c.sentVadConfig && !c.vadFallbackTried && !looksLikeKeyError) {
+            Log.i(TAG, "Model ${c.model} rejected setup with 1007 while VAD tuning was active; retrying once with server defaults")
+            c.vadFallbackTried = true
+            return reconnect(c, mode, opener)
         }
         fail(c, event.explanation.ifBlank { event.reason }.ifBlank { "Gemini closed the connection (${event.code})." })
     }
 
     private fun endTurn(c: Call) {
+        c.speechGeneration++
         c.replying = false
         c.dropTurn = false
         c.userLine = null
@@ -483,6 +535,8 @@ class GeminiLiveController(
 
     private fun onToolCalls(c: Call, calls: List<LiveToolCall>) {
         val transport = c.transport ?: return
+        c.speechGeneration++
+        c.direct?.cancelRefresh()
         c.acting = true
         for (call in calls) {
             // One by one: whether a call repeats another depends on what became of that one.
@@ -531,7 +585,14 @@ class GeminiLiveController(
     /** The user starts to talk, and may have used the phone since Gemini last saw it. */
     private fun showScreenAsItIs(c: Call) {
         val transport = c.transport ?: return
-        c.direct?.showIfChanged(idle = { c.mayUpdate(transport) }) { sendScreenUpdate(transport, it) }
+        val gen = c.speechGeneration
+        // Only publish while this exact speech burst is still active and Gemini is neither replying nor acting.
+        c.direct?.showIfChanged(
+            idle = {
+                c.transport === transport && c.connected && c.greeted && c.speaking &&
+                    c.speechGeneration == gen && !c.talking && !c.acting && c.lateResults.isEmpty()
+            },
+        ) { sendScreenUpdate(transport, it) }
     }
 
     /**
@@ -745,6 +806,13 @@ class GeminiLiveController(
         const val MAX_LINES = 200
         const val MAX_HISTORY = 20
         const val HISTORY_CHARS = 400
+        const val LIVE_HOST = "generativelanguage.googleapis.com"
+        /** Shorter server-side silence boundary (~480 ms) so Gemini begins tool calls sooner without cutting off pauses. */
+        const val LIVE_VAD_SILENCE_MS = 480
+        /** Sliding-window compression keeps TTFT fast while retaining ~13-15 steps and the active user request. */
+        const val LIVE_COMPRESS_TRIGGER_TOKENS = "40000"
+        const val LIVE_COMPRESS_TARGET_TOKENS = "20000"
+        private val vadRejectedModels = Collections.synchronizedSet(HashSet<String>())
 
         fun now(): Long = System.currentTimeMillis()
     }

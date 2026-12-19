@@ -125,3 +125,12 @@ interface DeviceController {
 interface VisualOnlyCapture {
     suspend fun screenVisual(width: Int, height: Int): ScreenImage?
 }
+
+/**
+ * Optional event-driven wakeup for [ScreenWatch] while the model thinks (zero idle polling; kept off
+ * [DeviceController] so `by`-delegating test doubles keep deterministic timer behavior).
+ */
+interface ScreenEventWaiter {
+    /** Suspends until [DeviceController.screenRevision] differs from [afterRevision], or returns false on timeout. */
+    suspend fun awaitScreenChange(afterRevision: Long, timeoutMs: Long): Boolean
+}

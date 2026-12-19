@@ -158,7 +158,8 @@ object AppGraph {
             settings = settings,
             runner = runner,
             chats = chats,
-            transportFactory = { GeminiLiveClient(http) },
+            // Speaker playback defaults to off (silent text-only replies), so skip Base64-decoding incoming audio PCM.
+            transportFactory = { GeminiLiveClient(http, decodeAudio = false) },
             audioFactory = { LiveAudioEngine(app) },
             foregroundHost = AndroidLiveForegroundHost(app),
         )

@@ -14,6 +14,7 @@ import com.phoneuse.agent.ScreenJournal
 import com.phoneuse.agent.int
 import com.phoneuse.agent.num
 import com.phoneuse.agent.str
+import com.phoneuse.app.AppGraph
 import com.phoneuse.app.LiveDeviceController
 import com.phoneuse.app.OverlaySession
 import com.phoneuse.app.ScreenAwake
@@ -45,10 +46,13 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 
 /** What a Direct mode function call gives back; the screenshot goes to the model as an image beside the response. */
 class DirectToolOutcome(
@@ -252,6 +256,10 @@ internal class LiveDirectExecutor(
     private var refresh: Job? = null
     private var session = 0
 
+    fun cancelRefresh() {
+        refresh?.cancel()
+    }
+
     fun invalidateScreen() {
         refresh?.cancel()
         screen = null
@@ -318,22 +326,41 @@ internal class LiveDirectExecutor(
      * they look at while they say nothing is not sent.
      */
     fun showIfChanged(idle: () -> Boolean, publish: (DirectToolOutcome) -> Boolean) {
-        val executor = tools ?: return
         // Right after a command watchScreen still tells what changes.
-        if (scrollPending || screen == null || closed || busy || phoneBusy() || refresh?.isActive == true) return
+        if (scrollPending || closed || busy || phoneBusy() || refresh?.isActive == true) return
+        if (screen == null && (PhoneUseAccessibilityService.instance == null || AppGraph.uiVisible.value || AppGraph.liveScreenVisible.value)) return
         refresh = scope.launch {
             try {
                 turn.withLock {
-                    val before = screen ?: return@withLock
+                    val executor = tools ?: newExecutor().also { tools = it }
+                    val before = screen
+                    if (before == null) {
+                        // Turn-1 prefetch while the user is actively speaking over another app avoids a get_screen round trip.
+                        if (AppGraph.uiVisible.value || AppGraph.liveScreenVisible.value || !idle()) return@withLock
+                        val result = withContext(Dispatchers.Default) { executor.observe() }
+                        val fresh = result.screen ?: return@withLock
+                        if (fresh.packageName == null || fresh.captureBlocked || AppGraph.uiVisible.value ||
+                            AppGraph.liveScreenVisible.value || !idle() || busy || closed || phoneBusy()
+                        ) return@withLock
+                        if (publish(outcome(result))) {
+                            AppLog.d("live") { "prefetched the initial screen of ${fresh.packageName} while the user started talking" }
+                            replaced = null
+                            screen = fresh
+                        }
+                        return@withLock
+                    }
                     val live = withContext(Dispatchers.Default) { executor.peek() }
                     if (live.text == before.text && !picturesOnly(live)) return@withLock
                     val result = withContext(Dispatchers.Default) { executor.observe() }
                     val fresh = result.screen ?: return@withLock
-                    if (!anotherScreen(before, fresh) || !idle() || busy || closed || phoneBusy()) return@withLock
+                    if (!anotherScreen(before, fresh) || AppGraph.uiVisible.value || AppGraph.liveScreenVisible.value ||
+                        !idle() || busy || closed || phoneBusy()
+                    ) return@withLock
                     if (publish(outcome(result))) {
                         AppLog.d("live") { "the screen changed since Gemini last saw it; it got the new one" }
-                        // Gemini chooses only after the user has finished, so with this list, never with an earlier one.
-                        replaced = null
+                        // Keep [before] in [replaced] so a command chosen on the old list still triggers renumbering protection.
+                        replaced = before
+                        replacedAt = System.currentTimeMillis()
                         screen = fresh
                     }
                 }
@@ -539,23 +566,38 @@ internal suspend fun executeDirect(
     staleTargets: Boolean = false,
 ): ToolResult {
     if (seen == null || call.name !in STEPS_ON_A_SCREEN) return executor.execute(call, seen)
-    val index: Int?
-    val point: Pair<Float, Float>?
-    try {
-        val args = Json.parseToJsonElement(call.argumentsJson) as? JsonObject ?: return executor.execute(call, seen)
-        if (call.name == "press_key" && args.str("key") == "home") return executor.execute(call, seen)
-        index = args.int("index")
-        point = spot(args)
-    } catch (_: SerializationException) {
-        return executor.execute(call, seen) // It says what is wrong with them.
-    } catch (_: ArgException) {
-        return executor.execute(call, seen)
-    }
 
     suspend fun stopped(why: String, look: ToolResult? = null): ToolResult {
         AppLog.w("live") { "${call.name} ${call.argumentsJson} was not done: $why" }
         val read = look ?: executor.observe()
         return read.copy(output = "STOPPED: $why. Nothing was done. Choose again on this screen.\n\n" + read.output)
+    }
+
+    // Never allow malformed arguments on a target-dependent tool to bypass staleTargets or captureBlocked.
+    if (call.name != "scroll" && call.name != "press_key") {
+        if (staleTargets) return stopped("the screen scrolled while you chose")
+        if (seen.captureBlocked) return stopped("you have not seen this screen yet")
+    }
+    val index: Int?
+    val point: Pair<Float, Float>?
+    try {
+        val args = Json.parseToJsonElement(call.argumentsJson) as? JsonObject ?: return executor.execute(call, seen)
+        if (call.name == "press_key" && args.str("key") == "home") return executor.execute(call, seen)
+        val targetArgs = if (call.name == "batch") {
+            ((args["actions"] as? JsonArray)?.firstOrNull() as? JsonObject)?.get("args") as? JsonObject ?: args
+        } else {
+            args
+        }
+        index = targetArgs.int("index")
+        point = spot(targetArgs)
+    } catch (_: SerializationException) {
+        if (staleTargets) return stopped("the screen scrolled while you chose")
+        if (seen.captureBlocked) return stopped("you have not seen this screen yet")
+        return executor.execute(call, seen) // It says what is wrong with them.
+    } catch (_: ArgException) {
+        if (staleTargets) return stopped("the screen scrolled while you chose")
+        if (seen.captureBlocked) return stopped("you have not seen this screen yet")
+        return executor.execute(call, seen)
     }
 
     if (index == null && (call.name == "scroll" || call.name == "press_key")) {
@@ -582,7 +624,7 @@ internal suspend fun executeDirect(
     }
 }
 
-private val STEPS_ON_A_SCREEN = setOf("tap", "long_press", "type_text", "scroll", "swipe", "press_key")
+private val STEPS_ON_A_SCREEN = setOf("tap", "long_press", "type_text", "scroll", "swipe", "press_key", "batch")
 
 /**
  * The app whose picture moves by itself under the points Gemini picks (a game, a map following the user). The first
@@ -732,6 +774,32 @@ internal fun toExecutorCall(call: LiveToolCall): InputItem.FunctionCall? {
             val seconds = (call.args.num("seconds") ?: 1.0).coerceIn(0.0, 5.0)
             "wait" to args("ms" to JsonPrimitive((seconds * 1000).toInt()))
         }
+        "tap_and_type" -> {
+            val tapArgs = buildJsonObject {
+                call.args["index"]?.let { put("index", it) }
+                call.args["x"]?.let { put("x", it) }
+                call.args["y"]?.let { put("y", it) }
+                call.args["risk"]?.let { put("risk", it) }
+            }
+            val typeArgs = buildJsonObject {
+                call.args["text"]?.let { put("text", it) }
+                call.args["submit"]?.let { put("submit", it) }
+                call.args["risk"]?.let { put("risk", it) }
+            }
+            val batchArgs = buildJsonObject {
+                putJsonArray("actions") {
+                    addJsonObject {
+                        put("tool", "tap")
+                        put("args", tapArgs)
+                    }
+                    addJsonObject {
+                        put("tool", "type_text")
+                        put("args", typeArgs)
+                    }
+                }
+            }
+            "batch" to batchArgs
+        }
         "tap", "long_press", "type_text", "scroll", "swipe", "open_app" -> call.name to call.args
         else -> return null
     }
@@ -746,6 +814,7 @@ internal fun describe(call: LiveToolCall): String {
         "tap" -> "Tapping"
         "long_press" -> "Long-pressing"
         "type_text" -> "Typing"
+        "tap_and_type" -> "Tapping and typing"
         "scroll" -> "Scrolling ${arg("direction")}".trim()
         "swipe" -> "Swiping"
         "press_back" -> "Going back"

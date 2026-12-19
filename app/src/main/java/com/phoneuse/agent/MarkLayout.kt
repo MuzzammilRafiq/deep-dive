@@ -33,18 +33,38 @@ object MarkLayout {
             if (box.right - box.left < 1f || box.bottom - box.top < 1f) continue
             val label = m.index.toString()
             val tagW = measure(label) + 2 * pad
-            val corners = listOf(
-                box.left to box.top, box.right - tagW to box.top,
-                box.left to box.bottom - tagH, box.right - tagW to box.bottom - tagH,
-                box.left to box.top - tagH,
-            ).map { (x, y) ->
-                val l = x.coerceIn(0f, maxOf(0f, width - tagW))
-                val t = y.coerceIn(0f, maxOf(0f, height - tagH))
-                Box(l, t, l + tagW, t + tagH)
-            }
-            val tag = corners.firstOrNull { c -> placed.none { it.tag.overlaps(c) } } ?: corners.first()
+            val maxL = maxOf(0f, width - tagW)
+            val maxT = maxOf(0f, height - tagH)
+            val tag = pickCorner(box, tagW, tagH, maxL, maxT, placed)
             placed += Tag(m.index, label, box, tag, pad)
         }
         return placed
+    }
+
+    private fun pickCorner(box: Box, tagW: Float, tagH: Float, maxL: Float, maxT: Float, placed: List<Tag>): Box {
+        var first: Box? = null
+        for (i in 0 until 5) {
+            val rawL = if (i == 1 || i == 3) box.right - tagW else box.left
+            val rawT = when (i) {
+                0, 1 -> box.top
+                2, 3 -> box.bottom - tagH
+                else -> box.top - tagH
+            }
+            val l = rawL.coerceIn(0f, maxL)
+            val t = rawT.coerceIn(0f, maxT)
+            val r = l + tagW
+            val b = t + tagH
+            var blocked = false
+            for (j in placed.indices) {
+                val o = placed[j].tag
+                if (l < o.right && o.left < r && t < o.bottom && o.top < b) {
+                    blocked = true
+                    break
+                }
+            }
+            if (!blocked) return Box(l, t, r, b)
+            if (i == 0) first = Box(l, t, r, b)
+        }
+        return first!!
     }
 }

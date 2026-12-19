@@ -131,13 +131,43 @@ object TreeCompressor {
                     val parts = ArrayList<String>()
                     for (c in n.children) gather(c, s, parts, absorbed)
                     label = parts.joinToString(" ")
+                    out.add(Entry(n, normalize(label)))
+                } else {
+                    val normalized = normalize(label)
+                    // Deduplicate non-actionable child labels only inside leaf actionable controls (e.g. Button "Home"
+                    // + child TextView "Home"). Never absorb inside scrollable containers or clickable cards/dialogs
+                    // that contain nested actionable buttons, so dialog risk context stays intact for ToolExecutor.classify().
+                    if (!n.scrollable && normalized.isNotEmpty() && !hasActionableDescendant(n)) {
+                        for (c in n.children) absorbDuplicateText(c, s, normalized, absorbed)
+                    }
+                    out.add(Entry(n, normalized))
                 }
-                out.add(Entry(n, normalize(label)))
             } else if (own != null) {
                 out.add(Entry(n, normalize(own)))
             }
         }
         for (c in n.children) collect(c, s, out, absorbed)
+    }
+
+    private fun hasActionableDescendant(n: UiNode): Boolean {
+        for (c in n.children) {
+            if (c.isActionable || hasActionableDescendant(c)) return true
+        }
+        return false
+    }
+
+    /** Marks non-actionable descendants whose normalized text repeats their actionable parent's label as absorbed. */
+    private fun absorbDuplicateText(
+        n: UiNode,
+        s: ScreenSnapshot,
+        parentLabel: String,
+        absorbed: MutableSet<UiNode>,
+    ) {
+        if (n.isActionable) return
+        if (visible(n, s)) {
+            ownText(n)?.let { if (normalize(it) == parentLabel) absorbed.add(n) }
+        }
+        for (c in n.children) absorbDuplicateText(c, s, parentLabel, absorbed)
     }
 
     /** Collects text of non-actionable descendants (not crossing actionable ones) and marks them absorbed. */

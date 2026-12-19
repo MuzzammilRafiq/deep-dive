@@ -44,7 +44,7 @@ class LiveToolSchemasTest {
         val tools = directToolDeclarations()
         assertEquals(
             listOf(
-                "get_screen", "tap", "long_press", "type_text", "scroll", "swipe", "press_back", "press_home", "open_app", "list_apps", "wait",
+                "get_screen", "tap", "long_press", "type_text", "tap_and_type", "scroll", "swipe", "press_back", "press_home", "open_app", "list_apps", "wait",
             ),
             tools.map { it.name },
         )
@@ -52,6 +52,8 @@ class LiveToolSchemasTest {
         assertEquals(emptyList<String>(), tools.named("tap").required)
         assertEquals(listOf("text"), tools.named("type_text").required)
         assertEquals(setOf("index", "text", "submit", "risk"), tools.named("type_text").properties)
+        assertEquals(listOf("text"), tools.named("tap_and_type").required)
+        assertEquals(setOf("index", "x", "y", "text", "submit", "risk"), tools.named("tap_and_type").properties)
         assertEquals(listOf("direction"), tools.named("scroll").required)
         assertEquals(listOf("x1", "y1", "x2", "y2"), tools.named("swipe").required)
         assertEquals(listOf("name"), tools.named("open_app").required)

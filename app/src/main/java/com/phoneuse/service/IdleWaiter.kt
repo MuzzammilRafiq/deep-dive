@@ -100,6 +100,9 @@ class IdleWaiter(private val clock: () -> Long) {
     /** Event-driven wakeup for [settle] so it reacts immediately instead of polling on a fixed timer. */
     private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
 
+    /** Separate event-driven wakeup for [awaitRevisionChange] (used by ScreenWatch) so it never steals [settle] wakeups. */
+    private val watchSignal = Channel<Unit>(Channel.CONFLATED)
+
     /** When the latest counted UI event came (clock ms), or [Long.MIN_VALUE] when none has. */
     val lastEventAt: Long get() = lastEvent
 
@@ -120,6 +123,7 @@ class IdleWaiter(private val clock: () -> Long) {
         keyboardBounds = bounds
         revision++
         anyEventRevision++
+        watchSignal.trySend(Unit)
     }
 
     /** Window ids whose events never count (system bars, keyboard, our overlay); kept up to date by the service. */
@@ -171,6 +175,7 @@ class IdleWaiter(private val clock: () -> Long) {
         // Focus can change the tree during capture without counting as a settled page.
         if (eventType == TYPE_VIEW_FOCUSED) {
             revision++
+            watchSignal.trySend(Unit)
             return
         }
         if (eventType and CHANGE_TYPES == 0) return
@@ -183,6 +188,7 @@ class IdleWaiter(private val clock: () -> Long) {
             }
             revision++
             wakeSignal.trySend(Unit)
+            watchSignal.trySend(Unit)
             return
         }
         val cls = className?.toString()
@@ -193,6 +199,7 @@ class IdleWaiter(private val clock: () -> Long) {
         lastEvent = now
         revision++
         wakeSignal.trySend(Unit)
+        watchSignal.trySend(Unit)
     }
 
     /** Updates the streak of this source; true once it has fired with no gap over [STREAK_GAP_MS] for long. */
@@ -286,6 +293,20 @@ class IdleWaiter(private val clock: () -> Long) {
                 }
             }
             awaitNext(nextWaitMs(now, start, event, activeDeadline, lastAt, sample != null, policy, waitForChange, baseline, last))
+        }
+    }
+
+    /** Suspends until [revision] differs from [afterRevision], or returns false after [timeoutMs]. */
+    suspend fun awaitRevisionChange(afterRevision: Long, timeoutMs: Long): Boolean {
+        if (revision != afterRevision) return true
+        if (timeoutMs <= 0L) return false
+        val deadline = clock() + timeoutMs
+        while (true) {
+            while (watchSignal.tryReceive().isSuccess) Unit
+            if (revision != afterRevision) return true
+            val left = deadline - clock()
+            if (left <= 0L) return false
+            withTimeoutOrNull(left) { watchSignal.receive() } ?: return revision != afterRevision
         }
     }
 

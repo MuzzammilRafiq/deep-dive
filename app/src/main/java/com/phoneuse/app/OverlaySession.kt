@@ -6,6 +6,7 @@ import com.phoneuse.agent.AppInfo
 import com.phoneuse.agent.DeviceController
 import com.phoneuse.agent.GlobalAction
 import com.phoneuse.agent.QuickSettle
+import com.phoneuse.agent.ScreenEventWaiter
 import com.phoneuse.agent.ScreenImage
 import com.phoneuse.agent.ScreenInterruptedException
 import com.phoneuse.agent.ScreenMark
@@ -191,7 +192,7 @@ internal class OverlaySession(private val onStop: () -> Unit, private val onStee
  * Forwards to the live accessibility service's controller, which may connect after the run started.
  * Screen reads and actions wait while the dock's voice input has the speech screen in front.
  */
-internal object LiveDeviceController : DeviceController, VisualOnlyCapture {
+internal object LiveDeviceController : DeviceController, VisualOnlyCapture, ScreenEventWaiter {
     private fun device(): DeviceController =
         PhoneUseAccessibilityService.instance?.controller ?: throw ServiceUnavailableException()
 
@@ -213,6 +214,12 @@ internal object LiveDeviceController : DeviceController, VisualOnlyCapture {
     override suspend fun canCaptureScreen(): Boolean = ready().canCaptureScreen()
     override suspend fun markedScreenshot(marks: List<ScreenMark>): ByteArray? = ready().markedScreenshot(marks)
     override fun screenRevision() = device().screenRevision()
+    override suspend fun awaitScreenChange(afterRevision: Long, timeoutMs: Long): Boolean {
+        val d = device()
+        if (d is ScreenEventWaiter) return d.awaitScreenChange(afterRevision, timeoutMs)
+        delay(minOf(timeoutMs, com.phoneuse.agent.Speculation.POLL_MS).coerceAtLeast(1L))
+        return true
+    }
     override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int) =
         ready().screenImage(marks, width, height)
     override suspend fun screenVisual(width: Int, height: Int): ScreenImage? {

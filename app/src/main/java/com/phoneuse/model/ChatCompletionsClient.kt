@@ -47,6 +47,9 @@ class ChatCompletionsClient(
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    private class CachedTools(val tools: List<ToolSpec>, val array: JsonArray)
+    @Volatile private var cachedTools: CachedTools? = null
+
     /** Which response each call came from, so a turn's calls go back as one assistant message. */
     private val callTurn = ConcurrentHashMap<String, Int>()
 
@@ -75,11 +78,19 @@ class ChatCompletionsClient(
         buildJsonObject {
             put("model", options.model)
             put("messages", messages(instructions, input))
-            if (tools.isNotEmpty()) put("tools", buildJsonArray { tools.forEach { add(it.toJson()) } })
+            if (tools.isNotEmpty()) put("tools", toolsArray(tools))
             put("stream", true)
             put("stream_options", buildJsonObject { put("include_usage", true) })
             effort?.let { put("reasoning_effort", it) }
         }.toString()
+
+    private fun toolsArray(tools: List<ToolSpec>): JsonArray {
+        val cached = cachedTools
+        if (cached != null && cached.tools === tools) return cached.array
+        val built = buildJsonArray { tools.forEach { add(it.toJson()) } }
+        cachedTools = CachedTools(tools, built)
+        return built
+    }
 
     private fun messages(instructions: String, input: List<InputItem>): JsonArray = buildJsonArray {
         add(buildJsonObject {

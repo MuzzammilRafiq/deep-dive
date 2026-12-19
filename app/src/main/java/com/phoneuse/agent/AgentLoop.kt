@@ -699,9 +699,25 @@ class AgentLoop(
         }
         val watcher = watch?.let { w ->
             launch {
+                var rev = w.revision
+                val deadlineNs = System.nanoTime() + w.windowMs * 1_000_000L
+                var lastCheckNs = 0L
                 withTimeoutOrNull(w.windowMs) {
                     while (true) {
-                        delay(Speculation.POLL_MS)
+                        val leftMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+                        val eventArrived = executor.awaitScreenChange(rev, leftMs)
+                        if (eventArrived != null) {
+                            if (!eventArrived) break
+                            // First event wakes after a short coalesce; subsequent events on noisy pages stay
+                            // throttled to POLL_MS so carousels don't hammer tree reads.
+                            val sinceLastMs = if (lastCheckNs == 0L) Speculation.POLL_MS else (System.nanoTime() - lastCheckNs) / 1_000_000L
+                            val pauseMs = maxOf(Speculation.EVENT_COALESCE_MS, Speculation.POLL_MS - sinceLastMs)
+                            delay(pauseMs)
+                            rev = executor.liveScreenRevision()
+                        } else {
+                            delay(Speculation.POLL_MS)
+                        }
+                        lastCheckNs = System.nanoTime()
                         val d = differs(w) ?: break
                         if (d) {
                             changed.set(true)

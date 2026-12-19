@@ -42,10 +42,13 @@ object ScreenBusy {
         val cls = node.className.orEmpty()
         // An indeterminate ProgressBar (Compose progress indicators report it too); a SeekBar is a control.
         if (cls.endsWith("ProgressBar") || cls.endsWith("ProgressIndicator")) return !node.hasRange
-        return listOfNotNull(node.text, node.contentDescription).any { raw ->
-            val text = raw.trim()
-            text.length <= MAX_LABEL && LOADING_WORDS.any { text.contains(it, ignoreCase = true) }
-        }
+        return isLoadingText(node.text) || isLoadingText(node.contentDescription)
+    }
+
+    private fun isLoadingText(raw: String?): Boolean {
+        if (raw.isNullOrBlank()) return false
+        val text = raw.trim()
+        return text.length <= MAX_LABEL && LOADING_WORDS.any { text.contains(it, ignoreCase = true) }
     }
 
     private fun visible(b: Bounds, width: Int, height: Int): Boolean =

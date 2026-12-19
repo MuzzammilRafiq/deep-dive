@@ -28,6 +28,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.util.IdentityHashMap
 import java.util.concurrent.TimeUnit
 
 class OpenAiResponsesClient(
@@ -40,6 +41,7 @@ class OpenAiResponsesClient(
 
     private class CachedTools(val tools: List<ToolSpec>, val namespaced: Boolean, val webSearch: Boolean, val array: JsonArray)
     @Volatile private var cachedTools: CachedTools? = null
+    private val itemJsonCache = IdentityHashMap<InputItem, JsonElement>()
 
     /**
      * The same client (and connection pool) without a total call timeout: a long research turn may stream for
@@ -128,7 +130,7 @@ class OpenAiResponsesClient(
             put("instructions", instructions)
             put("input", buildJsonArray {
                 // Reasoning from another provider (the user switched mid-conversation) means nothing here.
-                input.forEach { if (it !is InputItem.Reasoning || (carryReasoning && it.raw.isOpenAiReasoning())) add(it.toJson()) }
+                input.forEach { if (it !is InputItem.Reasoning || (carryReasoning && it.raw.isOpenAiReasoning())) add(cachedItemJson(it)) }
             })
             if (!off("include") && (carryReasoning || searchSources)) put("include", buildJsonArray {
                 if (carryReasoning) add(JsonPrimitive(ENCRYPTED_REASONING))
@@ -441,6 +443,18 @@ class OpenAiResponsesClient(
         }
     }
 
+    private fun cachedItemJson(item: InputItem): JsonElement {
+        // Never retain large base64 screenshots in the per-run cache after AgentLoop drops old images.
+        if (item is InputItem.UserImage || (item is InputItem.UserText && item.images.isNotEmpty())) {
+            return item.toJson()
+        }
+        return synchronized(itemJsonCache) {
+            itemJsonCache[item]?.let { return it }
+            if (itemJsonCache.size >= MAX_CACHED_ITEMS) itemJsonCache.clear()
+            item.toJson().also { itemJsonCache[item] = it }
+        }
+    }
+
     private fun InputItem.toJson(): JsonElement = when (this) {
         is InputItem.UserText -> if (images.isEmpty()) message("user", "input_text", "text", text) else userWithImages(text, images)
         is InputItem.UserImage -> message("user", "input_image", "image_url", "data:$mime;base64,$base64")
@@ -548,6 +562,7 @@ class OpenAiResponsesClient(
             }.toLong()
         }
         const val ERROR_BODY_LIMIT = 500
+        private const val MAX_CACHED_ITEMS = 512
 
         const val UNSUPPORTED_CAPABILITY = "subscription_sharing_unsupported_capability"
 
