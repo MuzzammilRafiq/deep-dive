@@ -174,10 +174,19 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         owner.pause()
     }
 
-    internal fun bringToFront() {
-        if (view == null) return
-        hide()
-        show()
+    internal fun bringToFront() = onMain {
+        val bubble = view ?: return@onMain
+        if (closed) return@onMain
+        // Re-insert the existing ComposeView so Z-order rises above the blocker without rebuilding Compose.
+        service.idleWaiter.ownWindowsChanged()
+        try {
+            wm.removeViewImmediate(bubble)
+            wm.addView(bubble, params)
+        } catch (e: RuntimeException) {
+            Log.w("PhoneUse", "Could not raise Live bubble; recreating", e)
+            hide()
+            show()
+        }
     }
 
     fun destroy() = onMain {
@@ -187,16 +196,27 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
     }
 
     fun setHiddenForCapture(hidden: Boolean) = onMain {
-        captureHidden = hidden
-        view?.alpha = if (hidden) 0f else 1f
+        setHiddenForCaptureNow(hidden)
     }
 
-    /** Keep the bubble visible while a device gesture starts underneath it. */
-    internal fun setPassThrough(enabled: Boolean) {
+    /** Main thread only. Returns true if the attached bubble view's alpha actually changed. */
+    internal fun setHiddenForCaptureNow(hidden: Boolean): Boolean {
+        captureHidden = hidden
+        val bubble = view ?: return false
+        val next = if (hidden) 0f else 1f
+        if (bubble.alpha == next) return false
+        bubble.alpha = next
+        return true
+    }
+
+    /** Keep the bubble visible while a device gesture starts underneath it. Returns true if flags changed. */
+    internal fun setPassThrough(enabled: Boolean): Boolean {
         val flag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        if ((params.flags and flag != 0) == enabled) return
+        if ((params.flags and flag != 0) == enabled) return false
         params.flags = if (enabled) params.flags or flag else params.flags and flag.inv()
-        view?.let { update(it) }
+        val bubble = view ?: return false
+        update(bubble)
+        return true
     }
 
     private fun readBounds() {

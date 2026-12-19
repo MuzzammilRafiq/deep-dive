@@ -6,12 +6,14 @@ import com.phoneuse.agent.AppInfo
 import com.phoneuse.agent.DeviceController
 import com.phoneuse.agent.GlobalAction
 import com.phoneuse.agent.QuickSettle
+import com.phoneuse.agent.ScreenImage
 import com.phoneuse.agent.ScreenInterruptedException
 import com.phoneuse.agent.ScreenMark
 import com.phoneuse.agent.ServiceUnavailableException
 import com.phoneuse.agent.SettleKind
 import com.phoneuse.agent.TwoFingerGesture
 import com.phoneuse.agent.UserGate
+import com.phoneuse.agent.VisualOnlyCapture
 import com.phoneuse.assist.VoiceBridge
 import com.phoneuse.overlay.AgentPhase
 import com.phoneuse.overlay.AgentUiState
@@ -34,6 +36,9 @@ import kotlinx.coroutines.withContext
 internal class OverlaySession(private val onStop: () -> Unit, private val onSteer: (String) -> Boolean) {
     @Volatile
     private var overlay: OverlayManager? = null
+
+    @Volatile
+    private var standbyOverlay: OverlayManager? = null
 
     @Volatile
     private var overlayGate: OverlayUserGate? = null
@@ -79,6 +84,7 @@ internal class OverlaySession(private val onStop: () -> Unit, private val onStee
 
     private fun tryShow(manager: OverlayManager, conversationId: Long, firstLine: String, attempt: Int): Boolean {
         overlay = manager // recorded first so release() undoes even a half-finished engage
+        standbyOverlay = null
         overlayGate = OverlayUserGate(manager)
         manager.onStop = onStop
         manager.onSteer = onSteer
@@ -138,14 +144,27 @@ internal class OverlaySession(private val onStop: () -> Unit, private val onStee
         guarded("setBlocking") { manager.setBlocking(false) }
     }
 
+    /** Releases touches and puts the overlay in low-latency standby during a Live call; never throws. */
+    fun standby() {
+        val manager = overlay ?: return
+        guarded("setBlocking") { manager.setBlocking(false) }
+        guarded("standby") { manager.standby() }
+        manager.onStop = {}
+        manager.onSteer = { false }
+        standbyOverlay = manager
+        overlay = null
+        overlayGate = null
+    }
+
     /** Releases without lingering; safe from any thread and safe to call twice. */
     fun releaseNow() {
-        val manager = overlay ?: return
+        val manager = overlay ?: standbyOverlay ?: return
         guarded("setBlocking") { manager.setBlocking(false) }
         guarded("hide") { manager.hide() }
         manager.onStop = {}
         manager.onSteer = { false }
         overlay = null
+        standbyOverlay = null
         overlayGate = null
     }
 
@@ -172,7 +191,7 @@ internal class OverlaySession(private val onStop: () -> Unit, private val onStee
  * Forwards to the live accessibility service's controller, which may connect after the run started.
  * Screen reads and actions wait while the dock's voice input has the speech screen in front.
  */
-internal object LiveDeviceController : DeviceController {
+internal object LiveDeviceController : DeviceController, VisualOnlyCapture {
     private fun device(): DeviceController =
         PhoneUseAccessibilityService.instance?.controller ?: throw ServiceUnavailableException()
 
@@ -196,6 +215,12 @@ internal object LiveDeviceController : DeviceController {
     override fun screenRevision() = device().screenRevision()
     override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int) =
         ready().screenImage(marks, width, height)
+    override suspend fun screenVisual(width: Int, height: Int): ScreenImage? {
+        val d = ready()
+        return if (d is VisualOnlyCapture) d.screenVisual(width, height) else d.screenImage(null, width, height)
+    }
+    override fun beginCapture(): DeviceController.PendingCapture? =
+        if (VoiceBridge.activeSession.value != null) null else PhoneUseAccessibilityService.instance?.controller?.beginCapture()
     override suspend fun click(node: UiNode, long: Boolean) = readyToAct().click(node, long)
     override suspend fun tap(x: Int, y: Int): Boolean = readyToAct().tap(x, y)
     override suspend fun longPress(x: Int, y: Int): Boolean = readyToAct().longPress(x, y)

@@ -47,6 +47,18 @@ interface DeviceController {
         return ScreenImage(jpeg, jpeg.contentHashCode().toLong())
     }
 
+    /**
+     * An in-flight raw screenshot started concurrently with tree reading. Call [finish] once marks are ready,
+     * or [cancel] if the capture is no longer needed.
+     */
+    interface PendingCapture {
+        suspend fun finish(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage?
+        fun cancel()
+    }
+
+    /** Starts capturing raw pixels concurrently so tree reading and overlay hiding/capture overlap; null if unsupported. */
+    fun beginCapture(): PendingCapture? = null
+
     suspend fun tap(x: Int, y: Int): Boolean
     suspend fun longPress(x: Int, y: Int): Boolean
 
@@ -103,4 +115,13 @@ interface DeviceController {
 
     /** Times the user took the screen over (dock voice input); a change means element indices are stale. */
     fun interruptions(): Int = 0
+}
+
+/**
+ * Optional fast path for [DeviceController] implementations that can compute a visual hash and coarse tiles
+ * without scaling to 1280 px, painting marks, or encoding a JPEG (kept off [DeviceController] so `by`-delegating
+ * test doubles overriding `screenImage` are never bypassed).
+ */
+interface VisualOnlyCapture {
+    suspend fun screenVisual(width: Int, height: Int): ScreenImage?
 }

@@ -38,6 +38,9 @@ class OpenAiResponsesClient(
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    private class CachedTools(val tools: List<ToolSpec>, val namespaced: Boolean, val webSearch: Boolean, val array: JsonArray)
+    @Volatile private var cachedTools: CachedTools? = null
+
     /**
      * The same client (and connection pool) without a total call timeout: a long research turn may stream for
      * minutes, so only the read timeout (idle time between bytes, reset by every SSE event) limits a call.
@@ -131,19 +134,7 @@ class OpenAiResponsesClient(
                 if (carryReasoning) add(JsonPrimitive(ENCRYPTED_REASONING))
                 if (searchSources) add(JsonPrimitive(SEARCH_SOURCES))
             })
-            put("tools", buildJsonArray {
-                if (off("tools")) {
-                    if (tools.isNotEmpty()) add(buildJsonObject {
-                        put("type", "namespace")
-                        put("name", NAMESPACE)
-                        put("description", "The assistant's tools.")
-                        put("tools", buildJsonArray { tools.forEach { add(it.toJson()) } })
-                    })
-                } else {
-                    tools.forEach { add(it.toJson()) }
-                }
-                if (options.webSearch) add(WebSearch.TOOL)
-            })
+            put("tools", toolsArray(tools))
             put("store", false)
             put("stream", true)
             // Lets update_plan and data lookups go along with an action; the agent loop runs at most one phone action per turn.
@@ -153,6 +144,30 @@ class OpenAiResponsesClient(
             if (!off("text")) verbosity?.let { v -> put("text", buildJsonObject { put("verbosity", v) }) }
             if (options.fast && !off("service_tier")) put("service_tier", "priority")
         }.toString()
+
+    private fun toolsArray(tools: List<ToolSpec>): JsonArray {
+        val namespaced = off("tools")
+        val webSearch = options.webSearch
+        val cached = cachedTools
+        if (cached != null && cached.tools === tools && cached.namespaced == namespaced && cached.webSearch == webSearch) {
+            return cached.array
+        }
+        val built = buildJsonArray {
+            if (namespaced) {
+                if (tools.isNotEmpty()) add(buildJsonObject {
+                    put("type", "namespace")
+                    put("name", NAMESPACE)
+                    put("description", "The assistant's tools.")
+                    put("tools", buildJsonArray { tools.forEach { add(it.toJson()) } })
+                })
+            } else {
+                tools.forEach { add(it.toJson()) }
+            }
+            if (webSearch) add(WebSearch.TOOL)
+        }
+        cachedTools = CachedTools(tools, namespaced, webSearch, built)
+        return built
+    }
 
     private fun verbosityKey() = auth.baseUrl + "|" + options.model
 

@@ -46,7 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
@@ -54,7 +54,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalFocusManager
@@ -93,10 +92,12 @@ private val GlowEdge = Color(0xFFE4572E)
 private val GlowSoft = Color(0xFFF08A66)
 private val Halo = Color(0xFFE4572E)
 
-private const val GLOW_STEPS = 24
+private const val GLOW_STEPS = 10
 private const val CORNER_DP = 36f
 private const val EDGE_DP = 3f
 private const val GLOW_DP = 26f
+
+private class GlowRing(val color: Color, val topLeft: Offset, val size: Size, val corner: CornerRadius, val stroke: Stroke)
 
 @Composable
 fun BorderGlow(phase: AgentPhase) {
@@ -116,33 +117,32 @@ fun BorderGlow(phase: AgentPhase) {
         Modifier
             .fillMaxSize()
             .graphicsLayer { alpha = animated?.value ?: 0.75f }
-            .drawBehind { drawInnerGlow() },
-    )
-}
-
-private fun DrawScope.drawInnerGlow() {
-    val edge = EDGE_DP.dp.toPx()
-    val glow = GLOW_DP.dp.toPx()
-    val corner = CORNER_DP.dp.toPx()
-    // Fading rings first (outermost = strongest), then the crisp edge on top.
-    val stepPx = glow / GLOW_STEPS
-    for (i in 0 until GLOW_STEPS) {
-        val inset = edge + i * stepPx + stepPx / 2
-        val falloff = 1f - i / GLOW_STEPS.toFloat()
-        drawRoundRect(
-            color = GlowSoft.copy(alpha = 0.32f * falloff * falloff),
-            topLeft = Offset(inset, inset),
-            size = Size(size.width - 2 * inset, size.height - 2 * inset),
-            cornerRadius = CornerRadius((corner - inset).coerceAtLeast(0f)),
-            style = Stroke(stepPx + 0.5f),
-        )
-    }
-    drawRoundRect(
-        color = GlowEdge,
-        topLeft = Offset(edge / 2, edge / 2),
-        size = Size(size.width - edge, size.height - edge),
-        cornerRadius = CornerRadius(corner),
-        style = Stroke(edge),
+            .drawWithCache {
+                val edge = EDGE_DP.dp.toPx()
+                val glow = GLOW_DP.dp.toPx()
+                val corner = CORNER_DP.dp.toPx()
+                val stepPx = glow / GLOW_STEPS
+                val stroke = Stroke(stepPx + 1f)
+                val rings = Array(GLOW_STEPS) { i ->
+                    val inset = edge + i * stepPx + stepPx / 2
+                    val falloff = 1f - i / GLOW_STEPS.toFloat()
+                    GlowRing(
+                        color = GlowSoft.copy(alpha = 0.34f * falloff * falloff),
+                        topLeft = Offset(inset, inset),
+                        size = Size(size.width - 2 * inset, size.height - 2 * inset),
+                        corner = CornerRadius((corner - inset).coerceAtLeast(0f)),
+                        stroke = stroke,
+                    )
+                }
+                val edgeOffset = Offset(edge / 2, edge / 2)
+                val edgeSize = Size(size.width - edge, size.height - edge)
+                val edgeCorner = CornerRadius(corner)
+                val edgeStroke = Stroke(edge)
+                onDrawBehind {
+                    for (r in rings) drawRoundRect(r.color, r.topLeft, r.size, r.corner, style = r.stroke)
+                    drawRoundRect(GlowEdge, edgeOffset, edgeSize, edgeCorner, style = edgeStroke)
+                }
+            },
     )
 }
 

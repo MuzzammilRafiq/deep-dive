@@ -28,7 +28,9 @@ class PictureTiles(private val tiles: IntArray) {
     fun changedMuch(other: PictureTiles): Boolean = tiles.indices.count { differ(tiles[it], other.tiles[it]) } > tiles.size * MUCH
 
     private fun differ(a: Int, b: Int): Boolean =
-        intArrayOf(10, 5, 0).any { shift -> abs((a ushr shift and 31) - (b ushr shift and 31)) > TOLERANCE }
+        abs((a ushr 10 and 31) - (b ushr 10 and 31)) > TOLERANCE ||
+            abs((a ushr 5 and 31) - (b ushr 5 and 31)) > TOLERANCE ||
+            abs((a and 31) - (b and 31)) > TOLERANCE
 
     companion object {
         const val SIDE = 32

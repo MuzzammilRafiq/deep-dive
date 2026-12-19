@@ -1,7 +1,8 @@
 package com.phoneuse.service
 
 import com.phoneuse.screen.TreeCompressor
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * How a settle wait ended (logged with the step timings). ANIMATED: the app keeps animating (a map, a player)
@@ -91,8 +92,25 @@ class IdleWaiter(private val clock: () -> Long) {
     var revision = 0L
         private set
 
+    /** Incremented on every non-own accessibility event from a non-ignored window (including animations and clicks). */
+    @Volatile
+    var anyEventRevision = 0L
+        private set
+
+    /** Event-driven wakeup for [settle] so it reacts immediately instead of polling on a fixed timer. */
+    private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
+
     /** When the latest counted UI event came (clock ms), or [Long.MIN_VALUE] when none has. */
     val lastEventAt: Long get() = lastEvent
+
+    /** When the latest window-transition event (window state or window list change) came (clock ms). */
+    @Volatile
+    var lastWindowEventAt: Long = Long.MIN_VALUE
+        private set
+
+    /** Smoothed tree-sample cost (ms) so settles do not start a read that will overrun [SettlePolicy.capMs]. */
+    @Volatile
+    private var recentSampleCostMs: Long = 0L
 
     /** Keyboard appearance changes occlusion, even if its keystrokes do not affect settling. */
     private var keyboardBounds: List<com.phoneuse.screen.Bounds> = emptyList()
@@ -101,6 +119,7 @@ class IdleWaiter(private val clock: () -> Long) {
         if (keyboardBounds == bounds) return
         keyboardBounds = bounds
         revision++
+        anyEventRevision++
     }
 
     /** Window ids whose events never count (system bars, keyboard, our overlay); kept up to date by the service. */
@@ -113,6 +132,12 @@ class IdleWaiter(private val clock: () -> Long) {
     /** Our overlay just changed its windows; the "windows changed" events right after are ours, not the app's. */
     fun ownWindowsChanged() {
         ownChangeAt = clock()
+    }
+
+    /** True right after our overlay changed its own windows, so its echo events can be skipped. */
+    fun isOwnWindowChange(): Boolean {
+        val own = ownChangeAt
+        return own != Long.MIN_VALUE && clock() - own in 0..OWN_CHANGE_MS
     }
 
     private class Streak(val start: Long, var last: Long)
@@ -137,19 +162,27 @@ class IdleWaiter(private val clock: () -> Long) {
     ) {
         if (packageName?.toString() == OWN_PACKAGE) return
         if (windowId != -1 && windowId in ignoredWindows) return
-        // Focus/text can change the tree during capture without counting as a settled page.
-        if (eventType == TYPE_VIEW_FOCUSED || eventType == TYPE_VIEW_TEXT_CHANGED) revision++
-        if (eventType and CHANGE_TYPES == 0) return
         val now = clock()
         val own = ownChangeAt
         if (eventType == TYPE_WINDOWS_CHANGED && packageName == null &&
             own != Long.MIN_VALUE && now - own in 0..OWN_CHANGE_MS
         ) return
-        // A new window or page always counts, and so does scrolling (a fling ends, and the list must have stopped
+        anyEventRevision++
+        // Focus can change the tree during capture without counting as a settled page.
+        if (eventType == TYPE_VIEW_FOCUSED) {
+            revision++
+            return
+        }
+        if (eventType and CHANGE_TYPES == 0) return
+        // A new window, page, scroll, or typed text always counts (a fling ends, and the list must have stopped
         // before it is read); content changes may be an animation.
         if (eventType != TYPE_WINDOW_CONTENT_CHANGED) {
             lastEvent = now
+            if (eventType == TYPE_WINDOW_STATE_CHANGED || eventType == TYPE_WINDOWS_CHANGED) {
+                lastWindowEventAt = now
+            }
             revision++
+            wakeSignal.trySend(Unit)
             return
         }
         val cls = className?.toString()
@@ -159,6 +192,7 @@ class IdleWaiter(private val clock: () -> Long) {
         }
         lastEvent = now
         revision++
+        wakeSignal.trySend(Unit)
     }
 
     /** Updates the streak of this source; true once it has fired with no gap over [STREAK_GAP_MS] for long. */
@@ -190,18 +224,22 @@ class IdleWaiter(private val clock: () -> Long) {
         policy: SettlePolicy,
         waitForChange: Boolean,
         baseline: Int? = null,
+        since: Long = Long.MIN_VALUE,
         sample: (suspend (deadline: Long) -> ScreenSample)? = null,
     ): Settled {
         val start = clock()
+        val eventFloor = if (since == Long.MIN_VALUE) start else minOf(since, start)
         val deadline = start + policy.capMs
         val busyDeadline = start + maxOf(policy.capMs, policy.busyCapMs)
         var last: ScreenSample? = null
         var previous: ScreenSample? = null
         var lastAt = Long.MIN_VALUE
-        var cost = 0L
+        var cost = recentSampleCostMs
         while (true) {
+            // Drain before reading lastEvent so any event arriving after this point wakes the wait below.
+            while (wakeSignal.tryReceive().isSuccess) Unit
             val now = clock()
-            val event = lastEvent.takeIf { it != Long.MIN_VALUE && it >= start }
+            val event = lastEvent.takeIf { it != Long.MIN_VALUE && it >= eventFloor }
             val decision = policy.decide(start, now, event, waitForChange)
             val extendingForBusy = sample != null && last?.busy == true && now < busyDeadline
             val activeDeadline = if (extendingForBusy) busyDeadline else deadline
@@ -209,18 +247,29 @@ class IdleWaiter(private val clock: () -> Long) {
             if (decision == Settled.CAP && !extendingForBusy) return decision
             if (sample == null || (event == null && decision == null && !extendingForBusy) || now - start < policy.sampleFromMs) {
                 if (sample == null && decision != null) return decision
-                delay(pause(now, activeDeadline))
+                awaitNext(nextWaitMs(now, start, event, activeDeadline, lastAt, sample != null, policy, waitForChange, baseline, last))
                 continue
             }
             // A sample is due every stableGapMs, and a QUIET end needs one taken after the latest event.
             val due = lastAt == Long.MIN_VALUE || now - lastAt >= policy.stableGapMs ||
                 (decision == Settled.QUIET && event != null && lastAt < event)
-            if (due && now + cost < activeDeadline) {
+            val fitsBudget = if (last == null) {
+                now + minOf(cost, policy.capMs / 2) < activeDeadline
+            } else {
+                now + cost < activeDeadline
+            }
+            if (due && fitsBudget) {
                 previous = last
                 val t0 = clock()
                 last = sample(activeDeadline)
                 lastAt = clock()
-                cost = lastAt - t0
+                val measured = (lastAt - t0).coerceAtLeast(0L)
+                cost = measured
+                if (measured > 0L) {
+                    val prev = recentSampleCostMs
+                    recentSampleCostMs = (if (prev == 0L) measured else (prev * 3 + measured) / 4)
+                        .coerceAtMost(MAX_TRACKED_SAMPLE_COST_MS)
+                }
                 continue
             }
             val s = last
@@ -236,16 +285,54 @@ class IdleWaiter(private val clock: () -> Long) {
                     }
                 }
             }
-            delay(pause(now, activeDeadline))
+            awaitNext(nextWaitMs(now, start, event, activeDeadline, lastAt, sample != null, policy, waitForChange, baseline, last))
         }
     }
 
-    private fun pause(now: Long, deadline: Long): Long = minOf(POLL_MS, deadline - now).coerceAtLeast(1)
+    private suspend fun awaitNext(waitMs: Long) {
+        withTimeoutOrNull(waitMs.coerceAtLeast(1L)) { wakeSignal.receive() }
+    }
+
+    private fun nextWaitMs(
+        now: Long,
+        start: Long,
+        event: Long?,
+        activeDeadline: Long,
+        lastAt: Long,
+        hasSampler: Boolean,
+        policy: SettlePolicy,
+        waitForChange: Boolean,
+        baseline: Int?,
+        last: ScreenSample?,
+    ): Long {
+        var nextAt = activeDeadline
+        val decisionAt = if (event == null) {
+            start + if (waitForChange) policy.firstEventMs else policy.quietMs
+        } else {
+            event + policy.quietMs
+        }
+        if (decisionAt > now) nextAt = minOf(nextAt, decisionAt)
+        if (hasSampler) {
+            val sampleFromAt = start + policy.sampleFromMs
+            if (sampleFromAt > now) {
+                nextAt = minOf(nextAt, sampleFromAt)
+            } else if (lastAt != Long.MIN_VALUE) {
+                val sampleAt = lastAt + policy.stableGapMs
+                if (sampleAt > now) nextAt = minOf(nextAt, sampleAt)
+            }
+            if (baseline != null && last?.hash == baseline) {
+                val firstAt = start + policy.firstEventMs
+                if (firstAt > now) nextAt = minOf(nextAt, firstAt)
+            }
+            val animAt = start + policy.animatedCapMs
+            if (animAt > now) nextAt = minOf(nextAt, animAt)
+        }
+        return (nextAt - now).coerceAtLeast(1L)
+    }
 
     private fun animatingSince(t: Long): Boolean = lastAnimated.let { it != Long.MIN_VALUE && it >= t }
 
     companion object {
-        private const val POLL_MS = 30L
         private const val OWN_PACKAGE = com.phoneuse.BuildConfig.APPLICATION_ID
 
         /** Our overlay's own window changes arrive this soon after it made them. */
@@ -258,6 +345,7 @@ class IdleWaiter(private val clock: () -> Long) {
         /** "Still animating" = an animating source fired this recently. */
         private const val ANIMATED_RECENT_MS = 300L
         private const val MAX_STREAKS = 64
+        private const val MAX_TRACKED_SAMPLE_COST_MS = 250L
 
         // AccessibilityEvent types (the values are part of the platform API).
         const val TYPE_VIEW_CLICKED = 0x1
@@ -268,6 +356,7 @@ class IdleWaiter(private val clock: () -> Long) {
         const val TYPE_VIEW_SCROLLED = 0x1000
         const val TYPE_WINDOWS_CHANGED = 0x400000
         private const val CHANGE_TYPES =
-            TYPE_WINDOW_STATE_CHANGED or TYPE_WINDOW_CONTENT_CHANGED or TYPE_VIEW_SCROLLED or TYPE_WINDOWS_CHANGED
+            TYPE_WINDOW_STATE_CHANGED or TYPE_WINDOW_CONTENT_CHANGED or TYPE_VIEW_SCROLLED or
+                TYPE_WINDOWS_CHANGED or TYPE_VIEW_TEXT_CHANGED
     }
 }

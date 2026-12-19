@@ -34,7 +34,11 @@ class ReadBudget(deadline: Long, private val maxNodes: Int = AccessibilityTreeRe
 
     fun spent(): Boolean {
         if (truncated) return true
-        if (++nodes > maxNodes || SystemClock.uptimeMillis() > deadline) truncated = true
+        val count = ++nodes
+        val d = deadline
+        if (count > maxNodes || d == Long.MIN_VALUE || ((count and 15) == 0 && SystemClock.uptimeMillis() > d)) {
+            truncated = true
+        }
         return truncated
     }
 }

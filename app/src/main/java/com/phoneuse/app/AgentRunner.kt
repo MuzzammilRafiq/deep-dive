@@ -65,6 +65,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -471,56 +473,32 @@ class AgentRunner(
                 return
             }
 
-            val backend = resolveBackend()
+            val setup = loadRunSetup(id, text, source)
+            val backend = setup.backend
             if (backend == null) {
                 finishing = true
                 st.reply = msg.notSignedIn
                 overlay.update(AgentEvent.Failed(msg.notSignedIn))
                 return
             }
-            // Memory for this message: the prompt's "기억" block, and the chips of the ones that match it.
-            val memoryOn = settings.memoryEnabled.first()
-            val policy = RunMemoryPolicy.of(memoryOn, settings.autoRemember.first(), source)
+            val cfg = setup.settings
+            val policy = setup.policy
             st.tipsOn = policy.appTips
-            val chosen = if (policy.inject) {
-                try {
-                    // A secret saved before the memory filter existed never reaches the model.
-                    MemoryRanker.top(text, memories.candidates(text).filter { com.phoneuse.memory.MemorySecrets.refusal(it.text) == null })
-                } catch (e: Exception) {
-                    Log.e(TAG, "reading memories failed", e)
-                    emptyList()
-                }
-            } else {
-                emptyList()
-            }
-            st.usedMemories = chosen.filter { it.score > 0 }.map { MemoryRef(it.memory.id, it.memory.text) }
-            val personalization = settings.personalization.first()
-            // The instructions stay the same from message to message (prompt cache); the matching memories
-            // go in a developer message just before this one.
-            // Built from settings only (not from where the message came from): a card run's instructions and
-            // tools match a typed run's, and remember is refused there instead. Toggling memory, web search
-            // or a connector failing still changes them, and costs that message its cache hit.
-            val instructions = AgentPrompt.build(personalization, policy.inject, policy.offerRemember, settings.webSearch.first())
-            val memoryNote = AgentPrompt.memoryNote(chosen, policy.inject)
-            val title = chats.conversations().first().firstOrNull { it.id == id }?.title
+            st.usedMemories = setup.chosen.filter { it.score > 0 }.map { MemoryRef(it.memory.id, it.memory.text) }
+            val personalization = cfg.personalization
+            val instructions = AgentPrompt.build(personalization, policy.inject, policy.offerRemember, cfg.webSearch)
+            val memoryNote = AgentPrompt.memoryNote(setup.chosen, policy.inject)
+            val title = setup.title
             st.runTitle = title
             st.progress = watchProgress(id, title ?: text)
             val queue = SteeringQueue()
-            // Tools of connected services; a connector that fails is skipped, never the whole run.
-            val connectorTools = try {
-                connectors?.forRun()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "connectors unavailable: ${e.javaClass.simpleName}")
-                null
-            }
+            val connectorTools = setup.connectors
             val options = ModelOptions(
                 // Routines use the light model when "루틴은 가벼운 모델로" is on.
-                if (source == Source.ROUTINE) settings.routineModel.first() else settings.model.first(),
-                settings.fastMode.first(),
-                settings.reasoningEffort.first().name.lowercase(),
-                webSearch = settings.webSearch.first(),
+                if (source == Source.ROUTINE) cfg.routineModel else cfg.model,
+                cfg.fastMode,
+                cfg.reasoningEffort.name.lowercase(),
+                webSearch = cfg.webSearch,
                 promptCacheKey = "phoneuse-conversation-$id",
                 verbosity = personalization.length.verbosity,
             )
@@ -528,7 +506,7 @@ class AgentRunner(
             // The fast helper (delegate): the provider's light model at low effort, unless the run already uses it
             // (a provider without a light model has no helper).
             val light = backend.lightModel
-            val helperModel = if (settings.helperModel.first() && light != null && options.model != light) {
+            val helperModel = if (cfg.helperModel && light != null && options.model != light) {
                 backend.client(
                     options.copy(
                         model = light, effort = "low", webSearch = false,
@@ -541,17 +519,7 @@ class AgentRunner(
             }
             // photos_look's sub-call: same sign-in and usage, but no hosted web search (an image must not start one).
             val vision = backend.client(options.copy(webSearch = false, promptCacheKey = null), http)
-            // An earlier run here read text the user did not write; the history may carry it.
-            val historyTainted = source.historyTainted(
-                source.usesHistory() && try {
-                    chats.thirdPartySeen(id)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "reading the third-party flag failed", e)
-                    true
-                },
-            )
+            val historyTainted = setup.historyTainted
             val loop = AgentLoop(
                 model,
                 ToolExecutor(
@@ -581,7 +549,7 @@ class AgentRunner(
                     routines = routineAccess(),
                     historyTainted = historyTainted,
                     confirmSend = false,
-                    screenshots = settings.screenContent.first() == ScreenContent.ALL,
+                    screenshots = cfg.screenContent == ScreenContent.ALL,
                     fixedSend = routine?.fixedSend,
                     appContext = context,
                     inlineRisk = false,
@@ -686,6 +654,65 @@ class AgentRunner(
     }
 
     // Outside runBody, whose size is at the limit (see RunMessages).
+
+    private class RunSetup(
+        val backend: ModelBackend?,
+        val settings: RunSettings,
+        val policy: RunMemoryPolicy,
+        val chosen: List<MemoryRanker.Scored>,
+        val title: String?,
+        val connectors: com.phoneuse.agent.ConnectorTools?,
+        val historyTainted: Boolean,
+    )
+
+    /** Loads backend auth, settings, memories, connectors, title and taint concurrently before step 1. */
+    private suspend fun loadRunSetup(id: Long, text: String, source: Source): RunSetup = coroutineScope {
+        val cfgDeferred = async(Dispatchers.IO) { settings.readRunSettings() }
+        val backendDeferred = async(Dispatchers.IO) { resolveBackend() }
+        val titleDeferred = async(Dispatchers.IO) { chats.conversations().first().firstOrNull { it.id == id }?.title }
+        val connectorsDeferred = async(Dispatchers.IO) {
+            try {
+                connectors?.forRun()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "connectors unavailable: ${e.javaClass.simpleName}")
+                null
+            }
+        }
+        val taintedDeferred = async(Dispatchers.IO) {
+            source.historyTainted(
+                source.usesHistory() && try {
+                    chats.thirdPartySeen(id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "reading the third-party flag failed", e)
+                    true
+                },
+            )
+        }
+        val cfg = cfgDeferred.await()
+        val policy = RunMemoryPolicy.of(cfg.memoryEnabled, cfg.autoRemember, source)
+        val chosenDeferred = async(Dispatchers.IO) {
+            if (!policy.inject) emptyList()
+            else try {
+                MemoryRanker.top(text, memories.candidates(text).filter { com.phoneuse.memory.MemorySecrets.refusal(it.text) == null })
+            } catch (e: Exception) {
+                Log.e(TAG, "reading memories failed", e)
+                emptyList()
+            }
+        }
+        RunSetup(
+            backend = backendDeferred.await(),
+            settings = cfg,
+            policy = policy,
+            chosen = chosenDeferred.await(),
+            title = titleDeferred.await(),
+            connectors = connectorsDeferred.await(),
+            historyTainted = taintedDeferred.await(),
+        )
+    }
 
     /**
      * Whether the model gets the current screen with the message. A Live task does when another app is in front

@@ -153,7 +153,6 @@ object AppGraph {
             log = { Log.w("Connectors", it) },
         )
         runner = AgentRunner(app, settings, http, chats, uiVisible, usage, memories, memories, SqliteConversationSearch(app), connectors, routes = memories)
-        MediaMute(AndroidMediaSound(app)).giveBack()
         live = GeminiLiveController(
             context = app,
             settings = settings,
@@ -163,6 +162,14 @@ object AppGraph {
             audioFactory = { LiveAudioEngine(app) },
             foregroundHost = AndroidLiveForegroundHost(app),
         )
+        // Offload non-UI-critical subsystem initialization from Application.onCreate() so first frame is immediate.
+        scope.launch {
+            try { MediaMute(AndroidMediaSound(app)).giveBack() } catch (e: Exception) { Log.w("AppGraph", "media mute restore failed", e) }
+            try { com.phoneuse.routine.RoutineSystem.get(app) } catch (e: Exception) { Log.w("AppGraph", "routine init failed", e) }
+            try { com.phoneuse.widget.WidgetSync.start(app) } catch (e: Exception) { Log.w("AppGraph", "widget sync failed", e) }
+            try { com.phoneuse.proactive.ProactiveSystem.get(app) } catch (e: Exception) { Log.w("AppGraph", "proactive init failed", e) }
+            try { com.phoneuse.understand.UnderstandScheduler.ensureSweep(app) } catch (e: Exception) { Log.w("AppGraph", "understand sweep failed", e) }
+        }
         // A run the previous process died in left its question unanswered: say so in that conversation.
         val startedAt = System.currentTimeMillis()
         scope.launch {
@@ -180,12 +187,6 @@ object AppGraph {
                 Log.w("AppGraph", "marking interrupted runs failed", e)
             }
         }
-        // Routines: alarms, geofences and deferred runs; needs the runner.
-        com.phoneuse.routine.RoutineSystem.get(app)
-        // Home-screen widgets follow the runner, routines, tiles and memories from here.
-        com.phoneuse.widget.WidgetSync.start(app)
-        // "알아서 챙기기": the 15-minute check starts here (and again after a reboot, which starts the process).
-        com.phoneuse.proactive.ProactiveSystem.get(app)
         // Settings "대화 기록 보관": prune now and then once a day while the process lives, and again on a change.
         scope.launch {
             settings.retentionDays.catch { emit(0) }.distinctUntilChanged().collectLatest { days ->

@@ -44,6 +44,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
@@ -82,6 +83,10 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
 
     @Volatile
     private var shown = false
+
+    @Volatile
+    private var standby = false
+    val inStandby: Boolean get() = standby
     private var blocking = true
     private var inputFocusable = false
     private var handoffId: Long? = null
@@ -97,6 +102,8 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
     private var passDepth = 0
     private var dockHideDepth = 0
     private var captureDepth = 0
+    private var passCommitted = false
+    private var captureCommitted = false
 
     /** While the voice sheet is up for the dock's 🎤: the dock hides and touches pass to it. */
     private var voiceRequest: Int? = null
@@ -120,8 +127,30 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
      * between connections); then nothing stays added and a later show() tries again.
      */
     fun show(conversationId: Long? = null) = onMain {
-        if (shown || isClosed) return@onMain
+        if (isClosed) return@onMain
+        if (shown && standby) {
+            if (blocker?.isAttachedToWindow == true && border?.isAttachedToWindow == true) {
+                standby = false
+                closing = false
+                shownFor = conversationId
+                owner.resume()
+                if (!AppGraph.live.state.value.active && dock == null) {
+                    try {
+                        addDock(conversationId)
+                    } catch (e: RuntimeException) {
+                        hide()
+                        throw e
+                    }
+                }
+                AppLog.d(LOG) { "waking the overlay from standby for conversation $conversationId" }
+                applyState()
+                return@onMain
+            }
+            hide()
+        }
+        if (shown) return@onMain
         shown = true
+        standby = false
         closing = false
         shownFor = conversationId
         owner.resume()
@@ -132,6 +161,26 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
             hide()
             throw e
         }
+    }
+
+    /**
+     * Keeps the touch-blocker and border windows attached in an invisible, pass-through state during a Live call
+     * so the next voice command wakes in ~1 ms instead of tearing down and re-inflating Compose windows (~140 ms).
+     * Falls back to full [hide] if a dock is attached or Live is no longer active.
+     */
+    fun standby() = onMain {
+        if (!shown) return@onMain
+        if (dock != null || !AppGraph.live.state.value.active) {
+            hide()
+            return@onMain
+        }
+        if (standby) return@onMain
+        AppLog.d(LOG) { "putting the overlay in standby" }
+        standby = true
+        blocking = false
+        touches.value = emptyList()
+        applyState()
+        owner.pause()
     }
 
     private fun addWindows(conversationId: Long?) {
@@ -215,6 +264,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
                     if (shown && !closing && state.value.card !is DockCard.HandOff && handoffId == null) {
                         dockAtTop = !dockAtTop
                         dp.gravity = dockGravity
+                        dock?.let { update(it, dp) }
                         applyState()
                     }
                 },
@@ -233,6 +283,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         if (!shown) return@onMain
         AppLog.d(LOG) { "hiding the overlay" }
         shown = false
+        standby = false
         displayManager.unregisterDisplayListener(displayListener)
         for (v in listOfNotNull(dock, border, blocker)) runCatching { wm.removeView(v) }
         dock = null
@@ -309,7 +360,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         var entered = false
         try {
             // Not cancellable: the increment and the finally below must stay balanced.
-            withContext(NonCancellableMain) {
+            val waitViews = withContext(NonCancellableMain) {
                 dropInputFocus()
                 hidesDock = starts.any { (x, y) -> contains(dock, x, y) }
                 // The bubble can move, expand, or attach between hit testing and dispatch.
@@ -317,15 +368,27 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
                 passDepth++
                 if (hidesDock) dockHideDepth++
                 entered = true
-                applyState()
+                val changed = applyState()
+                if (changed.isNotEmpty()) {
+                    passCommitted = false
+                    changed
+                } else if (!passCommitted) {
+                    listOfNotNull(blocker.takeUnless { standby }, dock.takeIf { hidesDock }, service.liveBubble?.view)
+                } else {
+                    emptyList()
+                }
             }
-            if (entered) awaitBlockerApplied(alsoDock = hidesDock)
+            if (entered && waitViews.isNotEmpty()) {
+                awaitBlockerApplied(waitViews)
+                withContext(NonCancellableMain) { if (passDepth > 0) passCommitted = true }
+            }
             return block()
         } finally {
             if (entered) {
                 withContext(NonCancellableMain) {
                     passDepth = (passDepth - 1).coerceAtLeast(0)
                     if (hidesDock) dockHideDepth = (dockHideDepth - 1).coerceAtLeast(0)
+                    if (passDepth == 0) passCommitted = false
                     applyState()
                 }
             }
@@ -335,22 +398,34 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
     override suspend fun <T> hiddenForCapture(block: suspend () -> T): T {
         var entered = false
         try {
-            val views = withContext(NonCancellableMain) {
+            val waitViews = withContext(NonCancellableMain) {
                 captureDepth++
                 entered = true
-                applyState()
-                listOfNotNull(dock, border, service.liveBubble?.view)
+                val changed = applyState()
+                // Only wait for visible layers (dock, border, live bubble) that actually changed or haven't committed yet.
+                val visibleLayers = listOfNotNull(dock, border.takeUnless { standby }, service.liveBubble?.view)
+                val visibleChanged = changed.filter { it in visibleLayers }
+                if (visibleChanged.isNotEmpty()) {
+                    captureCommitted = false
+                    visibleChanged
+                } else if (!captureCommitted) {
+                    visibleLayers
+                } else {
+                    emptyList()
+                }
             }
             // Live can capture the screen without ever opening the agent dock.
-            if (views.isNotEmpty()) {
-                awaitFramesCommitted(views)
-                delay(APPLY_DELAY_MS)
+            if (waitViews.isNotEmpty()) {
+                awaitFramesCommitted(waitViews)
+                delay(frameDelayMs())
+                withContext(NonCancellableMain) { if (captureDepth > 0) captureCommitted = true }
             }
             return block()
         } finally {
             if (entered) {
                 withContext(NonCancellableMain) {
                     captureDepth = (captureDepth - 1).coerceAtLeast(0)
+                    if (captureDepth == 0) captureCommitted = false
                     applyState()
                 }
             }
@@ -358,15 +433,19 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
     }
 
     /**
-     * Waits until the blocker's new flags reached the screen: its next frame is committed (the window was relaid
-     * out with them), then one more frame for input to follow. A fixed delay was not enough on a busy phone:
-     * the gesture landed on the blocker and was lost while it reported success.
+     * Waits until the changed overlay windows' new flags reached the screen: their next frame is committed
+     * (the window was relaid out with them), then one display frame for input to follow.
      */
-    private suspend fun awaitBlockerApplied(alsoDock: Boolean) {
-        // A tap under the dock (a bottom bar's Delete, a camera shutter) also waits for the dock to stop taking
-        // touches; waiting for the blocker alone let the gesture land on the dock and vanish while reporting OK.
-        awaitFramesCommitted(listOfNotNull(blocker, dock.takeIf { alsoDock }, service.liveBubble?.view))
-        delay(APPLY_DELAY_MS)
+    private suspend fun awaitBlockerApplied(views: List<View>) {
+        awaitFramesCommitted(views)
+        delay(frameDelayMs())
+    }
+
+    /** One display frame in ms (e.g. ~9 ms on a 120 Hz screen, ~17 ms on 60 Hz), for input/compositor latch. */
+    private fun frameDelayMs(): Long {
+        val hz = runCatching { displayManager.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.refreshRate }.getOrNull() ?: 60f
+        if (hz < 30f || hz > 240f) return DEFAULT_FRAME_DELAY_MS
+        return ceil(1000.0 / hz).toLong().coerceIn(MIN_FRAME_DELAY_MS, MAX_FRAME_DELAY_MS)
     }
 
     /** Waits (at most [APPLIED_TIMEOUT_MS]) until each of [views] committed its next frame. */
@@ -399,7 +478,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
 
     override fun showTouch(x: Int, y: Int, x2: Int?, y2: Int?, long: Boolean) {
         onMain {
-            if (!shown) return@onMain
+            if (!shown || standby) return@onMain
             val mark = TouchMark(++touchIds, x, y, x2, y2, long)
             touches.value = touches.value + mark
             main.postDelayed({ touches.value = touches.value - mark }, TOUCH_MARK_MS + if (long) 300 else 0)
@@ -409,7 +488,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
     override suspend fun releaseInputFocus() {
         if (!shown) return
         val changed = withContext(NonCancellableMain) { dropInputFocus() }
-        if (changed) delay(APPLY_DELAY_MS)
+        if (changed) delay(frameDelayMs())
     }
 
     /** Main thread. Makes the dock non-focusable again and clears its text-field focus. True if it was focusable. */
@@ -458,6 +537,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
             service.refreshIgnoredWindows()
             positionHandoff()
         }
+        dock?.let { update(it, params) }
         applyState()
     }
 
@@ -533,7 +613,11 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
      * and with the call's bubble gone nothing else on screen can stop it while touches are blocked.
      */
     fun refreshLiveState() = onMain {
-        if (shown && !closing && !isClosed && dock == null && !AppGraph.live.state.value.active) {
+        if (standby && !AppGraph.live.state.value.active) {
+            hide()
+            return@onMain
+        }
+        if (shown && !standby && !closing && !isClosed && dock == null && !AppGraph.live.state.value.active) {
             try {
                 addDock(shownFor)
             } catch (e: RuntimeException) {
@@ -543,31 +627,58 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         applyState()
     }
 
-    /** Recomputes flags and visibility of all windows from the current counters. Main thread only. */
-    private fun applyState() {
-        if (isClosed) return
+    /**
+     * Recomputes flags and visibility of all windows from the current counters, skipping WindowManager updates
+     * for windows whose flags/alpha did not change. Returns the views that actually mutated. Main thread only.
+     */
+    private fun applyState(): List<View> {
+        if (isClosed) return emptyList()
+        val changed = ArrayList<View>(4)
         val liveActive = AppGraph.live.state.value.active
-        service.liveBubble?.setHiddenForCapture(captureDepth > 0)
-        service.liveBubble?.setPassThrough(passDepth > 0 || captureDepth > 0)
-        if (!shown) return
+        val bubble = service.liveBubble
+        if (bubble != null) {
+            val hidChanged = bubble.setHiddenForCaptureNow(captureDepth > 0)
+            // Screenshots only need alpha = 0f; avoid WindowManager relayout + TYPE_WINDOWS_CHANGED during capture.
+            val passChanged = bubble.setPassThrough(passDepth > 0)
+            if (hidChanged || passChanged) bubble.view?.let { changed.add(it) }
+        }
+        if (!shown) return changed
         blocker?.let { v ->
             val p = blockerParams ?: return@let
-            val touchable = blocking && passDepth == 0 && !listening
-            p.flags = withFlag(p.flags, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, !touchable)
-            update(v, p)
+            val touchable = !standby && blocking && passDepth == 0 && !listening
+            val nextFlags = withFlag(p.flags, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, !touchable)
+            if (nextFlags != p.flags) {
+                p.flags = nextFlags
+                update(v, p)
+                changed.add(v)
+            }
         }
         // Hidden for a capture by alpha, not visibility: the view keeps drawing (an empty frame), so the frame
         // commit that awaitFramesCommitted waits for comes promptly.
-        border?.alpha = if (captureDepth > 0) 0f else 1f
+        border?.let { v ->
+            val nextAlpha = if (captureDepth > 0 || standby) 0f else 1f
+            if (v.alpha != nextAlpha) {
+                v.alpha = nextAlpha
+                changed.add(v)
+            }
+        }
         dock?.let { v ->
             val p = dockParams ?: return@let
-            p.flags = withFlag(p.flags, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, !inputFocusable)
-            val dockHidden = captureDepth > 0 || dockHideDepth > 0 || listening || liveActive
-            p.flags = withFlag(p.flags, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, dockHidden)
-            // Hidden by alpha, not visibility, like the border: it keeps drawing, so its frame commit comes promptly.
-            v.alpha = if (dockHidden) 0f else 1f
-            update(v, p)
+            var nextFlags = withFlag(p.flags, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, !inputFocusable)
+            val dockUntouchable = dockHideDepth > 0 || listening || liveActive
+            val dockInvisible = captureDepth > 0 || dockUntouchable
+            nextFlags = withFlag(nextFlags, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, dockUntouchable)
+            val nextAlpha = if (dockInvisible) 0f else 1f
+            val flagsChanged = nextFlags != p.flags
+            val alphaChanged = v.alpha != nextAlpha
+            if (alphaChanged) v.alpha = nextAlpha
+            if (flagsChanged) {
+                p.flags = nextFlags
+                update(v, p)
+            }
+            if (flagsChanged || alphaChanged) changed.add(v)
         }
+        return changed
     }
 
     private fun update(v: View, p: WindowManager.LayoutParams) {
@@ -626,7 +737,9 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         /** A run never holds the screen on longer than this, even if the overlay is never hidden. */
         const val TAG = "PhoneUse"
         const val LOG = "overlay"
-        const val APPLY_DELAY_MS = 32L
+        const val MIN_FRAME_DELAY_MS = 8L
+        const val DEFAULT_FRAME_DELAY_MS = 17L
+        const val MAX_FRAME_DELAY_MS = 20L
         /** The longest a gesture waits for the blocker to stop taking touches (a frame that never comes). */
         const val APPLIED_TIMEOUT_MS = 400L
         /** How long a touch mark stays on screen. */

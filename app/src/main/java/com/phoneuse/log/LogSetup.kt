@@ -68,7 +68,7 @@ object LogSetup {
         AppLog.install(next)
         AppLog.section("app") { "$why (pid ${Process.myPid()})\n${phoneState(app)}" }
         hook(app)
-        logPastExits(app)
+        kotlin.concurrent.thread(name = "vd-past-exits", isDaemon = true) { logPastExits(app) }
     }
 
     private fun close() = synchronized(lock) {

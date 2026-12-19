@@ -384,4 +384,95 @@ class IdleWaiterTest {
         assertTrue("returned at $currentTime", currentTime in 1500..1800)
         t.cancel()
     }
+
+    @Test fun eventsDuringActionWindowSettleImmediatelyWithSince() = runTest {
+        val w = waiter()
+        val actionStart = currentTime
+        delay(5)
+        w.onEvent()
+        delay(5)
+        val result = w.settle(policy, waitForChange = true, baseline = old.hash, since = actionStart) { new }
+        assertTrue(result.toString(), result == Settled.QUIET || result == Settled.STABLE)
+        assertTrue("returned at $currentTime (expected <= 200, not firstEventMs=600)", currentTime <= 200)
+    }
+
+    @Test fun alreadyQuietPlainReadSettlesImmediatelyWithSince() = runTest {
+        val w = waiter()
+        w.onEvent()
+        delay(500)
+        var sampled = 0
+        val before = currentTime
+        val result = w.settle(policy, waitForChange = false, since = w.lastEventAt) {
+            sampled++
+            new
+        }
+        assertEquals(Settled.QUIET, result)
+        assertEquals(1, sampled)
+        assertEquals("already quiet screen should not sleep", before, currentTime)
+    }
+
+    @Test fun textChangedEventCountsAsChangeForSettle() = runTest {
+        val w = waiter()
+        launch {
+            delay(20)
+            w.onEvent("com.app", IdleWaiter.TYPE_VIEW_TEXT_CHANGED)
+        }
+        val result = w.settle(policy, waitForChange = true, baseline = old.hash) { new }
+        assertTrue(result.toString(), result == Settled.QUIET || result == Settled.STABLE)
+        assertTrue("returned at $currentTime", currentTime <= 200)
+    }
+
+    @Test fun anyEventRevisionTracksClicksAndAnimationsAndOwnWindowChange() = runTest {
+        val w = waiter()
+        val startRev = w.anyEventRevision
+        w.onEvent("com.app", IdleWaiter.TYPE_VIEW_CLICKED)
+        assertEquals(startRev + 1, w.anyEventRevision)
+        w.onEvent("com.app", IdleWaiter.TYPE_WINDOW_CONTENT_CHANGED, 1, "android.view.TextureView")
+        assertEquals(startRev + 2, w.anyEventRevision)
+        w.ownWindowsChanged()
+        assertTrue(w.isOwnWindowChange())
+        w.onEvent(null, IdleWaiter.TYPE_WINDOWS_CHANGED)
+        assertEquals(startRev + 2, w.anyEventRevision)
+        delay(IdleWaiter.OWN_CHANGE_MS + 1)
+        assertTrue(!w.isOwnWindowChange())
+    }
+
+    @Test fun lastWindowEventAtTracksOnlyWindowTransitions() = runTest {
+        val w = waiter()
+        assertEquals(Long.MIN_VALUE, w.lastWindowEventAt)
+        delay(10)
+        w.onEvent("com.app", IdleWaiter.TYPE_WINDOW_CONTENT_CHANGED, 1, "TextView")
+        w.onEvent("com.app", IdleWaiter.TYPE_VIEW_SCROLLED, 1, "RecyclerView")
+        assertEquals(Long.MIN_VALUE, w.lastWindowEventAt)
+        delay(20)
+        w.onEvent("com.app", IdleWaiter.TYPE_WINDOW_STATE_CHANGED, 1, "Activity")
+        assertEquals(30L, w.lastWindowEventAt)
+    }
+
+    @Test fun smoothedSampleCostPreventsOverrunningTightQuickSettleCap() = runTest {
+        val w = waiter()
+        val quick = SettlePolicy(firstEventMs = 90, quietMs = 60, capMs = 200, stableGapMs = 45, animatedCapMs = 150)
+        // First settle learns that tree reads on this app cost ~120 ms (changing() fires every 50 ms < quietMs=60).
+        val t1 = changing(w)
+        assertEquals(Settled.CAP, w.settle(quick, waitForChange = true) { delay(120); ScreenSample(currentTime.toInt(), busy = false) })
+        t1.cancel()
+
+        // Second settle: an event arrives late (130 ms into a 200 ms cap); the waiter must not start a 120 ms read
+        // that would overrun capMs to 250 ms.
+        delay(500)
+        val start = currentTime
+        launch {
+            delay(130)
+            w.onEvent("com.app", IdleWaiter.TYPE_WINDOW_CONTENT_CHANGED, 1, "LateView")
+        }
+        var lateSamples = 0
+        val res = w.settle(SettlePolicy(firstEventMs = 150, quietMs = 45, capMs = 200, stableGapMs = 45, animatedCapMs = 150), waitForChange = true) {
+            lateSamples++
+            delay(120)
+            new
+        }
+        assertEquals(Settled.CAP, res)
+        assertEquals("late event within half-cap of deadline should not start an overrunning sample", 0, lateSamples)
+        assertTrue("returned at ${currentTime - start} ms", currentTime - start <= 210)
+    }
 }

@@ -65,6 +65,20 @@ data class QuietHours(val on: Boolean = true, val startMin: Int = 23 * 60, val e
 
 val MODEL_PRESETS = listOf("gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "gpt-5.6-terra")
 
+/** Snapshot of all preferences needed to start a run, read in a single DataStore pass. */
+internal data class RunSettings(
+    val memoryEnabled: Boolean,
+    val autoRemember: Boolean,
+    val personalization: Personalization,
+    val webSearch: Boolean,
+    val model: String,
+    val routineModel: String,
+    val fastMode: Boolean,
+    val reasoningEffort: ReasoningEffort,
+    val helperModel: Boolean,
+    val screenContent: ScreenContent,
+)
+
 class SettingsStore internal constructor(
     private val store: DataStore<Preferences>,
     private val secrets: SecretBox,
@@ -116,6 +130,29 @@ class SettingsStore internal constructor(
     /** The model a routine run should use. */
     val routineModel: Flow<String> = store.data.map { prefs ->
         ModelProviders.routineModel(prefs, modeOf(prefs), light = prefs[ROUTINE_LIGHT] == true)
+    }
+
+    /** Reads all preferences needed for an agent run in a single DataStore snapshot. */
+    internal suspend fun readRunSettings(): RunSettings {
+        val prefs = store.data.first()
+        val mode = modeOf(prefs)
+        return RunSettings(
+            memoryEnabled = prefs[MEMORY_ON] ?: true,
+            autoRemember = prefs[AUTO_REMEMBER] ?: true,
+            personalization = Personalization(
+                callName = prefs[CALL_NAME] ?: "",
+                polite = prefs[POLITE] ?: true,
+                length = prefs[ANSWER_LENGTH]?.let { s -> AnswerLength.entries.firstOrNull { it.name == s } } ?: AnswerLength.NORMAL,
+                about = prefs[ABOUT_ME] ?: "",
+            ),
+            webSearch = prefs[WEB_SEARCH] ?: true,
+            model = ModelProviders.chosenModel(prefs, mode),
+            routineModel = ModelProviders.routineModel(prefs, mode, light = prefs[ROUTINE_LIGHT] == true),
+            fastMode = prefs[FAST_MODE] ?: DEFAULT_FAST_MODE,
+            reasoningEffort = prefs[REASONING]?.let { s -> ReasoningEffort.entries.firstOrNull { it.name == s } } ?: ReasoningEffort.MEDIUM,
+            helperModel = prefs[HELPER] ?: true,
+            screenContent = enumOf(prefs[SCREEN_CONTENT], ScreenContent.ALL),
+        )
     }
 
     /** The API key of [mode]; empty when none is saved or it takes none. */

@@ -27,10 +27,17 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
         density: Float = ScreenSnapshot.DEFAULT_DENSITY,
         deadline: Long = Long.MAX_VALUE,
         maxNodes: Int = MAX_NODES,
-    ): ScreenSnapshot = snapshot(displayWidth, displayHeight, density, ReadBudget(deadline, maxNodes))
+        includeSystemWindows: Boolean = true,
+    ): ScreenSnapshot = snapshot(displayWidth, displayHeight, density, ReadBudget(deadline, maxNodes), includeSystemWindows)
 
     /** As above, with a [budget] that another thread may extend or stop while the read runs. */
-    fun snapshot(displayWidth: Int, displayHeight: Int, density: Float, budget: ReadBudget): ScreenSnapshot {
+    fun snapshot(
+        displayWidth: Int,
+        displayHeight: Int,
+        density: Float,
+        budget: ReadBudget,
+        includeSystemWindows: Boolean = true,
+    ): ScreenSnapshot {
         // Exclude accessibility overlays before both traversal and occlusion, including during Live startup.
         val windows = service.windows.filterNot { it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }
         // What each window covers, for the windows below it.
@@ -43,12 +50,17 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
         var ownApp = false
         var activeIsSystem = false
         var keyboard = false
+        val rect = Rect()
+        val path = ArrayList<Int>(16)
         for (w in windows) {
             // The keyboard only matters as a flag; its keys would shift every element index.
             if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
                 keyboard = true
                 continue
             }
+            // When system bars are omitted (Live Direct), skip inactive system windows (status/nav bar) to avoid
+            // cross-process SystemUI Binder IPC while keeping their occlusion rects in [covers].
+            if (!includeSystemWindows && w.type != AccessibilityWindowInfo.TYPE_APPLICATION && !w.isActive) continue
             val root = w.root ?: continue
             val pkg = root.packageName?.toString()
             val isApp = w.type == AccessibilityWindowInfo.TYPE_APPLICATION
@@ -62,7 +74,8 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
             }
             if (isApp && firstAppPackage == null) firstAppPackage = pkg
             val above = covers.filter { it.first > w.layer }.flatMap { it.second }
-            val node = convert(root, w.id, emptyList(), above, displayWidth, displayHeight, budget)
+            path.clear()
+            val node = convert(root, w.id, path, above, displayWidth, displayHeight, budget, rect, focusNode = false)
             // App windows first (keeping their order), then system windows such as the status bar.
             if (isApp) {
                 appRoots.add(node)
@@ -81,7 +94,7 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
                 focus.packageName?.toString() == packageName && appRoots.any { it.windowId == window.id }
             ) {
                 val above = covers.filter { it.first > window.layer }.flatMap { it.second }
-                appRoots.add(convert(focus, window.id, FOCUS_PATH, above, displayWidth, displayHeight, budget))
+                appRoots.add(convert(focus, window.id, path, above, displayWidth, displayHeight, budget, rect, focusNode = true))
             }
         }
         return ScreenSnapshot(
@@ -130,44 +143,59 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
     private fun convert(
         n: AccessibilityNodeInfo,
         windowId: Int,
-        path: List<Int>,
+        pathStack: ArrayList<Int>,
         above: List<Bounds>,
         width: Int,
         height: Int,
         budget: ReadBudget,
+        r: Rect,
+        focusNode: Boolean,
     ): UiNode {
-        val r = Rect()
         n.getBoundsInScreen(r)
         val bounds = Bounds(r.left, r.top, r.right, r.bottom)
         val visibleToUser = n.isVisibleToUser
         val offScreen = !bounds.isEmpty &&
             (bounds.right <= 0 || bounds.bottom <= 0 || bounds.left >= width || bounds.top >= height)
-        val children = ArrayList<UiNode>()
-        // A hidden view off the screen (a pre-laid-out page, an off-screen pager tab) shows nothing below it.
-        if (path != FOCUS_PATH && !(offScreen && !visibleToUser) && !budget.spent()) {
-            for (i in 0 until n.childCount) {
+        val nodePath: List<Int> = when {
+            focusNode -> FOCUS_PATH
+            pathStack.isEmpty() -> emptyList()
+            else -> ArrayList(pathStack)
+        }
+        val childCount = if (!focusNode && !(offScreen && !visibleToUser) && !budget.spent()) n.childCount else 0
+        val children: List<UiNode> = if (childCount <= 0) {
+            emptyList()
+        } else {
+            val list = ArrayList<UiNode>(childCount)
+            for (i in 0 until childCount) {
                 if (budget.truncated) break
                 val c = n.getChild(i) ?: continue
-                children.add(convert(c, windowId, path + i, above, width, height, budget))
+                pathStack.add(i)
+                list.add(convert(c, windowId, pathStack, above, width, height, budget, r, focusNode = false))
+                pathStack.removeAt(pathStack.lastIndex)
             }
+            list
         }
+        val onScreen = visibleToUser && !offScreen
         var uncovered: Bounds? = null
         var covered = false
-        if (above.isNotEmpty() && !bounds.isEmpty) {
+        if (onScreen && above.isNotEmpty() && !bounds.isEmpty) {
             val shown = bounds.clippedTo(width, height)
             val part = Occlusion.visiblePart(shown, above)
             if (part == null) covered = true else if (part != shown) uncovered = part
         }
         // Lists offer forward / down only while there is more to see, so these say whether the list goes on.
-        val acts = if (n.isScrollable) n.actionList else emptyList()
-        val down = AccessibilityAction.ACTION_SCROLL_DOWN in acts
-        val up = AccessibilityAction.ACTION_SCROLL_UP in acts
-        val right = AccessibilityAction.ACTION_SCROLL_RIGHT in acts
-        val left = AccessibilityAction.ACTION_SCROLL_LEFT in acts
+        val scrollable = n.isScrollable
+        val acts = if (onScreen && scrollable) n.actionList else emptyList()
+        val down = acts.isNotEmpty() && AccessibilityAction.ACTION_SCROLL_DOWN in acts
+        val up = acts.isNotEmpty() && AccessibilityAction.ACTION_SCROLL_UP in acts
+        val right = acts.isNotEmpty() && AccessibilityAction.ACTION_SCROLL_RIGHT in acts
+        val left = acts.isNotEmpty() && AccessibilityAction.ACTION_SCROLL_LEFT in acts
+        val cls = n.className?.toString()
+        val checkRange = onScreen && cls != null && (cls.endsWith("ProgressBar") || cls.endsWith("ProgressIndicator"))
         return UiNode(
             windowId = windowId,
-            path = path,
-            className = n.className?.toString(),
+            path = nodePath,
+            className = cls,
             text = n.text?.toString(),
             contentDescription = n.contentDescription?.toString(),
             hint = n.hintText?.toString(),
@@ -176,18 +204,18 @@ class AccessibilityTreeReader(private val service: PhoneUseAccessibilityService)
             clickable = n.isClickable,
             longClickable = n.isLongClickable,
             editable = n.isEditable,
-            scrollable = n.isScrollable,
+            scrollable = scrollable,
             checkable = n.isCheckable,
             checked = n.isChecked,
             enabled = n.isEnabled,
             focused = n.isFocused,
             selected = n.isSelected,
             password = n.isPassword,
-            moreAfter = down || right || AccessibilityAction.ACTION_SCROLL_FORWARD in acts,
-            moreBefore = up || left || AccessibilityAction.ACTION_SCROLL_BACKWARD in acts,
+            moreAfter = down || right || (acts.isNotEmpty() && AccessibilityAction.ACTION_SCROLL_FORWARD in acts),
+            moreBefore = up || left || (acts.isNotEmpty() && AccessibilityAction.ACTION_SCROLL_BACKWARD in acts),
             horizontal = (left || right) && !(up || down),
             visibleToUser = visibleToUser,
-            hasRange = n.rangeInfo != null,
+            hasRange = checkRange && n.rangeInfo != null,
             uncovered = uncovered,
             covered = covered,
             children = children,

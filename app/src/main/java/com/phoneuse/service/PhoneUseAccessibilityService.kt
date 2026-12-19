@@ -41,6 +41,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
 
     val idleWaiter = IdleWaiter { SystemClock.uptimeMillis() }
     private var debugReceiver: BroadcastReceiver? = null
+    private var packageReceiver: BroadcastReceiver? = null
     private val probes by lazy { DebugProbes(this) }
 
     /** Routine device triggers live here: this service stays alive, so its receivers keep arriving. */
@@ -65,6 +66,8 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         debugReceiver?.let { runCatching { unregisterReceiver(it) } }
         debugReceiver = null
         if (BuildConfig.DEBUG) registerDebugReceiver()
+        registerPackageReceiver()
+        controller.prewarmInstalledApps()
         routineWatcher?.stop()
         routineWatcher = RoutineDeviceWatcher(this).also { it.start() }
         refreshIgnoredWindows()
@@ -117,7 +120,9 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         val e = event ?: return
         val type = e.eventType
         logEvent(e)
-        if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED || type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED && !(e.packageName == null && idleWaiter.isOwnWindowChange()))
+        ) {
             refreshIgnoredWindows()
         }
         // IdleWaiter keeps only the event types that mean the app's screen changed.
@@ -247,12 +252,37 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         controller.overlay = null
         debugReceiver?.let { runCatching { unregisterReceiver(it) } }
         debugReceiver = null
+        packageReceiver?.let { runCatching { unregisterReceiver(it) } }
+        packageReceiver = null
+        controller.invalidateInstalledApps()
         routineWatcher?.stop()
         routineWatcher = null
         // A service switched off and on quickly: the old instance may only now unbind, after the new one connected.
         if (instance === this) {
             instance = null
             _connected.value = false
+        }
+    }
+
+    private fun registerPackageReceiver() {
+        packageReceiver?.let { runCatching { unregisterReceiver(it) } }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                controller.invalidateInstalledApps()
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+        }
+        try {
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            packageReceiver = receiver
+        } catch (e: Exception) {
+            Log.w(TAG, "package receiver not registered: ${e.javaClass.simpleName}")
         }
     }
 

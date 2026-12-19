@@ -385,14 +385,14 @@ internal class LiveDirectExecutor(
 
     /** Gives the screen back after a pause, so that a chat during the call does not leave touches blocked. */
     fun releaseIfIdle() {
-        if (overlay.active && !busy && System.currentTimeMillis() - lastUsedAt > IDLE_RELEASE_MS) releasePhone()
+        if (overlay.active && !busy && System.currentTimeMillis() - lastUsedAt > IDLE_RELEASE_MS) standbyPhone()
     }
 
     /** Gemini has answered and asks for nothing more: the phone is the user's again at once, not after the pause. */
     fun handBack() {
         if (!overlay.active || busy) return
         AppLog.d("live") { "Gemini is done; the user gets the phone back" }
-        releasePhone()
+        standbyPhone()
     }
 
     fun close() {
@@ -403,6 +403,12 @@ internal class LiveDirectExecutor(
         held?.cancel()
         releasePhone()
         onActivity(null)
+    }
+
+    private fun standbyPhone() {
+        refresh?.cancel()
+        overlay.standby()
+        awake.release()
     }
 
     private fun releasePhone() {
@@ -566,12 +572,13 @@ internal suspend fun executeDirect(
         else stopped("the list was renumbered while you chose")
     }
     if (point == null || spots.restless(seen)) return executor.execute(call, seen)
-    val look = executor.observe()
-    val fresh = look.screen
+    val check = executor.checkVisualNow()
+    val fresh = check.screen
     return when {
-        fresh == null || fresh.captureBlocked || !sameDisplay(seen, fresh) -> stopped("the screen changed", look)
+        fresh == null || fresh.captureBlocked -> stopped("the screen changed", check)
+        !sameDisplay(seen, fresh) -> stopped("the screen changed")
         !pictureChanged(seen, fresh, point) || spots.movesAgain(fresh) -> executor.execute(call, seen)
-        else -> stopped("the picture changed at that point", look)
+        else -> stopped("the picture changed at that point")
     }
 }
 
@@ -683,9 +690,9 @@ private fun mayTell(before: CompressedScreen, live: CompressedScreen, toldSmall:
 private fun picturesOnly(screen: CompressedScreen): Boolean = screen.elements.values.none { it.isActionable }
 
 internal suspend fun watchDirectScreen(afterScroll: Boolean = false, check: suspend () -> Unit) {
-    withTimeoutOrNull(3500L) {
-        // Leave room for another scroll before competing for Android’s screenshot quota.
-        for (pause in listOf(if (afterScroll) 900L else 550L, 800L, 1000L)) {
+    withTimeoutOrNull(3000L) {
+        // Leave room for another scroll before competing for Android's screenshot quota.
+        for (pause in listOf(if (afterScroll) 400L else 300L, 600L, 900L)) {
             delay(pause)
             check()
         }

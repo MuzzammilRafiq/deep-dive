@@ -556,7 +556,10 @@ class GeminiLiveController(
     private fun onMic(c: Call, pcm: ByteArray, level: Float) {
         val open = c.greeted && !_state.value.muted
         if (open) c.transport?.takeIf { it.isOpen }?.sendAudioPcm16(pcm)
-        _state.update { if (call === c) it.copy(micLevel = if (open && !it.muted) level else 0f) else it }
+        val shown = if (open && !_state.value.muted) level else 0f
+        if (call === c && kotlin.math.abs(_state.value.micLevel - shown) >= MIC_LEVEL_EPSILON) {
+            _state.update { if (call === c) it.copy(micLevel = shown) else it }
+        }
     }
 
     private suspend fun tick(c: Call) {
@@ -725,11 +728,12 @@ class GeminiLiveController(
     private companion object {
         const val TAG = "GeminiLive"
         const val LOG = "live"
-        const val TICK_MS = 200L
+        const val TICK_MS = 50L
         const val CONNECT_TIMEOUT_MS = 20_000L
+        const val MIC_LEVEL_EPSILON = 0.015f
 
         /** The user counts as still talking this long after the last piece of their transcript. */
-        const val SPEECH_TAIL_MS = 400L
+        const val SPEECH_TAIL_MS = 250L
 
         /** How long Gemini gets to start its answer to a late result before something else is told. */
         const val REPLY_WAIT_MS = 1_500L

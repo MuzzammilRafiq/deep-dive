@@ -296,7 +296,7 @@ class ToolExecutor(
     /** Apps checked this run (see [checkedScreen]): true for a confirmed block, false for a previous success. */
     private val protectedApps = HashMap<String, Boolean>()
 
-    private inner class ScreenRead(val tree: ScreenSnapshot, val session: Int?, val revision: Long) {
+    private inner class ScreenRead(val tree: ScreenSnapshot, val session: Int?, var revision: Long) {
         var screen = compress(tree)
         var captureSucceeded = false
     }
@@ -319,7 +319,20 @@ class ToolExecutor(
 
     suspend fun observe(): ToolResult {
         markThirdParty()
-        return screenResult("", refresh())
+        val (screen, pending) = refreshWithCapture(wantCapture = screenshots)
+        return screenResult("", screen, pending = pending)
+    }
+
+    /** Fast pre-action visual check without waiting for idle or encoding a JPEG (Live Direct coordinate steps). */
+    internal suspend fun checkVisualNow(): ToolResult {
+        markThirdParty()
+        val screen = readNow()
+        return try {
+            val (visible, _) = checkedScreen(screen, if (screenshots) Capture.VISUAL else Capture.PROBE, forAction = true)
+            ToolResult("", visible, null, null, fact = ActionFact.Read)
+        } catch (e: WithheldScreen) {
+            withheldResult("# Screen\n", e)
+        }
     }
 
     /**
@@ -346,6 +359,7 @@ class ToolExecutor(
     }
 
     private fun logResult(tool: String, result: ToolResult, ms: Long) {
+        if (!AppLog.on) return
         val text = { "◁ $tool in $ms ms: ${result.output}\n\n[${result.fact}, screenshot for the model: ${result.screenshot?.let { "${it.size / 1024} KB" } ?: "none"}]" }
         if (PROBLEMS.any { result.output.startsWith(it) } || PROBLEM_LINE.containsMatchIn(result.output.substringBefore("# Screen"))) AppLog.w(LOG, null, text)
         else AppLog.i(LOG, text)
@@ -864,7 +878,7 @@ class ToolExecutor(
 
     /** Whitespace collapsed to single spaces, cut to [max] code points so emoji are never split. */
     private fun preview(s: String, max: Int): String {
-        val t = s.replace(Regex("\\s+"), " ").trim()
+        val t = s.replace(SPACES, " ").trim()
         return if (t.codePointCount(0, t.length) <= max) t else t.substring(0, t.offsetByCodePoints(0, max)).trimEnd()
     }
 
@@ -1218,7 +1232,12 @@ class ToolExecutor(
             }
         }
         if (stop != null) context.recordFact(ActionFact.Batch(sent, actions.size, stop, readable = false))
-        return batchResult(screenResult(lines.joinToString("\n"), finalScreen ?: refresh(afterTool = acted, baseline = working)))
+        val (endScreen, pending) = if (finalScreen != null) {
+            finalScreen to null
+        } else {
+            refreshWithCapture(afterTool = acted, baseline = working, wantCapture = screenshots)
+        }
+        return batchResult(screenResult(lines.joinToString("\n"), endScreen, pending = pending))
     }
 
     /**
@@ -1276,7 +1295,15 @@ class ToolExecutor(
 
     private suspend fun screenshotTool(): ToolResult {
         if (!screenshots) return error("screenshots are off in settings (text only); use get_screen")
-        val (screen, shot) = checkedScreen(readNow(), Capture.PLAIN)
+        val preRev = device.screenRevision()
+        val pending = device.beginCapture()
+        val treeScreen = try {
+            readNow(preRevision = preRev)
+        } catch (t: Throwable) {
+            pending?.cancel()
+            throw t
+        }
+        val (screen, shot) = checkedScreen(treeScreen, Capture.PLAIN, pending = pending)
         return ToolResult("OK\n\n# Screen\n${screen.text}", screen, shot, null, fact = ActionFact.Read)
     }
 
@@ -1288,7 +1315,12 @@ class ToolExecutor(
      */
     private suspend fun refresh(
         afterTool: String? = null, baseline: CompressedScreen? = null, fullWait: Boolean = false,
-    ): CompressedScreen {
+    ): CompressedScreen = refreshWithCapture(afterTool, baseline, fullWait, wantCapture = false).first
+
+    /** Like [refresh], optionally starting raw screenshot capture in parallel with the tree read. */
+    private suspend fun refreshWithCapture(
+        afterTool: String? = null, baseline: CompressedScreen? = null, fullWait: Boolean = false, wantCapture: Boolean,
+    ): Pair<CompressedScreen, DeviceController.PendingCapture?> {
         seenInterruptions = device.interruptions()
         watch = null
         val waitStart = System.nanoTime()
@@ -1311,11 +1343,18 @@ class ToolExecutor(
             }
         }
         clock.settled(sinceMs(waitStart), how)
+        val preRev = device.screenRevision()
+        val pending = if (wantCapture) device.beginCapture() else null
         val readStart = System.nanoTime()
-        val screen = readTree()
+        val screen = try {
+            readTree(preRevision = preRev)
+        } catch (t: Throwable) {
+            pending?.cancel()
+            throw t
+        }
         clock.read(sinceMs(readStart), screen.text.length)
         if (remaining > 0) watch = ScreenWatch(screen.text.hashCode(), remaining, ScreenJournal.treeFingerprint(screen))
-        return screen
+        return screen to pending
     }
 
     /**
@@ -1335,40 +1374,61 @@ class ToolExecutor(
     }
 
     /** Reads the live screen now, without waiting (the model took seconds to answer; the UI has had its time). */
-    private suspend fun readNow(): CompressedScreen {
+    private suspend fun readNow(preRevision: Long? = null): CompressedScreen {
         seenInterruptions = device.interruptions()
         val readStart = System.nanoTime()
-        val screen = readTree()
+        val screen = readTree(preRevision)
         clock.read(sinceMs(readStart), screen.text.length)
         return screen
     }
 
     /** Reuse a checked read only while the complete tree, including window IDs and bounds, still matches. */
-    private suspend fun readTree(): CompressedScreen {
-        val revision = device.screenRevision()
+    private suspend fun readTree(preRevision: Long? = null): CompressedScreen {
+        val revision = preRevision ?: device.screenRevision()
         val tree = device.snapshot()
         val previous = lastRead
         if (previous != null && previous.revision == revision && previous.session == seenInterruptions && !tree.truncated &&
             tree.packageName != null && tree.roots.isNotEmpty() && previous.tree == tree
         ) return previous.screen
-        return ScreenRead(tree, seenInterruptions, revision).also { lastRead = it }.screen
+        val next = ScreenRead(tree, seenInterruptions, revision)
+        // On a live device, a video/animation event bumps revision within the exact same verified app screen
+        // (same windows and same digit-stripped tree fingerprint). Preserve captureSucceeded and visual metadata
+        // so pre-action checks don't burn a 200 ms capture and Android's 333 ms screenshot cooldown before acting.
+        if (device is VisualOnlyCapture && previous != null && previous.captureSucceeded &&
+            previous.session == seenInterruptions && !previous.tree.truncated && !tree.truncated &&
+            tree.packageName != null && tree.roots.isNotEmpty() && protectedApps[tree.packageName] == false &&
+            sameWindows(previous.tree, tree) &&
+            ScreenJournal.treeFingerprint(previous.screen) == ScreenJournal.treeFingerprint(next.screen)
+        ) {
+            next.captureSucceeded = true
+            next.screen = next.screen.copy(visualHash = previous.screen.visualHash, picture = previous.screen.picture)
+        }
+        lastRead = next
+        return next.screen
     }
 
     private suspend fun settled(
         head: String, afterTool: String? = null, baseline: CompressedScreen? = null, fullWait: Boolean = false,
     ): ToolResult {
-        val screen = refresh(afterTool, baseline, fullWait)
+        val (screen, pending) = refreshWithCapture(afterTool, baseline, fullWait, wantCapture = screenshots)
         // On a cold start the first frame can still belong to the launcher or the previous app.
         if (liveDirect && afterTool == "open_app" && launchedPackage != null && screen.packageName != launchedPackage) {
-            return screenResult(head, refresh(afterTool, baseline, fullWait = true))
+            pending?.cancel()
+            val (next, nextPending) = refreshWithCapture(afterTool, baseline, fullWait = true, wantCapture = screenshots)
+            return screenResult(head, next, pending = nextPending)
         }
-        return screenResult(head, screen)
+        return screenResult(head, screen, pending = pending)
     }
 
-    private suspend fun screenResult(head: String, screen: CompressedScreen, includeImage: Boolean = screenshots): ToolResult {
+    private suspend fun screenResult(
+        head: String,
+        screen: CompressedScreen,
+        includeImage: Boolean = screenshots,
+        pending: DeviceController.PendingCapture? = null,
+    ): ToolResult {
         val prefix = if (head.isEmpty()) "# Screen\n" else "$head\n\n# Screen\n"
         return try {
-            val (visible, image) = checkedScreen(screen, if (includeImage) Capture.MARKED else Capture.PROBE)
+            val (visible, image) = checkedScreen(screen, if (includeImage) Capture.MARKED else Capture.PROBE, pending = pending)
             ToolResult(prefix + visible.text, visible, image, null, fact = ActionFact.Read)
         } catch (e: WithheldScreen) {
             AppLog.w(LOG, e) { "the screen of ${e.screen.packageName} is withheld from the model" }
@@ -1384,22 +1444,52 @@ class ToolExecutor(
         }
     }
 
-    private enum class Capture { PROBE, MARKED, PLAIN }
+    private enum class Capture { PROBE, VISUAL, MARKED, PLAIN }
 
     /** A past success cannot authorize a new view in the same app. Each published image doubles as its check. */
     private suspend fun checkedScreen(
         screen: CompressedScreen, capture: Capture, retryFor: String? = null, resynced: Boolean = false,
         /** An action is checked and nothing is shown: of a screen that never rests it wants the newest read. */
         forAction: Boolean = false,
+        /** Optional raw capture already started concurrently with [readTree]. */
+        pending: DeviceController.PendingCapture? = null,
     ): Pair<CompressedScreen, ByteArray?> {
         val pkg = screen.packageName
         val read = lastRead
         read?.captureSucceeded = false
-        if (protectedApps[pkg] == true) throw WithheldScreen(screen)
+        if (protectedApps[pkg] == true) {
+            pending?.cancel()
+            throw WithheldScreen(screen)
+        }
         val start = System.nanoTime()
-        val image = if (capture == Capture.PROBE) null else {
-            val marks = if (capture == Capture.MARKED) marks(screen) else null
-            device.screenImage(marks, screen.displayWidth, screen.displayHeight).also { clock.shot(sinceMs(start)) }
+        val image = try {
+            when (capture) {
+                Capture.PROBE -> {
+                    pending?.cancel()
+                    null
+                }
+                Capture.VISUAL -> {
+                    pending?.cancel()
+                    val got = if (device is VisualOnlyCapture) {
+                        device.screenVisual(screen.displayWidth, screen.displayHeight)
+                    } else {
+                        device.screenImage(null, screen.displayWidth, screen.displayHeight)
+                    }
+                    got.also { clock.shot(sinceMs(start)) }
+                }
+                Capture.MARKED, Capture.PLAIN -> {
+                    val marks = if (capture == Capture.MARKED) marks(screen) else null
+                    val got = if (pending != null) {
+                        pending.finish(marks, screen.displayWidth, screen.displayHeight)
+                    } else {
+                        device.screenImage(marks, screen.displayWidth, screen.displayHeight)
+                    }
+                    got.also { clock.shot(sinceMs(start)) }
+                }
+            }
+        } catch (t: Throwable) {
+            pending?.cancel()
+            throw t
         }
         val visible = if (capture == Capture.PROBE) device.canCaptureScreen() else image != null
         if (visible) {
@@ -1408,29 +1498,56 @@ class ToolExecutor(
             if (read == null || read.screen !== screen || read.revision != device.screenRevision()) {
                 AppLog.d(LOG) { "the screen moved while it was captured; reading it again" + if (resynced) " to see whether it still is the same" else "" }
                 if (!resynced) {
-                    // A fling or a page coming up ends soon; right away Android would refuse a second screenshot anyway.
-                    device.waitForIdle(RESYNC_IDLE_MS)
-                    return checkedScreen(readNow(), capture, retryFor, resynced = true, forAction = forAction)
-                }
-                val fresh = readNow()
-                val now = lastRead
-                if (read == null || read.tree != now?.tree) {
-                    // A video's time or captions never rest. The capture went through between two reads of the same
-                    // windows, so it covers them; with a window come or gone it may have been of something else.
-                    if (read == null || now == null || read.screen !== screen || !sameWindows(read.tree, now.tree)) {
-                        throw WithheldScreen(fresh, moving = true)
+                    // Check whether the visible tree/marks actually changed before discarding a good capture
+                    // (a playing video or clock ticks revision during capture without moving any control).
+                    val quickCheck = readNow()
+                    val afterCheck = lastRead
+                    val sameWin = read != null && read.screen === screen && afterCheck != null && sameWindows(read.tree, afterCheck.tree)
+                    val samePrint = sameWin && ScreenJournal.treeFingerprint(screen) == ScreenJournal.treeFingerprint(quickCheck)
+                    val marksStillValid = samePrint && sameMarkBounds(screen, quickCheck)
+                    if (samePrint && forAction) {
+                        AppLog.d(LOG) { "same screen moved only slightly during action check; keeping capture" }
+                        shown = quickCheck
+                        watch = null
+                    } else if (marksStillValid) {
+                        AppLog.d(LOG) { "only volatile digits/events moved during capture; marks still match" }
+                        read.revision = afterCheck.revision
+                        lastRead = read
+                        watch = null
+                    } else {
+                        // A fling or a page coming up ends soon; right away Android would refuse a second screenshot anyway.
+                        device.waitForIdle(RESYNC_IDLE_MS)
+                        val preRev = device.screenRevision()
+                        val nextPending = if (capture == Capture.MARKED || capture == Capture.PLAIN) device.beginCapture() else null
+                        val nextScreen = try {
+                            readNow(preRevision = preRev)
+                        } catch (t: Throwable) {
+                            nextPending?.cancel()
+                            throw t
+                        }
+                        return checkedScreen(nextScreen, capture, retryFor, resynced = true, forAction = forAction, pending = nextPending)
                     }
-                    AppLog.d(LOG) { "it keeps changing in the same windows; using " + if (forAction) "the newest read" else "the list its picture belongs to" }
-                    // The numbers on the picture are those of the list read before it.
-                    if (forAction) shown = fresh else lastRead = read
-                    watch = null // It would go off at once, every time.
+                } else {
+                    val fresh = readNow()
+                    val now = lastRead
+                    if (read == null || read.tree != now?.tree) {
+                        // A video's time or captions never rest. The capture went through between two reads of the same
+                        // windows, so it covers them; with a window come or gone it may have been of something else.
+                        if (read == null || now == null || read.screen !== screen || !sameWindows(read.tree, now.tree)) {
+                            throw WithheldScreen(fresh, moving = true)
+                        }
+                        AppLog.d(LOG) { "it keeps changing in the same windows; using " + if (forAction) "the newest read" else "the list its picture belongs to" }
+                        // The numbers on the picture are those of the list read before it.
+                        if (forAction) shown = fresh else lastRead = read
+                        watch = null // It would go off at once, every time.
+                    }
                 }
             }
             if (pkg != null) protectedApps[pkg] = false
             val result = if (image == null && shown.visualHash == null) shown else shown.copy(visualHash = image?.visualHash, picture = image?.tiles)
             lastRead?.let { it.screen = result; it.captureSucceeded = true }
             watch = watch?.copy(hash = result.text.hashCode(), print = ScreenJournal.treeFingerprint(result))
-            return result to image?.jpeg
+            return result to if (capture == Capture.VISUAL) null else image?.jpeg
         }
         AppLog.w(LOG) { "the screen of $pkg could not be captured" + if (retryFor != null) ", twice: it counts as protected" else "" }
         if (pkg == null) throw WithheldScreen(screen)
@@ -1451,16 +1568,21 @@ class ToolExecutor(
             a.activeIsSystem == b.activeIsSystem && a.keyboardVisible == b.keyboardVisible &&
             a.appRoots.mapTo(HashSet()) { it.windowId } == b.appRoots.mapTo(HashSet()) { it.windowId }
 
+    /** True when the Set-of-Mark boxes drawn for [a] match the exact elements and pixel bounds of [b]. */
+    private fun sameMarkBounds(a: CompressedScreen, b: CompressedScreen): Boolean = marks(a) == marks(b)
+
     private suspend fun requireVisible(
         screen: CompressedScreen, freshCapture: Boolean = false, probeOnly: Boolean = false,
     ): CompressedScreen {
         val session = seenInterruptions ?: device.interruptions()
         if (session != device.interruptions()) throw ScreenInterruptedException()
         val read = lastRead
-        if (!freshCapture && read?.screen === screen && read.captureSucceeded && read.revision == device.screenRevision() &&
-            (!screenshots || screen.visualHash != null)
+        if (!freshCapture && read?.screen === screen && read.captureSucceeded &&
+            (read.revision == device.screenRevision() ||
+                (device is VisualOnlyCapture && protectedApps[screen.packageName] == false)) &&
+            (!screenshots || screen.visualHash != null || probeOnly)
         ) return screen
-        val (visible, _) = checkedScreen(screen, if (screenshots && !probeOnly) Capture.PLAIN else Capture.PROBE, forAction = true)
+        val (visible, _) = checkedScreen(screen, if (screenshots && !probeOnly) Capture.VISUAL else Capture.PROBE, forAction = true)
         if (session != device.interruptions()) throw ScreenInterruptedException()
         if (visible.packageName != screen.packageName) throw StaleTarget(visible)
         return visible
@@ -1525,7 +1647,7 @@ class ToolExecutor(
         private const val STILL_CHANGING = "The screen was still changing, so it could not be read. Call get_screen to look again before acting."
 
         /** How long a screen that moved during its capture may take to come to rest before it is captured again. */
-        private const val RESYNC_IDLE_MS = 600L
+        private const val RESYNC_IDLE_MS = 250L
 
         /** In place of the screen of an app that blocks screen capture. */
         const val PROTECTED =
@@ -1544,7 +1666,7 @@ class ToolExecutor(
         private const val UNSEEN = "you have not seen the screen yet, so element numbers and positions are guesses; choose on the screen below."
 
         /** Whitespace collapsed to single spaces, trimmed, lower case (comparing sent text with the user's words). */
-        private fun norm(s: String) = s.replace(Regex("\\s+"), " ").trim().lowercase()
+        private fun norm(s: String) = s.replace(SPACES, " ").trim().lowercase()
 
         /** Delete verbs in the user's own words (normalized, see [norm]) that make a DELETE skippable ([userAskedDelete]). */
         private val DELETE_VERBS_CJK = listOf("삭제", "지워", "지우", "제거", "없애", "빼줘", "빼 줘", "削除", "删除", "刪除")
@@ -1654,7 +1776,7 @@ class ToolExecutor(
         )
         /** How long a batch step's target label may take to appear, and how often the screen is re-read. */
         const val TARGET_WAIT_MS = 3000L
-        const val TARGET_POLL_MS = 150L
+        const val TARGET_POLL_MS = 50L
 
         /**
          * The element labelled [label] on [screen]: an exact label (ignoring case and spacing) before one that

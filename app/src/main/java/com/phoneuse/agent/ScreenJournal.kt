@@ -82,8 +82,18 @@ class ScreenJournal {
             31 * (31 * screen.displayWidth + screen.displayHeight) + (screen.visualHash?.hashCode() ?: -1)
 
         /** Speculation polls only accessibility, so compare tree to tree there. */
-        fun treeFingerprint(screen: CompressedScreen): Int =
-            (screen.packageName + "\n" + screen.text.replace(Regex("[0-9]"), "")).hashCode()
+        fun treeFingerprint(screen: CompressedScreen): Int {
+            var h = 0
+            val pkg = screen.packageName ?: "null"
+            for (i in pkg.indices) h = 31 * h + pkg[i].code
+            h = 31 * h + '\n'.code
+            val text = screen.text
+            for (i in text.indices) {
+                val c = text[i]
+                if (c !in '0'..'9') h = 31 * h + c.code
+            }
+            return h
+        }
 
         /** [output] (a tool result) with [note] just before its screen tree, or at the end when it has none. */
         fun withNote(output: String, note: String): String {

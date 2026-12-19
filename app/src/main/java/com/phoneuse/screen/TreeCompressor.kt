@@ -52,10 +52,10 @@ object TreeCompressor {
         val shown = if (focused != null && maxElements > 0 && entries.indexOf(focused) >= maxElements) {
             entries.take(maxElements - 1) + focused
         } else entries.take(maxElements)
-        val elements = LinkedHashMap<Int, UiNode>()
-        val labels = LinkedHashMap<Int, String>()
-        val fullLabels = LinkedHashMap<Int, String>()
-        val sb = StringBuilder()
+        val elements = LinkedHashMap<Int, UiNode>(shown.size * 2)
+        val labels = LinkedHashMap<Int, String>(shown.size * 2)
+        val fullLabels = LinkedHashMap<Int, String>(shown.size * 2)
+        val sb = StringBuilder(64 + shown.size * 48)
         val coordinates = ScreenCoordinates(s.displayWidth, s.displayHeight)
         sb.append("app: ").append(s.packageName).append(" | screen 0..1000 x 0..1000")
         if (s.truncated) sb.append(" | partial tree")
@@ -67,10 +67,11 @@ object TreeCompressor {
             elements[i] = e.node
             labels[i] = e.label
             fullLabels[i] = e.fullLabel
-            sb.append('\n').append(line(i, e, s, coordinates))
+            sb.append('\n')
+            appendLine(sb, i, e, s, coordinates)
         }
         val omitted = entries.size - shown.size
-        if (omitted > 0) sb.append("\n... ($omitted more elements omitted)")
+        if (omitted > 0) sb.append("\n... (").append(omitted).append(" more elements omitted)")
         return CompressedScreen(
             sb.toString(), elements, labels, s.packageName, fullLabels, s.displayWidth, s.displayHeight, s.density,
             continues,
@@ -81,9 +82,8 @@ object TreeCompressor {
     fun compressApps(s: ScreenSnapshot): CompressedScreen =
         compress(if (s.activeIsSystem || s.appRoots.isEmpty()) s else s.copy(roots = s.appRoots))
 
-    private fun line(i: Int, e: Entry, s: ScreenSnapshot, coordinates: ScreenCoordinates): String {
+    private fun appendLine(sb: StringBuilder, i: Int, e: Entry, s: ScreenSnapshot, coordinates: ScreenCoordinates) {
         val n = e.node
-        val sb = StringBuilder()
         sb.append('[').append(i).append("] ")
             .append(n.className?.substringAfterLast('.')?.ifEmpty { null } ?: "View")
             .append(" \"").append(e.label).append('"')
@@ -102,7 +102,6 @@ object TreeCompressor {
         val c = (n.uncovered ?: n.bounds).clippedTo(s.displayWidth, s.displayHeight)
         val (x, y) = coordinates.model(c.centerX, c.centerY)
         sb.append(" (").append(x).append(',').append(y).append(')')
-        return sb.toString()
     }
 
 
@@ -180,8 +179,8 @@ object TreeCompressor {
         if (visible(n, s)) {
             val own = ownText(n) ?: n.hint
             if (own != null || n.isActionable) {
-                h = 31 * h + (n.className?.substringAfterLast('.')?.hashCode() ?: 0)
-                h = 31 * h + (own?.let { stableLabel(it) }?.hashCode() ?: 0)
+                h = 31 * h + simpleClassHash(n.className)
+                h = 31 * h + (own?.let(::stableLabelHash) ?: 0)
                 var flags = 0
                 if (n.clickable) flags = flags or 1
                 if (n.editable) flags = flags or 2
@@ -200,12 +199,24 @@ object TreeCompressor {
         return h
     }
 
-    private val DIGIT = Regex("[0-9]")
+    private fun simpleClassHash(className: String?): Int {
+        if (className == null) return 0
+        val start = className.lastIndexOf('.') + 1
+        var h = 0
+        for (i in start until className.length) h = 31 * h + className[i].code
+        return h
+    }
 
     /** Short labels change on their own when they hold a clock, a counter or a speed; their digits do not count. */
-    private fun stableLabel(raw: String): String {
+    private fun stableLabelHash(raw: String): Int {
         val t = normalize(raw)
-        return if (t.length <= VOLATILE_LABEL) DIGIT.replace(t, "0") else t
+        if (t.length > VOLATILE_LABEL) return t.hashCode()
+        var h = 0
+        for (i in t.indices) {
+            val c = t[i]
+            h = 31 * h + (if (c in '0'..'9') '0' else c).code
+        }
+        return h
     }
 
     private const val VOLATILE_LABEL = 16
@@ -213,13 +224,52 @@ object TreeCompressor {
     /** A view that draws continuously (a map, video or camera surface): what is inside it moves on its own. */
     fun isSurface(className: String?): Boolean {
         val c = className ?: return false
-        val simple = c.substringAfterLast('.')
-        return SURFACE_SUFFIXES.any { simple.endsWith(it) } || simple.contains("MapView") || c.contains(".maps.")
+        val dot = c.lastIndexOf('.')
+        val start = dot + 1
+        return c.endsWith("SurfaceView") || c.endsWith("TextureView") || c.endsWith("VideoView") || c.endsWith("PlayerView") ||
+            c.indexOf("MapView", startIndex = start) >= 0 || c.contains(".maps.")
     }
 
-    private val SURFACE_SUFFIXES = listOf("SurfaceView", "TextureView", "VideoView", "PlayerView")
-
-    private fun normalize(raw: String): String = raw.replace(Regex("\\s+"), " ").trim().replace('"', '\'')
+    /** Collapses whitespace, trims, and replaces '"' with '\'' without compiling a regex; zero-allocation on clean strings. */
+    private fun normalize(raw: String): String {
+        val len = raw.length
+        if (len == 0) return raw
+        var clean = true
+        var prevSpace = true
+        for (i in 0 until len) {
+            val c = raw[i]
+            if (c == '"') {
+                clean = false
+                break
+            }
+            if (c.isWhitespace()) {
+                if (c != ' ' || prevSpace || i == len - 1) {
+                    clean = false
+                    break
+                }
+                prevSpace = true
+            } else {
+                prevSpace = false
+            }
+        }
+        if (clean) return raw
+        val sb = StringBuilder(len)
+        var inSpace = true
+        for (i in 0 until len) {
+            val c = raw[i]
+            if (c.isWhitespace()) {
+                if (!inSpace) {
+                    sb.append(' ')
+                    inSpace = true
+                }
+            } else {
+                sb.append(if (c == '"') '\'' else c)
+                inSpace = false
+            }
+        }
+        if (sb.isNotEmpty() && sb[sb.length - 1] == ' ') sb.setLength(sb.length - 1)
+        return sb.toString()
+    }
 
     /** Cuts to [MAX_LABEL] chars ending in "...", never splitting a surrogate pair. */
     private fun truncate(t: String): String {
