@@ -27,10 +27,14 @@ import com.phoneuse.agent.ScreenMark
 import com.phoneuse.agent.SwipePath
 import com.phoneuse.agent.TwoFingerGesture
 import com.phoneuse.agent.ServiceUnavailableException
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.LogTouch
+import com.phoneuse.log.msSince
 import com.phoneuse.overlay.HandoffControls
 import com.phoneuse.overlay.HandoffWindows
 import com.phoneuse.screen.ScreenSnapshot
 import com.phoneuse.screen.ScreenBusy
+import com.phoneuse.screen.PictureTiles
 import com.phoneuse.screen.TreeCompressor
 import com.phoneuse.agent.SettleKind
 import android.os.SystemClock
@@ -68,6 +72,51 @@ class AccessibilityDeviceController(
     private fun service(): PhoneUseAccessibilityService =
         PhoneUseAccessibilityService.instance ?: throw ServiceUnavailableException()
 
+    // ---- the verbose log ----------------------------------------------------------------------------
+
+    /** Runs one action on the phone and logs what was asked, where it lands ([touch]), how it ended and how long it took. */
+    private inline fun <T> logged(what: () -> String, touch: () -> LogTouch? = { null }, block: () -> T): T {
+        if (!AppLog.on) return block()
+        val name = what()
+        val mark = touch()
+        if (mark != null) AppLog.touch(TAG, mark) { name } else AppLog.d(TAG) { name }
+        val start = System.nanoTime()
+        return try {
+            block().also { result ->
+                if (result == false) AppLog.w(TAG) { "$name → FAILED (${msSince(start)} ms)" }
+                else AppLog.d(TAG) { "$name → $result (${msSince(start)} ms)" }
+            }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) AppLog.d(TAG) { "$name → cancelled (${msSince(start)} ms)" }
+            else AppLog.e(TAG, e) { "$name → $e (${msSince(start)} ms)" }
+            throw e
+        }
+    }
+
+    /** Why an action is refused or given up, for the log; always false. */
+    private fun refused(why: () -> String): Boolean {
+        AppLog.w(TAG, null, why)
+        return false
+    }
+
+    private fun mark(x: Int, y: Int, x2: Int? = null, y2: Int? = null): LogTouch? {
+        val d = displayBounds(PhoneUseAccessibilityService.instance ?: return null)
+        return LogTouch(x, y, x2, y2, d.width(), d.height())
+    }
+
+    /** An element by its name. What is typed in a field stays out: an editable one shows its hint and id only. */
+    private fun describe(n: UiNode): String {
+        val label = name(n)?.replace('\n', ' ')?.take(80)
+        return "${n.className?.substringAfterLast('.')} \"${label.orEmpty()}\" id=${n.viewId?.substringAfterLast('/')} at ${n.bounds} window=${n.windowId}"
+    }
+
+    /** A row has no text of its own: the first in it names it. */
+    private fun name(n: UiNode): String? =
+        if (n.editable || n.password) n.hint
+        else (n.text ?: n.contentDescription)?.takeIf { it.isNotBlank() } ?: n.children.firstNotNullOfOrNull(::name)
+
+    private fun count(n: UiNode): Int = 1 + n.children.sumOf(::count)
+
     private suspend fun <T> passThrough(x: Int, y: Int, block: suspend () -> T): T =
         passThrough(listOf(x to y), block)
 
@@ -84,6 +133,9 @@ class AccessibilityDeviceController(
     private class Read(val startedAt: Long, val doneAt: Long, val snap: ScreenSnapshot) {
         /** The hash of the text the model is shown for it (what ToolExecutor and ScreenWatch compare). */
         val textHash: Int by lazy { TreeCompressor.compress(snap).text.hashCode() }
+
+        /** The same for a model that is shown no system bars (Live's Direct mode). */
+        val appTextHash: Int by lazy { TreeCompressor.compressApps(snap).text.hashCode() }
         val stability: Int by lazy { TreeCompressor.stabilityHash(snap) }
     }
 
@@ -115,6 +167,12 @@ class AccessibilityDeviceController(
         val s = service()
         // A settle sample can predate rendering (even NO_CHANGE on a canvas).
         val read = read(s, notBefore = SystemClock.uptimeMillis(), whole = true)
+        AppLog.v(TAG) {
+            val snap = read.snap
+            "read the screen of ${snap.packageName} in ${read.doneAt - read.startedAt} ms: ${snap.roots.sumOf(::count)} nodes in ${snap.roots.size} windows" +
+                (if (snap.keyboardVisible) ", keyboard up" else "") + (if (snap.ownAppInFront) ", our own app in front" else "") +
+                if (snap.truncated) ", CUT SHORT (too slow or too large)" else ""
+        }
         synchronized(shown) {
             shown.addFirst(read)
             while (shown.size > SHOWN_KEPT) shown.removeLast()
@@ -131,7 +189,7 @@ class AccessibilityDeviceController(
 
     /** The structural hash of a screen the model was shown with text hash [textHash], if it is still known. */
     private fun shownStability(textHash: Int): Int? =
-        synchronized(shown) { shown.firstOrNull { it.textHash == textHash } }?.stability
+        synchronized(shown) { shown.firstOrNull { it.textHash == textHash || it.appTextHash == textHash } }?.stability
 
     /**
      * A tree read, waited for until [deadline] (uptime ms); a truncated empty read when it did not finish by
@@ -186,7 +244,8 @@ class AccessibilityDeviceController(
 
     override suspend fun screenshot(): ByteArray? = markedScreenshot(emptyList())
 
-    override suspend fun canCaptureScreen(): Boolean = capture(copyPixels = false) == ShotResult.Allowed
+    override suspend fun canCaptureScreen(): Boolean =
+        (capture(copyPixels = false) == ShotResult.Allowed).also { AppLog.v(TAG) { "may the screen be captured: $it" } }
 
     override suspend fun markedScreenshot(marks: List<ScreenMark>): ByteArray? {
         val display = displayBounds(service())
@@ -194,7 +253,13 @@ class AccessibilityDeviceController(
     }
 
     override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage? {
-        val bitmap = (capture(copyPixels = true) as? ShotResult.Ok)?.bitmap ?: return null
+        val start = System.nanoTime()
+        val shot = capture(copyPixels = true)
+        val bitmap = (shot as? ShotResult.Ok)?.bitmap
+        if (bitmap == null) {
+            AppLog.w(TAG) { "no screenshot after ${msSince(start)} ms: ${shotError((shot as? ShotResult.Error)?.code)}" }
+            return null
+        }
         try {
             val longest = maxOf(bitmap.width, bitmap.height)
             val scaled = if (longest <= MAX_EDGE) bitmap else {
@@ -203,11 +268,19 @@ class AccessibilityDeviceController(
                     (bitmap.height * f).toInt().coerceAtLeast(1), true)
             }
             try {
-                val hash = visualHash(scaled)
+                val tiles = tiles(scaled)
                 if (!marks.isNullOrEmpty()) MarkPainter.paint(scaled, marks, width, height)
                 val out = ByteArrayOutputStream()
-                if (!scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)) return null
-                return ScreenImage(out.toByteArray(), hash)
+                if (!scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)) {
+                    AppLog.w(TAG) { "the screenshot could not be encoded" }
+                    return null
+                }
+                val jpeg = out.toByteArray()
+                AppLog.shot(TAG, jpeg) {
+                    "screenshot ${scaled.width}x${scaled.height}, ${jpeg.size / 1024} KB, " +
+                        (if (marks.isNullOrEmpty()) "plain" else "with ${marks.size} numbered marks") + ", in ${msSince(start)} ms"
+                }
+                return ScreenImage(jpeg, VisualHash.ofTiles(tiles), PictureTiles(tiles))
             } finally {
                 if (scaled !== bitmap) scaled.recycle()
             }
@@ -216,13 +289,13 @@ class AccessibilityDeviceController(
         }
     }
 
-    private fun visualHash(bitmap: Bitmap): Long {
+    private fun tiles(bitmap: Bitmap): IntArray {
         val size = VisualHash.SIZE
         val tiny = Bitmap.createScaledBitmap(bitmap, size, size, true)
         val pixels = IntArray(size * size)
         tiny.getPixels(pixels, 0, size, 0, 0, size, size)
         if (tiny !== bitmap) tiny.recycle()
-        return VisualHash.of(pixels)
+        return VisualHash.tiles(pixels)
     }
 
     private sealed interface ShotResult {
@@ -236,6 +309,7 @@ class AccessibilityDeviceController(
         val run: suspend () -> ShotResult = {
             val first = takeScreenshotOnce(s, copyPixels)
             if (first is ShotResult.Error && first.code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                AppLog.v(TAG) { "Android allows no screenshot this soon after the last; trying again in 350 ms" }
                 delay(350)
                 takeScreenshotOnce(s, copyPixels)
             } else first
@@ -244,8 +318,21 @@ class AccessibilityDeviceController(
         return try {
             if (o != null) o.hiddenForCapture(run) else run()
         } catch (_: OverlayTimeoutException) {
+            AppLog.w(TAG) { "the overlay did not hide in time for the screenshot" }
             ShotResult.Error(-2)
         }
+    }
+
+    private fun shotError(code: Int?): String = when (code) {
+        AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "Android's internal error"
+        AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "no accessibility access"
+        AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "too soon after the last one"
+        AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "invalid display"
+        AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_WINDOW -> "invalid window"
+        AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> "the app protects its screen (secure window)"
+        -1 -> "the picture could not be copied"
+        -2 -> "timed out"
+        else -> "error $code"
     }
 
     /** The GPU readback and copy run off the main thread, so the overlay and event delivery do not stall. */
@@ -285,30 +372,34 @@ class AccessibilityDeviceController(
             )
         }
 
-    override suspend fun tap(x: Int, y: Int): Boolean {
+    override suspend fun tap(x: Int, y: Int): Boolean = logged({ "tap at ($x, $y)" }, { mark(x, y) }) {
         overlay?.showTouch(x, y)
-        return passThrough(x, y) { dispatch(point(x, y, TAP_MS), TAP_MS) }
+        passThrough(x, y) { dispatch(point(x, y, TAP_MS), TAP_MS) }
     }
 
-    override suspend fun longPress(x: Int, y: Int): Boolean {
+    override suspend fun longPress(x: Int, y: Int): Boolean = logged({ "long press at ($x, $y)" }, { mark(x, y) }) {
         overlay?.showTouch(x, y, long = true)
-        return passThrough(x, y) { dispatch(point(x, y, LONG_PRESS_MS), LONG_PRESS_MS) }
+        passThrough(x, y) { dispatch(point(x, y, LONG_PRESS_MS), LONG_PRESS_MS) }
     }
 
-    override suspend fun click(node: UiNode, long: Boolean): Boolean {
-        val live = AccessibilityTreeReader(service()).resolve(node) ?: return false
+    override suspend fun click(node: UiNode, long: Boolean): Boolean =
+        logged({ "${if (long) "long click" else "click"} ${describe(node)}" }, { mark(node.bounds.centerX, node.bounds.centerY) }) { clickNode(node, long) }
+
+    private fun clickNode(node: UiNode, long: Boolean): Boolean {
+        val live = AccessibilityTreeReader(service()).resolve(node) ?: return refused { "the element is not on the live screen any more" }
         val action = if (long) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
         var cur: AccessibilityNodeInfo? = live
         for (depth in 0..CLICK_PARENT_DEPTH) {
-            val n = cur ?: return false
+            val n = cur ?: return refused { "neither the element nor a parent can be clicked" }
             if (n.isEnabled && (if (long) n.isLongClickable else n.isClickable)) {
-                if (!n.isVisibleToUser) return false
+                if (!n.isVisibleToUser) return refused { "the clickable element is not visible" }
                 overlay?.showTouch(node.bounds.centerX, node.bounds.centerY, long = long)
-                return n.performAction(action)
+                if (depth > 0) AppLog.v(TAG) { "clicking its parent $depth up: ${n.className} id=${n.viewIdResourceName}" }
+                return n.performAction(action) || refused { "the app refused the click" }
             }
             cur = n.parent
         }
-        return false
+        return refused { "neither the element nor its parents ($CLICK_PARENT_DEPTH up) can be clicked: disabled or not clickable" }
     }
 
     override fun planSwipe(x1: Int, y1: Int, x2: Int, y2: Int): SwipePath {
@@ -318,27 +409,37 @@ class AccessibilityDeviceController(
 
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
         val g = keepOffEdges(service(), EdgeGuard.Stroke(x1, y1, x2, y2))
-        overlay?.showTouch(g.x1, g.y1, g.x2, g.y2)
-        return passThrough(g.x1, g.y1) { dispatch(line(g.x1, g.y1, g.x2, g.y2, durationMs), durationMs) }
+        val asked = if (g == EdgeGuard.Stroke(x1, y1, x2, y2)) "" else ", moved off the edge from ($x1, $y1) → ($x2, $y2)"
+        return logged({ "swipe (${g.x1}, ${g.y1}) → (${g.x2}, ${g.y2}) in $durationMs ms$asked" }, { mark(g.x1, g.y1, g.x2, g.y2) }) {
+            overlay?.showTouch(g.x1, g.y1, g.x2, g.y2)
+            passThrough(g.x1, g.y1) { dispatch(line(g.x1, g.y1, g.x2, g.y2, durationMs), durationMs) }
+        }
     }
 
     override suspend fun pinch(x: Int, y: Int, zoomIn: Boolean, durationMs: Long): Boolean {
         val e = edges(service())
         val (a, b) = EdgeGuard.pinch(x, y, zoomIn, e.width, e.height, e.side, e.top, e.bottom)
-        overlay?.showTouch(a.x1, a.y1, a.x2, a.y2)
-        overlay?.showTouch(b.x1, b.y1, b.x2, b.y2)
-        return dispatchPair(path(a), path(b), listOf(a.x1 to a.y1, b.x1 to b.y1), durationMs)
+        return logged({ "pinch ${if (zoomIn) "in" else "out"} at ($x, $y): $a and $b" }, { mark(a.x1, a.y1, b.x1, b.y1) }) {
+            overlay?.showTouch(a.x1, a.y1, a.x2, a.y2)
+            overlay?.showTouch(b.x1, b.y1, b.x2, b.y2)
+            dispatchPair(path(a), path(b), listOf(a.x1 to a.y1, b.x1 to b.y1), durationMs)
+        }
     }
 
     override fun planRotate(x: Int, y: Int, degrees: Int, spreadPx: Int?) = edges(service()).rotate(x, y, degrees, spreadPx)
 
     override fun planTwoFingerSwipe(x1: Int, y1: Int, x2: Int, y2: Int) = edges(service()).twoFingerSwipe(x1, y1, x2, y2)
 
-    override suspend fun executeTwoFinger(plan: TwoFingerGesture, durationMs: Long): Boolean {
+    override suspend fun executeTwoFinger(plan: TwoFingerGesture, durationMs: Long): Boolean =
+        logged({ "two fingers: $plan in $durationMs ms" }, { plan.starts.let { (a, b) -> mark(a.first, a.second, b.first, b.second) } }) {
+            runTwoFinger(plan, durationMs)
+        }
+
+    private suspend fun runTwoFinger(plan: TwoFingerGesture, durationMs: Long): Boolean {
         // Refuse a plan if the display changed during confirmation and would now move either contact.
         val paths = when (plan) {
             is TwoFingerGesture.Rotation -> {
-                if (planRotate(plan.cx, plan.cy, plan.degrees, 2 * plan.radius) != plan) return false
+                if (planRotate(plan.cx, plan.cy, plan.degrees, 2 * plan.radius) != plan) return refused { "the display changed, so the gesture no longer fits" }
                 fun arc(startAngle: Float) = Path().apply {
                     addArc(
                         (plan.cx - plan.radius).toFloat(), (plan.cy - plan.radius).toFloat(),
@@ -349,7 +450,7 @@ class AccessibilityDeviceController(
                 arc(180f) to arc(0f)
             }
             is TwoFingerGesture.Swipe -> {
-                if (planTwoFingerSwipe(plan.x1, plan.y1, plan.x2, plan.y2) != plan) return false
+                if (planTwoFingerSwipe(plan.x1, plan.y1, plan.x2, plan.y2) != plan) return refused { "the display changed, so the gesture no longer fits" }
                 fun track(offset: Int) = path(EdgeGuard.Stroke(plan.x1 + offset, plan.y1, plan.x2 + offset, plan.y2))
                 track(-plan.halfSpacing) to track(plan.halfSpacing)
             }
@@ -417,7 +518,7 @@ class AccessibilityDeviceController(
     private suspend fun dispatch(gesture: GestureDescription, ms: Long): Boolean {
         val s = service()
         val limit = ms.coerceIn(MIN_GESTURE_MS, MAX_GESTURE_MS) + GESTURE_SLACK_MS
-        return withTimeoutOrNull(limit) { dispatchUnbounded(s, gesture) } ?: false
+        return withTimeoutOrNull(limit) { dispatchUnbounded(s, gesture) } ?: refused { "Android never said how the gesture ended ($limit ms)" }
     }
 
     private suspend fun dispatchUnbounded(s: PhoneUseAccessibilityService, gesture: GestureDescription): Boolean {
@@ -430,16 +531,21 @@ class AccessibilityDeviceController(
                     }
 
                     override fun onCancelled(gestureDescription: GestureDescription?) {
+                        AppLog.w(TAG) { "Android cancelled the gesture (a touch of the user's, or another gesture)" }
                         if (cont.isActive) cont.resume(false)
                     }
                 },
                 mainHandler,
             )
+            if (!accepted) AppLog.w(TAG) { "Android did not accept the gesture" }
             if (!accepted && cont.isActive) cont.resume(false)
         }
     }
 
-    override suspend fun setText(node: UiNode, text: String): Boolean {
+    override suspend fun setText(node: UiNode, text: String): Boolean =
+        logged({ "type ${text.length} characters into ${describe(node)}" }, { mark(node.bounds.centerX, node.bounds.centerY) }) { typeInto(node, text) }
+
+    private suspend fun typeInto(node: UiNode, text: String): Boolean {
         val s = service()
         val reader = AccessibilityTreeReader(s)
         val args = Bundle().apply {
@@ -447,35 +553,45 @@ class AccessibilityDeviceController(
         }
         val live = reader.resolve(node)
         if (live != null) {
-            if (!live.isEditable || live.isPassword || !live.isEnabled || !live.isVisibleToUser) return false
+            if (!live.isEditable || live.isPassword || !live.isEnabled || !live.isVisibleToUser) {
+                return refused { "the field takes no text: editable=${live.isEditable} password=${live.isPassword} enabled=${live.isEnabled} visible=${live.isVisibleToUser}" }
+            }
             if (live.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
         }
+        AppLog.d(TAG) { (if (live == null) "the field was not found" else "the field refused the text") + "; tapping it and typing into what gets the focus" }
         // Fallback: tap the field and type into whatever took input focus, if it is safe to.
         val d = displayBounds(s)
         val b = (node.uncovered ?: node.bounds).clippedTo(d.width(), d.height())
         if (!tap(b.centerX, b.centerY)) return false
         delay(200)
-        val focused = s.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        val focused = s.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return refused { "nothing got the input focus" }
         val ownWindow = focused.packageName?.toString() == AccessibilityTreeReader.OWN_PACKAGE
         if (focused.isPassword || !focused.isEditable || ownWindow || !focused.isVisibleToUser ||
             focused.windowId != node.windowId || (node.viewId != null && node.viewId != focused.viewIdResourceName)
-        ) return false
+        ) {
+            return refused { "another field has the focus: ${focused.packageName} ${focused.className} id=${focused.viewIdResourceName} window=${focused.windowId} password=${focused.isPassword} editable=${focused.isEditable}" }
+        }
         // Only the field that was tapped: a missed tap leaves focus where it was, and that field's text must not
         // be replaced.
         val fr = Rect()
         focused.getBoundsInScreen(fr)
-        if (!Bounds(fr.left, fr.top, fr.right, fr.bottom).intersects(node.bounds)) return false
+        if (!Bounds(fr.left, fr.top, fr.right, fr.bottom).intersects(node.bounds)) return refused { "the field with the focus is elsewhere, at $fr" }
         return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
 
-    override suspend fun imeEnter(node: UiNode): Boolean {
+    override suspend fun imeEnter(node: UiNode): Boolean = logged({ "press enter in ${describe(node)}" }) { enter(node) }
+
+    private fun enter(node: UiNode): Boolean {
         // The field's text has just changed, so match by class, window, id and position.
-        val live = AccessibilityTreeReader(service()).resolve(node.copy(text = null)) ?: return false
-        if (live.isPassword || !live.isEditable || !live.isVisibleToUser) return false
+        val live = AccessibilityTreeReader(service()).resolve(node.copy(text = null)) ?: return refused { "the field is not on the live screen any more" }
+        if (live.isPassword || !live.isEditable || !live.isVisibleToUser) return refused { "the field takes no enter: password=${live.isPassword} editable=${live.isEditable} visible=${live.isVisibleToUser}" }
         return live.performAction(AccessibilityAction.ACTION_IME_ENTER.id)
     }
 
-    override suspend fun scroll(node: UiNode?, direction: String): Boolean {
+    override suspend fun scroll(node: UiNode?, direction: String): Boolean =
+        logged({ "scroll $direction in ${node?.let(::describe) ?: "the middle of the screen"}" }) { scrollIn(node, direction) }
+
+    private suspend fun scrollIn(node: UiNode?, direction: String): Boolean {
         val s = service()
         if (direction !in DIRECTIONS) return false
         if (node != null) {
@@ -499,13 +615,14 @@ class AccessibilityDeviceController(
                 }
                 if (done) return true
             }
+            AppLog.d(TAG) { (if (live == null) "the list was not found" else "the list refused to scroll") + "; swiping over it instead" }
             val b = node.uncovered ?: node.bounds
             val d = displayBounds(s)
             val l = maxOf(b.left, 0)
             val t = maxOf(b.top, 0)
             val r = minOf(b.right, d.width())
             val bt = minOf(b.bottom, d.height())
-            if (r <= l || bt <= t) return false
+            if (r <= l || bt <= t) return refused { "the list is off the screen" }
             return swipeInside(l, t, r, bt, direction)
         }
         val m = displayBounds(s)
@@ -536,9 +653,11 @@ class AccessibilityDeviceController(
             GlobalAction.QUICK_SETTINGS -> AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS
         }
         val s = service()
-        // BACK and friends must reach the app, not a focused dock text field.
-        overlay?.releaseInputFocus()
-        return s.performGlobalAction(code)
+        return logged({ "press ${action.name}" }) {
+            // BACK and friends must reach the app, not a focused dock text field.
+            overlay?.releaseInputFocus()
+            s.performGlobalAction(code)
+        }
     }
 
     override fun playingOrInCall(): Boolean {
@@ -546,9 +665,12 @@ class AccessibilityDeviceController(
         return audio.isMusicActive || audio.mode == AudioManager.MODE_IN_CALL || audio.mode == AudioManager.MODE_IN_COMMUNICATION
     }
 
-    override suspend fun launchApp(packageName: String, fresh: Boolean): Boolean {
+    override suspend fun launchApp(packageName: String, fresh: Boolean): Boolean =
+        logged({ "open app $packageName${if (fresh) " from its start screen" else ""}" }) { launch(packageName, fresh) }
+
+    private fun launch(packageName: String, fresh: Boolean): Boolean {
         val s = service()
-        val intent = s.packageManager.getLaunchIntentForPackage(packageName) ?: return false
+        val intent = s.packageManager.getLaunchIntentForPackage(packageName) ?: return refused { "$packageName is not installed or has no screen to open" }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         // Clears the app's back stack, so a finished booking or an old search from last time is not the first screen.
         if (fresh) intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK)
@@ -560,9 +682,11 @@ class AccessibilityDeviceController(
      * own screens or files ([OpenUriPolicy]); an intent: URI loses its selector, clip data and launch flags (no
      * FLAG_GRANT_* that would hand our files to another app).
      */
-    override suspend fun openUri(uri: String): Boolean {
+    override suspend fun openUri(uri: String): Boolean = logged({ "open link $uri" }) { open(uri) }
+
+    private fun open(uri: String): Boolean {
         val s = service()
-        if (OpenUriPolicy.refusal(uri, s.packageName) != null) return false
+        OpenUriPolicy.refusal(uri, s.packageName)?.let { why -> return refused { "not allowed: $why" } }
         val intent = try {
             when {
                 uri.startsWith("intent:") -> Intent.parseUri(uri, Intent.URI_INTENT_SCHEME).apply {
@@ -572,12 +696,13 @@ class AccessibilityDeviceController(
                 SETTINGS_ACTION.matches(uri) -> Intent(uri)
                 else -> Intent(Intent.ACTION_VIEW, Uri.parse(uri))
             }
-        } catch (_: URISyntaxException) {
-            return false
+        } catch (e: URISyntaxException) {
+            return refused { "not a valid link: $e" }
         }
         // Checked again on the parsed intent, whatever spelling the URI used.
-        if (intent.component?.packageName == s.packageName || intent.`package` == s.packageName) return false
-        if (intent.data?.authority?.startsWith(s.packageName) == true) return false
+        if (intent.component?.packageName == s.packageName || intent.`package` == s.packageName ||
+            intent.data?.authority?.startsWith(s.packageName) == true
+        ) return refused { "not allowed: it opens this app itself" }
         intent.flags = OpenUriPolicy.launchFlags(intent.action)
         return start(s, intent)
     }
@@ -586,12 +711,12 @@ class AccessibilityDeviceController(
         try {
             s.startActivity(intent)
             true
-        } catch (_: ActivityNotFoundException) {
-            false
-        } catch (_: SecurityException) {
-            false
-        } catch (_: IllegalArgumentException) {
-            false
+        } catch (e: ActivityNotFoundException) {
+            refused { "no app opens it: $e" }
+        } catch (e: SecurityException) {
+            refused { "Android does not allow it: $e" }
+        } catch (e: IllegalArgumentException) {
+            refused { "a malformed intent: $e" }
         }
 
     override suspend fun installedApps(): List<AppInfo> {
@@ -611,12 +736,16 @@ class AccessibilityDeviceController(
         val policy = scaled.copy(capMs = cap, busyCapMs = minOf(timeoutMs, scaled.busyCapMs))
         settledSample = null
         minStart = SystemClock.uptimeMillis()
-        service().idleWaiter.settle(policy, waitForChange = false, sample = ::sample)
+        val start = System.nanoTime()
+        val how = service().idleWaiter.settle(policy, waitForChange = false, sample = ::sample)
+        AppLog.v(TAG) { "waited ${msSince(start)} ms for the screen to settle: ${how.name.lowercase()}" }
     }
 
     override suspend fun settleAfterAction(baseline: String?, kind: SettleKind): String {
         val (policy, _) = policies(kind, quick = false)
-        return settle(policy.scaled(SettleSpeed.scale), baseline) + awaitAppWindow()
+        val start = System.nanoTime()
+        return (settle(policy.scaled(SettleSpeed.scale), baseline) + awaitAppWindow())
+            .also { how -> AppLog.v(TAG) { "the screen settled after the $kind in ${msSince(start)} ms: $how" } }
     }
 
     override suspend fun settleQuick(baseline: String?, kind: SettleKind): QuickSettle {
@@ -627,6 +756,7 @@ class AccessibilityDeviceController(
         val elapsed = SystemClock.uptimeMillis() - start
         // Keep watching while the LLM thinks so a screen that finishes loading 1-4s later restarts immediately.
         val remaining = (full.scaled(scale).busyCapMs - elapsed).coerceAtLeast(MIN_WATCH_WINDOW_MS)
+        AppLog.v(TAG) { "quick look after the $kind in $elapsed ms: $how; watching for later changes for $remaining ms" }
         return QuickSettle(how, remaining)
     }
 
@@ -694,7 +824,10 @@ class AccessibilityDeviceController(
     override suspend fun screenHash(): Int? {
         val s = service()
         val live = read(s, SystemClock.uptimeMillis() + SCREEN_HASH_BUDGET_MS)
-        if (live.snap.truncated) return null
+        if (live.snap.truncated) {
+            AppLog.d(TAG) { "the screen could not be read in time, so it is not watched any more while the model thinks" }
+            return null
+        }
         val last = synchronized(shown) { shown.firstOrNull() }
         return if (last != null && last.stability == live.stability) last.textHash else live.textHash
     }
@@ -708,6 +841,8 @@ class AccessibilityDeviceController(
     }
 
     private companion object {
+        const val TAG = "phone"
+
         /** How far up from the named element a clickable parent is looked for (a label inside a list row). */
         const val CLICK_PARENT_DEPTH = 3
         const val TAP_MS = 50L

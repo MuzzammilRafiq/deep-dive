@@ -1,5 +1,6 @@
 package com.phoneuse.ui.chat
 
+import com.phoneuse.log.logTaps
 import com.phoneuse.i18n.tr
 import android.content.Intent
 import android.net.Uri
@@ -103,6 +104,7 @@ fun ModelSheet(
     onAuto: (() -> Unit)? = null,
 ) {
     ModalBottomSheet(
+        modifier = Modifier.logTaps("sheet"),
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),

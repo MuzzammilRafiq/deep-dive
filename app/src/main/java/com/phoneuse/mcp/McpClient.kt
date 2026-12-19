@@ -1,5 +1,7 @@
 package com.phoneuse.mcp
 
+import com.phoneuse.log.msSince
+import com.phoneuse.log.AppLog
 import com.phoneuse.i18n.tr
 import com.phoneuse.model.SseParser
 import kotlinx.coroutines.CancellationException
@@ -97,15 +99,26 @@ class McpClient(
     }
 
     suspend fun callTool(name: String, arguments: JsonObject): McpCallResult {
-        val result = request(
+        AppLog.i("mcp") { "$name $arguments" }
+        val start = System.nanoTime()
+        val result = try {
+            callRaw(name, arguments)
+        } catch (e: Exception) {
+            AppLog.w("mcp", e) { "$name failed after ${msSince(start)} ms" }
+            throw e
+        }
+        return McpCallResult(truncate(resultText(result)), (result["isError"] as? JsonPrimitive)?.booleanOrNull == true)
+            .also { AppLog.i("mcp") { "$name in ${msSince(start)} ms: $it" } }
+    }
+
+    private suspend fun callRaw(name: String, arguments: JsonObject): JsonObject =
+        request(
             "tools/call",
             buildJsonObject {
                 put("name", name)
                 put("arguments", arguments)
             },
         )
-        return McpCallResult(truncate(resultText(result)), (result["isError"] as? JsonPrimitive)?.booleanOrNull == true)
-    }
 
     /** Forgets the session; the next request initializes again. */
     fun reset() {

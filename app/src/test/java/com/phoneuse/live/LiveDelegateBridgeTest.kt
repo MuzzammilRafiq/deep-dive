@@ -314,6 +314,51 @@ class LiveDelegateBridgeTest {
         assertTrue(Rig(true).steer("Faster").text("error")!!.contains("run_phone_task"))
     }
 
+    /** From a real call: the user said "again" once, and every answer made Gemini hand it over once more. */
+    @Test
+    fun whatTheUserSaidOnceIsHandedOverOnce() = runTest {
+        for (async in listOf(true, false)) {
+            val rig = Rig(async)
+            rig.heardAt = rig.now
+            rig.now += 250
+            rig.run("Scroll down again on the current screen in X app")
+            repeat(6) {
+                rig.now += 400
+                val repeated = rig.run("Scroll down again on the current screen in X app", id = "r$it")
+                assertTrue(repeated.text("status")!!.contains("nothing was sent again"))
+                assertEquals("or its answer sets off the next one", if (async) LiveToolScheduling.SILENT else null, repeated.scheduling)
+                assertEquals(if (async) false else null, repeated.willContinue)
+                assertTrue(rig.steer("Scroll down again.").text("status")!!.contains("nothing was sent again"))
+            }
+            assertEquals(1, rig.runner.sent.size)
+            assertTrue(rig.runner.steered.isEmpty())
+
+            rig.now += 1_000
+            rig.heardAt = rig.now
+            rig.now += 10
+            rig.steer("Scroll down again")
+            assertEquals("said once more, so done once more", listOf("Scroll down again"), rig.runner.steered)
+            rig.steer("Scroll down again")
+            rig.steer("Scroll down again, then like the second post")
+            assertEquals("new words count without waiting", listOf("Scroll down again", "Scroll down again, then like the second post"), rig.runner.steered)
+
+            rig.runner.finish("Scrolled.")
+            rig.tickAfter(1_000)
+            rig.run("Scroll down again")
+            assertEquals("a new task starts over", 2, rig.runner.sent.size)
+        }
+    }
+
+    @Test
+    fun theSameTaskCanStartAgainAfterAStop() = runTest {
+        val rig = Rig(asyncTools = true)
+        rig.run("Open Maps", id = "first")
+        rig.call("stop_phone_task")
+        rig.run("Open Maps", id = "second")
+        rig.tickAfter(200)
+        assertEquals(listOf("Open Maps", "Open Maps"), rig.runner.sent.map { it.second })
+    }
+
     @Test
     fun anUpdateWaitsForAStartingRun() = runTest {
         val rig = Rig(asyncTools = true)
@@ -424,7 +469,7 @@ class LiveDelegateBridgeTest {
     }
 
     @Test
-    fun hangingUpLeavesTheTaskRunning() = runTest {
+    fun aLostCallLeavesTheTaskRunning() = runTest {
         val rig = Rig(asyncTools = true)
         rig.run()
         rig.bridge.dispose()

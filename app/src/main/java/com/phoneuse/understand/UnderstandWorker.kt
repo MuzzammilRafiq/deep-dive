@@ -1,7 +1,7 @@
 package com.phoneuse.understand
 
 import android.content.Context
-import android.util.Log
+import com.phoneuse.log.Log
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy

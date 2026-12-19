@@ -19,7 +19,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
-import android.util.Log
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.Log
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
 import kotlin.math.max
@@ -27,7 +28,9 @@ import kotlin.math.sqrt
 
 /**
  * The call's microphone and, with [playAudio], its speaker. Without it (the default) replies are read on screen: only
- * the mic opens, it never closes by itself, and the phone's own sound (audio mode, focus, route) is left alone.
+ * the mic opens, it never closes by itself, and the phone's audio mode, focus and route are left alone.
+ *
+ * Either way other apps' sound is muted while the mic listens ([MediaMute]), or Gemini would take it for the user.
  *
  * With [playAudio] it is half duplex: while Gemini's voice plays, and [ECHO_TAIL_MS] after, the mic is
  * closed, or the phone's speaker feeds it back and Gemini interrupts itself. [flushPlayback] opens it at once.
@@ -40,6 +43,7 @@ class LiveAudioEngine(
     private val playAudio: Boolean = false,
 ) : LiveAudioIO {
     private val audio = context.getSystemService(AudioManager::class.java)
+    private val media = MediaMute(AndroidMediaSound(context))
     private val lock = Any()
     @Volatile private var session: Session? = null // Written under lock.
     @Volatile private var muted = false
@@ -56,6 +60,7 @@ class LiveAudioEngine(
             throw e as? IllegalStateException ?: IllegalStateException("Couldn't open the microphone for the call.", e)
         }
         session = created
+        AppLog.d("audio") { "the mic is open, muted=$muted, plays the voice: $playAudio" }
     }
 
     override fun playPcm24k(pcm24kMono: ByteArray) {
@@ -68,6 +73,7 @@ class LiveAudioEngine(
 
     override fun setMuted(muted: Boolean) {
         this.muted = muted
+        session?.muteMedia()
     }
 
     override val isSpeaking: Boolean get() = remainingPlaybackMs > 0
@@ -75,6 +81,7 @@ class LiveAudioEngine(
     override val remainingPlaybackMs: Long get() = session?.remainingMs() ?: 0L
 
     override fun stop() = synchronized(lock) {
+        if (session != null) AppLog.d("audio") { "closing the mic" }
         session?.close()
         session = null
     }
@@ -90,6 +97,12 @@ class LiveAudioEngine(
         private var speakerThread: Thread? = null
         private var focus: AudioFocusRequest? = null
         private var deviceCallback: AudioDeviceCallback? = null
+
+        /** Headphones put on or taken off mid-call. */
+        private val mediaRoute = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = muteMedia()
+            override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = muteMedia()
+        }
         @Suppress("DEPRECATION")
         private val speakerphoneBefore = quietly("speakerphone state") { audio.isSpeakerphoneOn } ?: false
 
@@ -112,11 +125,19 @@ class LiveAudioEngine(
             mic.startRecording()
             check(mic.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Another app is using the microphone." }
             if (speaker != null) speakerThread = thread(name = "vd-live-speaker", isDaemon = true) { writeLoop(speaker) }
+            muteMedia() // Before the first sound is read.
+            quietly("watching for headphones") { audio.registerAudioDeviceCallback(mediaRoute, Handler(Looper.getMainLooper())) }
             micThread = thread(name = "vd-live-mic", isDaemon = true) { readLoop(mic) }
+        }
+
+        fun muteMedia() {
+            quietly("muting the media sound") { media.update(listening = running && !muted) }
         }
 
         fun close() {
             running = false
+            quietly("unwatching headphones") { audio.unregisterAudioDeviceCallback(mediaRoute) }
+            muteMedia()
             synchronized(playback) { resetPlayback() }
             // Stopping also ends a blocking read or write.
             quietly("stopping the mic") { record?.stop() }

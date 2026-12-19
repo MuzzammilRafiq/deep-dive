@@ -1,12 +1,16 @@
 package com.phoneuse.app
 
+import com.phoneuse.log.msSince
+import com.phoneuse.log.LogSetup
+import com.phoneuse.log.AppLog
+import com.phoneuse.agent.LoggedUserGate
 import com.phoneuse.i18n.tr
 import android.content.Context
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
+import com.phoneuse.log.Log
 import android.widget.Toast
 import com.phoneuse.agent.AgentEvent
 import com.phoneuse.agent.AgentLoop
@@ -79,6 +83,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
@@ -284,6 +289,7 @@ class AgentRunner(
         onEnd: ((RunEnd) -> Unit)? = null,
     ): Boolean {
         if (source == Source.ASSIST && PhoneUseAccessibilityService.instance?.overlay == null) {
+            AppLog.w(LOG) { "not started ($source): the accessibility service is off\n$text" }
             if (!quiet) toast(if (running.value) tr("Already running", "이미 실행 중이에요") else NO_SERVICE)
             return false
         }
@@ -305,8 +311,14 @@ class AgentRunner(
                 .also { job = it }
         }
         if (launched == null) {
+            AppLog.w(LOG) { "not started ($source): another run is going on\n$text" }
             if (!quiet) toast(tr("Already running", "이미 실행 중이에요"))
             return false
+        }
+        val startedAt = System.nanoTime()
+        AppLog.section(LOG) {
+            "▶ $source: ${text.lineSequence().first()}\n$text\n\nconversation ${conversationId ?: "new"}, ${files.size} attachments, routine ${routine?.title ?: "none"}, suggested=$suggested" +
+                "\nsaid just before: ${liveContext ?: "nothing"}\n${LogSetup.phoneState(context)}"
         }
         // A new run silences a reply still being read aloud (not a refused one, e.g. a routine firing while busy).
         ReadAloud.stop()
@@ -322,6 +334,10 @@ class AgentRunner(
             }
             // A job cancelled before its body ran has no outcome of its own.
             val outcome = if (cause != null && st.outcome == RunOutcome.FAILED && st.reply == null) RunOutcome.CANCELLED else st.outcome
+            val ended = {
+                "■ the run ended: $outcome after ${msSince(startedAt)} ms, ${st.modelCalls.get()} model calls, device used: ${st.deviceUsed}, error code: ${st.failureCode}\n${st.reply}"
+            }
+            if (outcome == RunOutcome.FINISHED || outcome == RunOutcome.CANCELLED) AppLog.i(LOG, ended) else AppLog.e(LOG, cause, ended)
             onEnd?.let { guarded("run end") { it(RunEnd(st.conversation, st.reply, outcome)) } }
         }
         launched.start()
@@ -329,12 +345,24 @@ class AgentRunner(
     }
 
     fun stop() {
+        AppLog.i(LOG) { "stop asked for, running=${running.value}" }
         job?.cancel()
     }
 
     /** Stops the run and waits until it has ended: its reply, memories and tips are written (or dropped) by then. */
     suspend fun stopAndWait() {
         job?.cancelAndJoin()
+    }
+
+    /**
+     * The user hung up, so the task the call started stops too. The phone is theirs at once, not only when the step under
+     * way has ended. A run that came from elsewhere goes on.
+     */
+    fun stopFromLive() {
+        val overlay = session
+        if (!running.value || runSource != Source.LIVE) return
+        stop()
+        overlay?.releaseNow()
     }
 
     /** The Live call that started the current run is over: the run's result is announced as any other run's. */
@@ -344,9 +372,9 @@ class AgentRunner(
 
     /** Passes [text] to the running agent; false when no run takes it (still starting, or already finishing). */
     fun steer(text: String): Boolean {
-        if (finishing || job?.isActive != true) return false
-        val queue = steering ?: return false
-        if (!queue.post(text)) return false
+        val taken = !finishing && job?.isActive == true && steering?.post(text) == true
+        AppLog.i(LOG) { (if (taken) "the user adds: " else "too late to add to the run: ") + text }
+        if (!taken) return false
         com.phoneuse.voice.AlarmTicket.interrupt()
         steps?.append(tr("Me: $text", "나: $text"))
         session?.addLine(tr("Me: $text", "나: $text"))
@@ -536,7 +564,7 @@ class AgentRunner(
                             // The waiting card is announced by announceCards (with Approve / Deny where allowed).
                             TimedUserGate(gate, TimedUserGate.ROUTINE_TIMEOUT_MS)
                         }
-                    }.let(::AutoApproveConfirmGate),
+                    }.let(::AutoApproveConfirmGate).let(::LoggedUserGate),
                     if (Environment.isExternalStorageManager()) {
                         FileTools(Environment.getExternalStorageDirectory(), AndroidExifReader())
                     } else {
@@ -766,6 +794,7 @@ class AgentRunner(
         steps = null
         // Touches come back first, before any storage work.
         e.overlay.releaseTouches()
+        if (AppLog.on && e.deviceUsed && e.outcome != RunOutcome.FINISHED && !e.serviceLost) logLastScreen()
         endProgress(e.progress)
         val id = e.conversation
         val answer = e.reply
@@ -862,6 +891,16 @@ class AgentRunner(
         } else if (summary != null && !shownLive && !returned && !uiVisible.value && !(e.cancelled && !e.serviceLost)) {
             // Not after the user's own Stop: they know, and a "Stopped" notification is noise.
             notifyResult(id, e.runTitle, summary, usageLimit)
+        }
+    }
+
+    /** How the screen looked when a run failed or was stopped, for the verbose log (the controller logs the picture). */
+    private suspend fun logLastScreen() {
+        AppLog.i(LOG) { "the screen as the run left it:" }
+        try {
+            withTimeoutOrNull(LAST_SCREEN_MS) { PhoneUseAccessibilityService.instance?.controller?.screenshot() }
+        } catch (x: Exception) {
+            AppLog.w(LOG, x) { "it could not be captured" }
         }
     }
 
@@ -996,6 +1035,8 @@ class AgentRunner(
 
     private companion object {
         const val TAG = "PhoneUse"
+        const val LOG = "run"
+        const val LAST_SCREEN_MS = 2_000L
         const val PROGRESS_FIRST_MS = 2_500L
         const val PROGRESS_EVERY_MS = 1_000L
         const val RESULT_LINGER_MS = 2000L

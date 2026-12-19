@@ -107,6 +107,9 @@ sealed interface LiveServerEvent {
         override fun hashCode(): Int = pcm24kMono.contentHashCode()
     }
     data class InputTranscript(val text: String) : LiveServerEvent
+
+    /** Gemini hears the user begin ([speaking]) or finish; not every model says so. The transcript comes at the end. */
+    data class UserVoice(val speaking: Boolean) : LiveServerEvent
     data class OutputTranscript(val text: String) : LiveServerEvent
     data class ThoughtDelta(val text: String) : LiveServerEvent
     data object TurnComplete : LiveServerEvent

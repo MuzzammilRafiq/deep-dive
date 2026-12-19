@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.Context
 import com.phoneuse.chat.ChatDb
 import com.phoneuse.chat.ChatDbSchema
+import com.phoneuse.log.LogSetup
 import com.phoneuse.phone.NotificationStore
 import com.phoneuse.proactive.ProactiveSystem
 import com.phoneuse.routine.DeferredRun
@@ -59,6 +60,7 @@ object FullWipe {
                 },
                 tr("Notifications", "알림") to { app.getSystemService(NotificationManager::class.java)?.cancelAll() },
                 tr("Temporary photos", "사진 임시 파일") to { File(app.cacheDir, "camera").deleteRecursively() },
+                tr("Logs", "로그") to { LogSetup.clear(app) },
                 // Last, after every delete: deleted text leaves the full-text segments and the free pages.
                 tr("Storage cleanup", "저장 공간 정리") to {
                     val db = ChatDb.get(app).writable

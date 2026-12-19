@@ -1,5 +1,6 @@
 package com.phoneuse.app
 
+import com.phoneuse.log.AppLog
 import com.phoneuse.i18n.tr
 import android.app.AlarmManager
 import android.app.Notification
@@ -10,7 +11,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
-import android.util.Log
+import com.phoneuse.log.Log
 import com.phoneuse.notify.Notifier
 import com.phoneuse.notify.Taps
 import com.phoneuse.understand.DigestBucket
@@ -110,6 +111,7 @@ object QuietChannel {
 /** The daily alarm: posts the summary, then sets tomorrow's. */
 class DailySummaryReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        AppLog.d("broadcast") { "DailySummaryReceiver got ${intent.action}" }
         if (intent.action != DailySummary.ACTION) return
         val result = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {

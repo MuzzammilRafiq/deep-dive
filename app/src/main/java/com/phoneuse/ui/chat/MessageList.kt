@@ -1,5 +1,6 @@
 package com.phoneuse.ui.chat
 
+import com.phoneuse.log.logTaps
 import com.phoneuse.i18n.tr
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -211,7 +212,7 @@ private fun AnswerText(text: String) {
                     },
                 ),
         )
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = c.surface) {
+        DropdownMenu(modifier = Modifier.logTaps("menu"), expanded = menu, onDismissRequest = { menu = false }, containerColor = c.surface) {
             DropdownMenuItem(text = { Text(tr("Copy", "복사"), color = c.text) }, onClick = {
                 menu = false
                 copyToClipboard(context, NotifyText.plain(text).ifBlank { text })

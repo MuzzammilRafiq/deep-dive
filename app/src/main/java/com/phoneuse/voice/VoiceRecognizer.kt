@@ -12,7 +12,8 @@ import android.speech.RecognitionListener
 import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.util.Log
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.Log
 import com.phoneuse.app.SettingsStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -61,6 +62,7 @@ class VoiceRecognizer(
 
     private fun begin(start: VoiceStart) {
         val engine = engine
+        AppLog.i("voice") { "listening with $engine: $start" }
         if (engine == VoiceEngine.Dialog) {
             emit(VoiceEvent.Failed(VoiceError.UNAVAILABLE))
             return
@@ -180,6 +182,7 @@ class VoiceRecognizer(
     }
 
     private fun emit(event: VoiceEvent) {
+        if (event is VoiceEvent.Failed) AppLog.w("voice") { "$event" } else AppLog.v("voice") { "$event" }
         _state.value = _state.value.reduce(event)
     }
 

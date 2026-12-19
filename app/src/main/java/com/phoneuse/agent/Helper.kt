@@ -1,5 +1,6 @@
 package com.phoneuse.agent
 
+import com.phoneuse.log.AppLog
 import com.phoneuse.model.InputItem
 import com.phoneuse.model.ModelClient
 import com.phoneuse.model.ModelException
@@ -110,6 +111,7 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
                 sendBackUnrun()
                 continue
             }
+            if (unrun.isNotEmpty()) AppLog.d("helper") { "only the first call of a turn runs; not run: ${unrun.joinToString { it.name }}" }
             val id = onAction(call, current)
             val result = executor.execute(call, current, fromHelper = true, onFact = { progress.recordFact(id, it) })
             progress.complete(id, call.name, result, observations, imageSent = false)

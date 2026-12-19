@@ -53,6 +53,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
+import com.phoneuse.log.TapLogged
 import com.phoneuse.app.AppGraph
 import com.phoneuse.app.ThemeMode
 import com.phoneuse.app.VoiceLanguage
@@ -108,7 +109,7 @@ class QuickAskActivity : ComponentActivity() {
             val theme by AppGraph.themeMode.collectAsState()
             PhoneUseTheme(isDark(theme ?: ThemeMode.SYSTEM)) {
                 if (mode != QuickAskMode.VOICE) {
-                    Sheet(mode, onSubmit = ::submit, onChip = ::sendChip, onMic = ::listen, onDismiss = ::finish)
+                    TapLogged("quick ask") { Sheet(mode, onSubmit = ::submit, onChip = ::sendChip, onMic = ::listen, onDismiss = ::finish) }
                 }
             }
         }

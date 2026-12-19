@@ -10,7 +10,9 @@ import android.content.IntentFilter
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityWindowInfo
 import android.os.SystemClock
-import android.util.Log
+import com.phoneuse.overlay.DockCard
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.Log
 import android.view.accessibility.AccessibilityEvent
 import com.phoneuse.BuildConfig
 import com.phoneuse.app.AppGraph
@@ -67,6 +69,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         routineWatcher = RoutineDeviceWatcher(this).also { it.start() }
         refreshIgnoredWindows()
         connections.incrementAndGet()
+        AppLog.i(LOG) { "the accessibility service connected (time ${connections.get()} in this process)" }
     }
 
     /**
@@ -113,11 +116,65 @@ class PhoneUseAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val e = event ?: return
         val type = e.eventType
+        logEvent(e)
         if (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED || type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             refreshIgnoredWindows()
         }
         // IdleWaiter keeps only the event types that mean the app's screen changed.
         idleWaiter.onEvent(e.packageName, type, e.windowId, e.className)
+    }
+
+    private var contentChanges = 0
+    private var loggedWindows = ""
+
+    /**
+     * Only while the agent or a call works with the phone: the log is about what the app does, not a record of how the
+     * phone is used.
+     */
+    private fun logsPhone(): Boolean = AppLog.on && (AppGraph.runner.running.value || AppGraph.live.state.value.active)
+
+    /** During a hand-off the user enters what the agent must not see (a password, a PIN): nothing of it is logged. */
+    private fun userHasScreen(): Boolean = overlay?.state?.value?.card is DockCard.HandOff
+
+    /** What the apps report: clicks, focus, scrolling, new screens. Content changes come by the hundred and are counted. */
+    private fun logEvent(e: AccessibilityEvent) {
+        if (!logsPhone() || e.packageName?.toString() == packageName) return
+        if (e.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            contentChanges++
+            return
+        }
+        // The windows themselves are logged where they are read (logWindows).
+        if (e.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED || userHasScreen()) return
+        val changes = contentChanges
+        contentChanges = 0
+        AppLog.v(LOG) {
+            val what = when (e.eventType) {
+                // The text stays out: it may be typed by the user, and a notification may hold a code.
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> "${e.addedCount} characters added, ${e.removedCount} removed"
+                AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> ""
+                AccessibilityEvent.TYPE_VIEW_SCROLLED -> "at ${e.scrollX}, ${e.scrollY}, items ${e.fromIndex} to ${e.toIndex} of ${e.itemCount}"
+                else -> if (e.isPassword) "(a password field)" else "\"${(e.contentDescription ?: e.text.joinToString(" ")).take(200)}\""
+            }
+            "${e.packageName}: ${AccessibilityEvent.eventTypeToString(e.eventType).removePrefix("TYPE_").lowercase()} ${e.className?.toString()?.substringAfterLast('.')} $what window=${e.windowId}" +
+                if (changes > 0) " (after $changes content changes)" else ""
+        }
+    }
+
+    /** Our own overlay, which comes and goes around every action, is left out. */
+    private fun logWindows(ws: List<AccessibilityWindowInfo>) {
+        if (!logsPhone()) return
+        val now = ws.filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }.joinToString("\n") { w ->
+            val type = when (w.type) {
+                AccessibilityWindowInfo.TYPE_APPLICATION -> "app"
+                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "keyboard"
+                AccessibilityWindowInfo.TYPE_SYSTEM -> "system"
+                else -> "type ${w.type}"
+            }
+            "$type \"${w.title ?: ""}\" id=${w.id} layer=${w.layer}" + (if (w.isActive) " active" else "") + if (w.isFocused) " focused" else ""
+        }
+        if (now == loggedWindows) return
+        loggedWindows = now
+        AppLog.v(LOG) { "windows, top first\n$now" }
     }
 
     /**
@@ -158,16 +215,19 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         idleWaiter.ignoredWindows = ignored
         idleWaiter.keyboardChanged(keyboard)
         overlay?.onHandoffWindowsChanged(ws)
+        logWindows(ws)
     }
 
-    override fun onInterrupt() = Unit
+    override fun onInterrupt() = AppLog.d(LOG) { "Android interrupted the service" }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        AppLog.w(LOG) { "the accessibility service was switched off" }
         clear()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        AppLog.i(LOG) { "the accessibility service is destroyed" }
         clear()
         scope.cancel()
         super.onDestroy()
@@ -387,6 +447,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
 
     companion object {
         const val TAG = "PhoneUse"
+        private const val LOG = "service"
         const val ACTION_DUMP = "com.phoneuse.DEBUG_DUMP"
         const val ACTION_TAP = "com.phoneuse.DEBUG_TAP"
         const val ACTION_OVERLAY = "com.phoneuse.DEBUG_OVERLAY"

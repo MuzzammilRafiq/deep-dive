@@ -1,5 +1,6 @@
 package com.phoneuse.ui.memory
 
+import com.phoneuse.log.logTaps
 import com.phoneuse.i18n.tr
 import android.widget.Toast
 import androidx.compose.foundation.background
@@ -410,7 +411,7 @@ private fun MemoryRow(
             var menu by remember { mutableStateOf(false) }
             Box {
                 IconBtn(PuIcons.More, tr("Edit or delete this memory", "이 기억 고치거나 지우기"), { menu = true }, Modifier.size(40.dp), tint = c.textSub, iconSize = 18.dp)
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = c.surface) {
+                DropdownMenu(modifier = Modifier.logTaps("menu"), expanded = menu, onDismissRequest = { menu = false }, containerColor = c.surface) {
                     DropdownMenuItem(text = { Text(tr("Edit", "고치기"), color = c.text) }, onClick = {
                         menu = false
                         onEdit()
@@ -456,6 +457,7 @@ private fun MemoryEditDialog(
     var text by rememberSaveable { mutableStateOf(initialText) }
     var kind by rememberSaveable { mutableStateOf(initialKind) }
     AlertDialog(
+        modifier = Modifier.logTaps("dialog"),
         onDismissRequest = onDismiss,
         containerColor = c.surface,
         shape = RoundedCornerShape(22.dp),

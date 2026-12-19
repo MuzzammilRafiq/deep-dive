@@ -9,6 +9,7 @@ dist/
 docs/superpowers/
 .claude/
 bench/results/
+/logs/
 docs/reviews/
 *.apk
 __pycache__/

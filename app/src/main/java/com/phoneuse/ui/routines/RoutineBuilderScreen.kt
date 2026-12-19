@@ -1,5 +1,6 @@
 package com.phoneuse.ui.routines
 
+import com.phoneuse.log.logTaps
 import com.phoneuse.i18n.tr
 import android.widget.Toast
 import androidx.compose.foundation.background
@@ -371,6 +372,7 @@ fun RoutineBuilderScreen(
     }
     if (confirmDelete && editingSaved != null) {
         AlertDialog(
+            modifier = Modifier.logTaps("dialog"),
             onDismissRequest = { confirmDelete = false },
             title = { Text(tr("Delete this routine?", "루틴을 지울까요?")) },
             text = { Text(tr("‘${d.title}’ will be deleted. Chat history stays.", "‘${d.title}’ 루틴이 지워져요. 대화 기록은 남아요.")) },
@@ -421,6 +423,7 @@ private fun AppPicker(onDismiss: () -> Unit, onPick: (String, String) -> Unit) {
     var query by remember { mutableStateOf("") }
     val shown = apps.filter { query.isBlank() || it.first.contains(query.trim(), ignoreCase = true) }
     AlertDialog(
+        modifier = Modifier.logTaps("dialog"),
         onDismissRequest = onDismiss,
         title = { Text(tr("Choose app", "앱 고르기")) },
         text = {

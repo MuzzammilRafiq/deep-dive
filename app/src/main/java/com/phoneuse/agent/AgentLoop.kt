@@ -4,6 +4,7 @@ import com.phoneuse.BuildConfig
 import com.phoneuse.chat.HistoryBuilder
 import com.phoneuse.i18n.tr
 import com.phoneuse.i18n.Lang
+import com.phoneuse.log.AppLog
 import com.phoneuse.cards.CardSpec
 import com.phoneuse.chat.ForgottenMemory
 import com.phoneuse.chat.MemoryRef
@@ -23,6 +24,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -190,6 +192,10 @@ class AgentLoop(
         attached: Boolean = images.isNotEmpty(),
         note: String? = null,
     ): Flow<AgentEvent> = flow {
+        AppLog.i(LOG) {
+            "the agent starts: ${message.lineSequence().first()}\n$message\n\nup to $maxSteps steps, ${history.size} earlier items, ${images.size} photos, " +
+                "looks at the screen first: $observeFirst, helper: ${helper != null}, third-party text so far: ${executor.thirdPartySeen}\n\nnote: ${note ?: "none"}"
+        }
         val failure = try {
             if (attached) executor.markThirdParty()
             // The user's own words, which a send's user_authorized is checked against once the run read other text.
@@ -198,18 +204,44 @@ class AgentLoop(
             loop(history, message, observeFirst, images, note)
             return@flow
         } catch (e: CancellationException) {
+            AppLog.i(LOG) { "the agent was cancelled: $e" }
             throw e
         } catch (e: ServiceUnavailableException) {
+            AppLog.e(LOG, e) { "the accessibility service went away" }
             AgentEvent.Failed(tr("Accessibility service was turned off", "접근성 서비스가 꺼졌어요"))
         } catch (e: Fail) {
+            AppLog.e(LOG, e) { "the agent failed: ${e.message} (code ${e.code})" }
             AgentEvent.Failed(e.message, e.code)
         } catch (e: Exception) {
+            AppLog.e(LOG, e) { "the agent failed on an unexpected error" }
             AgentEvent.Failed(tr("Error: ${e.message}", "오류: ${e.message}"))
         } finally {
             steering.close()
         }
         emit(failure)
+    }.onEach(::logEvent)
+
+    // Outside loop(): that method is large enough that more code in it is a risk on the device (see AgentRunner.run).
+
+    /** What the run tells the app. Streamed text is left out: the model's log has each answer whole. */
+    private fun logEvent(event: AgentEvent) {
+        when (event) {
+            is AgentEvent.TextDelta, is AgentEvent.Usage, AgentEvent.Thinking -> Unit
+            is AgentEvent.Failed -> AppLog.e(LOG) { "told the app: $event" }
+            else -> AppLog.d(LOG) { "told the app: ${event.toString().take(LOG_EVENT_CHARS)}" }
+        }
     }
+
+    private fun logStep(step: Int, input: List<InputItem>) =
+        AppLog.i(LOG) { "── step $step ── ${input.size} items, ${inputSize(input)} characters so far" }
+
+    private fun logRestart(times: Int) =
+        AppLog.d(LOG) { "the screen changed while the model was thinking (time $times): its answer is dropped and it is shown the new screen" }
+
+    private fun logNotRun(call: InputItem.FunctionCall, why: String) = AppLog.w(LOG) { "${call.name} ${call.argumentsJson}\n$why" }
+
+    private fun logOverflow(error: ModelException, again: Boolean) =
+        AppLog.w(LOG) { "the input is too long for the model (${error.message})" + if (again) "; still too long after cutting it down" else "; cutting it down and trying again" }
 
     private class Fail(override val message: String, val code: String? = null) : Exception(message)
 
@@ -335,6 +367,7 @@ class AgentLoop(
             addSteering(input)
             if (step >= maxSteps) throw Fail(tr("Step limit exceeded", "단계 한도 초과"))
             step++
+            logStep(step, input)
             emit(AgentEvent.Thinking)
             trimToBudget()
 
@@ -347,6 +380,7 @@ class AgentLoop(
                 val next = try {
                     streamTurn(request, watch.takeIf { restarts < Speculation.MAX_RESTARTS })
                 } catch (e: Overflow) {
+                    logOverflow(e.error, overflowRetried)
                     // Too long for the model after all: cut down to the last couple of steps and try once more.
                     if (overflowRetried || !compact(MIN_KEEP_STEPS)) throw Fail(ModelRetry.message(e.error))
                     overflowRetried = true
@@ -360,6 +394,7 @@ class AgentLoop(
                 }
                 // The screen changed after the model was sent it: show the new one and ask again.
                 restarts++
+                logRestart(restarts)
                 val observed = executor.observe()
                 observations.refresh(if (executor.canDescribeScreen(observed)) observed.screen else null, treeOnly = observed.screenshot == null)
                 observed.screen?.let { current = it }
@@ -427,6 +462,7 @@ class AgentLoop(
                 // After a finish that the user's new instruction overrode, the rest of the turn is not run either.
                 if (ended || runs.none { it === call }) {
                     input += call
+                    logNotRun(call, if (ended) AFTER_FINISH else ONE_ACTION)
                     addOutput(InputItem.FunctionOutput(call.callId, if (ended) AFTER_FINISH else ONE_ACTION), null)
                     continue
                 }
@@ -446,6 +482,7 @@ class AgentLoop(
                 if (call.name in LOOP_GUARDED) {
                     journal.loopRefusal(journalAction, current)?.let { refusal ->
                         recorder.loopSeen()
+                        logNotRun(call, refusal)
                         input += call
                         addOutput(InputItem.FunctionOutput(call.callId, refusal), null)
                         continue
@@ -846,6 +883,8 @@ class AgentLoop(
     }
 
     private companion object {
+        private const val LOG = "agent"
+        private const val LOG_EVENT_CHARS = 4_000
         private val LINK_IN_LABEL = Regex("""(?i)(?:^[a-z][a-z\d+.-]*:\S*$|\b[a-z][a-z\d+.-]*://|\bandroid\.settings\.)""")
 
         const val ONE_ACTION = "NOT RUN: one phone action per turn (update_plan and data tools may go along with it). Call it again if it is still needed on the screen above."

@@ -20,7 +20,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.CalendarContract
-import android.util.Log
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.Log
 
 /**
  * Device triggers (charger, Bluetooth, headset, Wi-Fi) and calendar changes. Dynamic receivers only arrive
@@ -45,6 +46,7 @@ class RoutineDeviceWatcher(private val context: Context) {
         startedAt = SystemClock.elapsedRealtime()
         val r = object : BroadcastReceiver() {
             override fun onReceive(c: Context, intent: Intent) {
+                AppLog.d("broadcast") { "RoutineDeviceWatcher got ${intent.action}" }
                 when (intent.action) {
                     Intent.ACTION_POWER_CONNECTED -> RoutineEngine.onDevice(DeviceKind.CHARGER_CONNECTED, null)
                     Intent.ACTION_HEADSET_PLUG -> if (!isInitialStickyBroadcast && intent.getIntExtra("state", 0) == 1) {

@@ -1,5 +1,6 @@
 package com.phoneuse.live
 
+import com.phoneuse.log.AppLog
 import com.phoneuse.agent.bool
 import com.phoneuse.agent.str
 import com.phoneuse.app.AgentRunner
@@ -215,6 +216,10 @@ class LiveDelegateBridge(
     /** Updates the run could not take yet; those it never takes become the next task. */
     private val updates = mutableListOf<String>()
 
+    /** What the current run was asked so far, and when that last grew: see [repeats]. */
+    private val handed = mutableListOf<String>()
+    private var handedAt = 0L
+
     /** Approval requests and results, waiting until nobody is talking. */
     private val notes = ArrayDeque<Note>()
     private var lastToldAt = 0L
@@ -222,8 +227,10 @@ class LiveDelegateBridge(
 
     /** Answers one function call from the voice model. */
     fun handle(call: LiveToolCall) {
+        AppLog.i("live") { "Gemini calls ${call.name} ${call.args} (${call.id})" }
         // The voice model answers the function's result aloud, so a note now would talk over it.
         lastToldAt = now()
+        if (repeats(call)) return respondToRepeat(call)
         val response = try {
             when (call.name) {
                 RUN_PHONE_TASK -> return start(call)
@@ -238,6 +245,37 @@ class LiveDelegateBridge(
         }
         respond(LiveToolResponse(call.id, call.name, response))
     }
+
+    /**
+     * Whether [call] only asks again for what the running task was already asked. Every answer to a call makes the voice
+     * model speak once more, and at times it calls again instead: one "again" from the user became 13 hand-overs. So what
+     * says nothing new counts only when the user has spoken since.
+     */
+    fun repeats(call: LiveToolCall): Boolean {
+        val text = when (call.name) {
+            RUN_PHONE_TASK -> call.args["task"]
+            STEER_PHONE_TASK -> call.args["instruction"]
+            else -> return false
+        }.let { (it as? JsonPrimitive)?.content.orEmpty() }
+        if (run == null || lastHeardAt() > handedAt) return false
+        val said = wordsOf(text)
+        return said.isNotEmpty() && handed.any { wordsOf(it).containsAll(said) }
+    }
+
+    private fun respondToRepeat(call: LiveToolCall) {
+        AppLog.w("live") { "not passed on: the task was already asked this, and the user has said nothing since" }
+        val silent = asyncTools && call.name == RUN_PHONE_TASK
+        respond(
+            LiveToolResponse(
+                call.id, call.name, data("status", "It already has this; nothing was sent again. Stay quiet until the result arrives."),
+                willContinue = if (silent) false else null,
+                // Silent, or this answer would set off the next repeat.
+                scheduling = if (silent) LiveToolScheduling.SILENT else null,
+            ),
+        )
+    }
+
+    private fun wordsOf(text: String): Set<String> = WORD.findAll(text.lowercase()).map { it.value }.toSet()
 
     /** Approve or Deny tapped on screen: the tap itself is the user's answer, so no guard applies. */
     fun answerApprovalFromUi(approved: Boolean): Boolean {
@@ -266,7 +304,10 @@ class LiveDelegateBridge(
         (listOfNotNull(run) + notes.map { it.run }).forEach { if (it.callId in ids) it.detached = true }
     }
 
-    /** The call is over; a task still running carries on by itself and answers in the chat. */
+    /**
+     * The bridge's part is over: the connection was lost, or the call controls the phone itself now. A task still running
+     * carries on by itself and answers in the chat; hanging up stops it ([AgentRunner.stopFromLive]).
+     */
     fun dispose() {
         runner.leave()
         run = null
@@ -304,13 +345,21 @@ class LiveDelegateBridge(
         val started = Run(callId, task, now(), backendName().ifBlank { "Agent" })
         if (!runner.send(conversationId, task, recentContext())) return null
         run = started
+        handed.clear()
+        noteHanded(task)
         report()
         return started
+    }
+
+    private fun noteHanded(text: String) {
+        handed += text
+        handedAt = now()
     }
 
     private fun steer(text: String): JsonObject {
         if (text.isEmpty()) return error("Say what to change.")
         val run = run ?: return error("The phone agent isn't working on anything. Use $RUN_PHONE_TASK.")
+        noteHanded(text)
         if (run.stopped) {
             updates += text
             return data("status", "The phone agent starts on it in a moment.")
@@ -367,6 +416,7 @@ class LiveDelegateBridge(
         val run = run ?: return error("The phone agent isn't working on anything.")
         run.stopped = true
         updates.clear()
+        handed.clear() // The same may be wanted after all.
         runner.stop()
         return data("status", "Stopped.")
     }
@@ -413,6 +463,7 @@ class LiveDelegateBridge(
     }
 
     private fun finish(run: Run, end: DelegateResult) {
+        AppLog.i("live") { "the handed-over task ended: failed=${end.failed} stopped=${end.stopped}\n${end.text}" }
         val text = end.text?.let(::speakable)?.ifEmpty { null }
         val bad = end.failed || end.stopped
         val result = text ?: if (bad) "The task failed without saying why." else "Done, without an answer."
@@ -507,6 +558,7 @@ private val TABLE_ROW = Regex("^[ \\t]*\\|(.*)\\|[ \\t]*$", RegexOption.MULTILIN
 private val BULLET = Regex("^[ \\t]*[-+][ \\t]+", RegexOption.MULTILINE)
 private val MARKS = Regex("[*_#>]+")
 private val SPACES = Regex("\\s+")
+private val WORD = Regex("[\\p{L}\\p{M}\\p{N}]+")
 
 /**
  * A reply as the voice model gets it: no markdown, code or links, and at most about [MAX_SPOKEN_CHARS] characters.

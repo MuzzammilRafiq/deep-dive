@@ -4,8 +4,14 @@ package com.phoneuse.service
 internal object VisualHash {
     const val SIZE = 128
 
-    fun of(pixels: IntArray): Long {
-        var hash = 17L
+    fun of(pixels: IntArray): Long = ofTiles(tiles(pixels))
+
+    fun ofTiles(tiles: IntArray): Long = tiles.fold(17L) { hash, tile -> hash * 65599 + tile }
+
+    /** Row by row, as [com.phoneuse.screen.PictureTiles] wants them. */
+    fun tiles(pixels: IntArray): IntArray {
+        val tiles = IntArray((SIZE / 4) * (SIZE / 4))
+        var next = 0
         for (y in 0 until SIZE step 4) for (x in 0 until SIZE step 4) {
             var red = 0
             var green = 0
@@ -16,9 +22,8 @@ internal object VisualHash {
                 green += pixel ushr 8 and 255
                 blue += pixel and 255
             }
-            val tile = ((red / 128) shl 10) or ((green / 128) shl 5) or (blue / 128)
-            hash = hash * 65599 + tile
+            tiles[next++] = ((red / 128) shl 10) or ((green / 128) shl 5) or (blue / 128)
         }
-        return hash
+        return tiles
     }
 }

@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.material3.Icon
+import com.phoneuse.log.TapLogged
 import com.phoneuse.app.AppGraph
 import com.phoneuse.app.ThemeMode
 import com.phoneuse.i18n.tr
@@ -79,18 +80,20 @@ class QuickActionsConfigActivity : ComponentActivity() {
         setContent {
             val theme by AppGraph.themeMode.collectAsState()
             PhoneUseTheme(isDark(theme ?: ThemeMode.SYSTEM)) {
-                Editor(
-                    initial = store.tiles(),
-                    custom = store.custom.collectAsState().value != null,
-                    onSave = { tiles ->
-                        store.save(tiles)
-                        done()
-                    },
-                    onReset = {
-                        store.reset()
-                        done()
-                    },
-                )
+                TapLogged("quick actions editor") {
+                    Editor(
+                        initial = store.tiles(),
+                        custom = store.custom.collectAsState().value != null,
+                        onSave = { tiles ->
+                            store.save(tiles)
+                            done()
+                        },
+                        onReset = {
+                            store.reset()
+                            done()
+                        },
+                    )
+                }
             }
         }
     }

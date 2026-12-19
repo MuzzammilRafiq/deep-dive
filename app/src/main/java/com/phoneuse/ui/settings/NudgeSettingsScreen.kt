@@ -1,5 +1,6 @@
 package com.phoneuse.ui.settings
 
+import com.phoneuse.log.logTaps
 import com.phoneuse.i18n.tr
 import android.Manifest
 import android.content.Intent
@@ -281,6 +282,7 @@ private fun ValueLine(title: String, value: String, first: Boolean = false, onCl
 private fun Choices(title: String, options: List<String>, selected: Int, onDismiss: () -> Unit, onPick: (Int) -> Unit) {
     val c = pu
     AlertDialog(
+        modifier = Modifier.logTaps("dialog"),
         onDismissRequest = onDismiss,
         containerColor = c.surface,
         shape = RoundedCornerShape(22.dp),

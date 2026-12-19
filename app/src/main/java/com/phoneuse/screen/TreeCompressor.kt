@@ -21,6 +21,8 @@ data class CompressedScreen(
     val captureBlocked: Boolean = false,
     /** Computed on the unmarked frame. Null for text-only observations. */
     val visualHash: Long? = null,
+    /** The same frame, coarsely, to compare one spot of it; null when it was not kept. */
+    val picture: PictureTiles? = null,
 ) {
     val coordinates = ScreenCoordinates(displayWidth, displayHeight)
     /** Where to touch element [index]: the centre of its bounds clipped to the display. */
@@ -74,6 +76,10 @@ object TreeCompressor {
             continues,
         )
     }
+
+    /** [compress] without the status and navigation bar, unless the shade is open or there is no app to list. */
+    fun compressApps(s: ScreenSnapshot): CompressedScreen =
+        compress(if (s.activeIsSystem || s.appRoots.isEmpty()) s else s.copy(roots = s.appRoots))
 
     private fun line(i: Int, e: Entry, s: ScreenSnapshot, coordinates: ScreenCoordinates): String {
         val n = e.node

@@ -282,6 +282,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Settings > Logs > View logs: the verbose log's own pages. -->
+        <activity
+            android:name=".log.LogActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode|fontScale"
+            android:exported="false"
+            android:theme="@style/Theme.PhoneUse" />
+
         <!-- Gemini Live ongoing voice call service: keeps mic and WebSocket alive while controlling other apps. -->
         <service
             android:name=".live.LiveCallService"

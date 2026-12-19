@@ -2,6 +2,7 @@ package com.phoneuse.app
 
 import com.phoneuse.auth.SettingsPlanStore
 import com.phoneuse.model.ChatCompletionsClient
+import com.phoneuse.model.LoggedModelClient
 import com.phoneuse.model.ModelAuth
 import com.phoneuse.model.ModelClient
 import com.phoneuse.model.ModelOptions
@@ -27,7 +28,7 @@ sealed interface ModelBackend {
         override val mode get() = AuthMode.CHATGPT
 
         override fun client(options: ModelOptions, http: OkHttpClient): ModelClient =
-            OpenAiResponsesClient(auth, options, http)
+            LoggedModelClient(OpenAiResponsesClient(auth, options, http), options)
     }
 
     /** Gemini, through its Chat Completions endpoint. */
@@ -37,7 +38,7 @@ sealed interface ModelBackend {
 
         // Fast mode and hosted web search are OpenAI's.
         override fun client(options: ModelOptions, http: OkHttpClient): ModelClient =
-            ChatCompletionsClient(endpoint, apiKey, options.copy(fast = false, webSearch = false), http)
+            options.copy(fast = false, webSearch = false).let { LoggedModelClient(ChatCompletionsClient(endpoint, apiKey, it, http), it) }
     }
 }
 

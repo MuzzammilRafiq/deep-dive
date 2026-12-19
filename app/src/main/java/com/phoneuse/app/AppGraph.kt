@@ -15,12 +15,17 @@ import com.phoneuse.chat.SqliteConversationSearch
 import com.phoneuse.connectors.ConnectorStore
 import com.phoneuse.connectors.Connectors
 import com.phoneuse.files.AttachmentStore
+import com.phoneuse.live.AndroidMediaSound
 import com.phoneuse.live.AndroidLiveForegroundHost
 import com.phoneuse.live.GeminiLiveClient
 import com.phoneuse.live.GeminiLiveController
 import com.phoneuse.live.LiveAudioEngine
 import com.phoneuse.live.LiveSessionController
 import com.phoneuse.live.NoOpLiveSessionController
+import com.phoneuse.live.MediaMute
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.HttpLog
+import com.phoneuse.log.Log
 import com.phoneuse.memory.SqliteMemoryStore
 import com.phoneuse.usage.UsageStore
 import com.phoneuse.ui.chat.ConversationDrafts
@@ -82,6 +87,7 @@ object AppGraph {
     fun init(context: Context) {
         val app = context.applicationContext
         settings = SettingsStore(app)
+        scope.launch { logSettings() }
         // Runs at every start and does nothing once they are gone; a failure just tries again next start.
         scope.launch { runCatching { settings.dropRetiredSecrets() } }
         scope.launch { runCatching { settings.dropRetiredPrefs() } }
@@ -92,7 +98,7 @@ object AppGraph {
         scope.launch {
             settings.themeMode
                 .catch { e ->
-                    android.util.Log.w("AppGraph", "reading the theme failed", e)
+                    Log.w("AppGraph", "reading the theme failed", e)
                     emit(ThemeMode.SYSTEM)
                 }
                 .collect { theme.value = it }
@@ -118,6 +124,8 @@ object AppGraph {
             .readTimeout(120, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .callTimeout(180, TimeUnit.SECONDS)
+            .addInterceptor(HttpLog.interceptor)
+            .eventListenerFactory(HttpLog.events)
             .build()
         val sqliteChats = SqliteChatRepository(app)
         chats = sqliteChats
@@ -126,7 +134,7 @@ object AppGraph {
             try {
                 AttachmentStore(app).sweep(sqliteChats.attachmentFiles())
             } catch (e: Exception) {
-                android.util.Log.w("AppGraph", "attachment sweep failed", e)
+                Log.w("AppGraph", "attachment sweep failed", e)
             }
         }
         // Notification history past its 7 days goes even when no notification arrives (access revoked).
@@ -134,7 +142,7 @@ object AppGraph {
             try {
                 com.phoneuse.phone.NotificationStore.get(app).prune()
             } catch (e: Exception) {
-                android.util.Log.w("AppGraph", "notification prune failed", e)
+                Log.w("AppGraph", "notification prune failed", e)
             }
         }
         usage = UsageStore(app)
@@ -142,9 +150,10 @@ object AppGraph {
         connectors = Connectors(
             http,
             ConnectorStore(read = { settings.readSecret(it) }, write = { k, v -> settings.writeSecret(k, v) }),
-            log = { android.util.Log.w("Connectors", it) },
+            log = { Log.w("Connectors", it) },
         )
         runner = AgentRunner(app, settings, http, chats, uiVisible, usage, memories, memories, SqliteConversationSearch(app), connectors, routes = memories)
+        MediaMute(AndroidMediaSound(app)).giveBack()
         live = GeminiLiveController(
             context = app,
             settings = settings,
@@ -168,7 +177,7 @@ object AppGraph {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                android.util.Log.w("AppGraph", "marking interrupted runs failed", e)
+                Log.w("AppGraph", "marking interrupted runs failed", e)
             }
         }
         // Routines: alarms, geofences and deferred runs; needs the runner.
@@ -192,8 +201,22 @@ object AppGraph {
                 try {
                     DailySummary.schedule(app, minute)
                 } catch (e: Exception) {
-                    android.util.Log.w("AppGraph", "scheduling the daily summary failed", e)
+                    Log.w("AppGraph", "scheduling the daily summary failed", e)
                 }
+            }
+        }
+    }
+
+    /** The settings in the verbose log: all of them once, then each change. Never the secrets or what the user wrote about themselves. */
+    private suspend fun logSettings() {
+        var before: Map<String, String>? = null
+        settings.forLog.catch { Log.w("AppGraph", "reading the settings for the log failed", it) }.collect { now ->
+            val old = before
+            before = now
+            if (old == null) {
+                AppLog.i("settings") { "settings at start\n" + now.entries.joinToString("\n") { (k, v) -> "$k = $v" } }
+            } else {
+                for (key in old.keys + now.keys) if (old[key] != now[key]) AppLog.i("settings") { "$key: ${old[key]} → ${now[key]}" }
             }
         }
     }
@@ -240,7 +263,7 @@ object AppGraph {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            android.util.Log.w("AppGraph", "pruning conversations failed", e)
+            Log.w("AppGraph", "pruning conversations failed", e)
         }
     }
 }

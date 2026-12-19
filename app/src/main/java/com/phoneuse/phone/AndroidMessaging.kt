@@ -69,7 +69,7 @@ class AndroidSmsSource(private val context: Context) : SmsSource {
         } catch (e: SecurityException) {
             throw e
         } catch (e: Exception) {
-            android.util.Log.w("AndroidSmsSource", "MMS query failed", e)
+            com.phoneuse.log.Log.w("AndroidSmsSource", "MMS query failed", e)
             emptyList()
         }
         MmsMerge.merge(sms, mms, since, query, limit)

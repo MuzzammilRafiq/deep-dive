@@ -1,6 +1,6 @@
 package com.phoneuse.app
 
-import android.util.Log
+import com.phoneuse.log.Log
 import com.phoneuse.agent.AgentEvent
 import com.phoneuse.agent.AppInfo
 import com.phoneuse.agent.DeviceController

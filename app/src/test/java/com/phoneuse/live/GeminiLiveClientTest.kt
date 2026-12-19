@@ -75,7 +75,7 @@ class GeminiLiveClientTest {
         )
         assertEquals(json("{}"), setup.at("inputAudioTranscription"))
         assertEquals(json("{}"), setup.at("outputAudioTranscription"))
-        assertEquals(json("""{"slidingWindow":{}}"""), setup.at("contextWindowCompression"))
+        assertEquals(json("""{"triggerTokens":"60000","slidingWindow":{"targetTokens":"30000"}}"""), setup.at("contextWindowCompression"))
         assertEquals(json("{}"), setup.at("sessionResumption"))
     }
 
@@ -171,6 +171,13 @@ class GeminiLiveClientTest {
         assertEquals(listOf(LiveServerEvent.Interrupted), parse("""{"serverContent":{"interrupted":true}}"""))
         assertEquals(listOf(LiveServerEvent.TurnComplete), parse("""{"serverContent":{"turnComplete":true}}"""))
         assertTrue(parse("""{"serverContent":{"turnComplete":false,"generationComplete":true}}""").isEmpty())
+    }
+
+    @Test
+    fun theUsersVoice() {
+        assertEquals(listOf(LiveServerEvent.UserVoice(true)), parse("""{"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0.760s"}}"""))
+        assertEquals(listOf(LiveServerEvent.UserVoice(false)), parse("""{"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"2.360s"}}"""))
+        assertTrue(parse("""{"voiceActivity":{"type":"TYPE_UNSPECIFIED"}}""").isEmpty())
     }
 
     @Test

@@ -3,7 +3,9 @@ package com.phoneuse.live
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
-import android.util.Log
+import com.phoneuse.log.LogSetup
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.Log
 import com.phoneuse.app.AgentRunner
 import com.phoneuse.app.AuthMode
 import com.phoneuse.app.ModelProviders
@@ -132,6 +134,15 @@ class GeminiLiveController(
         var userLine: String? = null
         var assistantLine: String? = null
 
+        /** Gemini called a function in this turn: it is not done yet, whatever it says beside it. */
+        var acting = false
+
+        /** The user is talking, as far as Gemini tells. */
+        var speaking = false
+
+        /** How often Gemini was told, since the user last spoke, that it announced a step without taking it. */
+        var reminders = 0
+
         /** The newest transcript line when a task was last handed over; what came before is in its chat or context. */
         var sharedLine: String? = null
 
@@ -147,6 +158,7 @@ class GeminiLiveController(
     override fun start(conversationId: Long?) {
         scope.launch {
             if (call != null) return@launch
+            AppLog.section(LOG) { "☎ Live call, conversation ${conversationId ?: "none"}\n${LogSetup.phoneState(context)}" }
             val c = Call(conversationId)
             call = c
             _state.update {
@@ -160,13 +172,19 @@ class GeminiLiveController(
     }
 
     override fun stop() {
+        AppLog.i(LOG) { "hanging up" }
         scope.launch {
-            call?.let { hangUp(it) }
+            call?.let {
+                // Also a task handed over before the call switched to Direct mode. One whose connection drops goes on.
+                runner.stopFromLive()
+                hangUp(it)
+            }
             _state.update { it.copy(status = LiveStatus.IDLE, error = null) }
         }
     }
 
     override fun setMuted(muted: Boolean) {
+        AppLog.i(LOG) { "muted=$muted" }
         _state.update { it.copy(muted = muted, micLevel = if (muted) 0f else it.micLevel) }
         scope.launch { call?.audio?.setMuted(_state.value.muted) }
     }
@@ -174,6 +192,7 @@ class GeminiLiveController(
     override fun toggleMute() = setMuted(!_state.value.muted)
 
     override fun interrupt() {
+        AppLog.i(LOG) { "the user interrupts the answer" }
         scope.launch {
             val c = call ?: return@launch
             // Only a turn still arriving has a rest to drop; otherwise this would swallow the next one.
@@ -193,12 +212,14 @@ class GeminiLiveController(
             c.userLine = null
             addLine(LiveTranscriptLine.Role.USER, said)
             c.lastHeardAt = now()
+            c.reminders = 0
             c.direct?.gate?.hear(said, typed = true)
             c.transport?.sendClientText(said, turnComplete = true)
         }
     }
 
     override fun answerApproval(approved: Boolean) {
+        AppLog.i(LOG) { "answered on the screen: approved=$approved" }
         scope.launch {
             val c = call ?: return@launch
             if (c.direct?.gate?.answerApproval(approved) != true) c.bridge?.answerApprovalFromUi(approved)
@@ -247,6 +268,7 @@ class GeminiLiveController(
     /** Opens a (new) connection for [mode]. [opener] is sent once it is up, for Gemini to answer. */
     private suspend fun connect(c: Call, mode: LiveTaskMode, opener: String?) {
         val attempt = ++c.attempt
+        AppLog.i(LOG) { "connecting, attempt $attempt, mode $mode" }
         c.mode = mode
         c.connection?.cancel()
         c.direct?.invalidateScreen()
@@ -254,6 +276,7 @@ class GeminiLiveController(
         c.connected = false
         c.replying = false
         c.dropTurn = false
+        c.speaking = false
         c.replaceBy = 0
         // Nothing may reach the old one during the reads below.
         c.transport = null
@@ -388,8 +411,13 @@ class GeminiLiveController(
                 c.direct?.gate?.assistantSpoke()
                 refresh(c)
             }
+            is LiveServerEvent.UserVoice -> {
+                c.speaking = event.speaking
+                if (event.speaking) showScreenAsItIs(c)
+            }
             is LiveServerEvent.InputTranscript -> {
                 c.lastHeardAt = now()
+                c.reminders = 0
                 c.direct?.gate?.hear(event.text)
                 c.userLine = grow(c.userLine, LiveTranscriptLine.Role.USER, event.text)
             }
@@ -400,7 +428,11 @@ class GeminiLiveController(
                 c.audio?.flushPlayback()
                 endTurn(c)
             }
-            LiveServerEvent.TurnComplete -> endTurn(c)
+            LiveServerEvent.TurnComplete -> {
+                val answer = if (c.acting) null else lineText(c.assistantLine)
+                endTurn(c)
+                if (answer != null && !remindOfStep(c, answer)) c.direct?.handBack()
+            }
             is LiveServerEvent.ToolCalls -> onToolCalls(c, event.calls)
             is LiveServerEvent.ToolCallCancellation -> {
                 c.direct?.cancelCalls(event.ids)
@@ -418,6 +450,7 @@ class GeminiLiveController(
     }
 
     private fun onConnected(c: Call, opener: String?) {
+        AppLog.i(LOG) { "the session is set up; the user can talk" }
         c.connected = true
         c.everConnected = true
         c.greeted = true // No greeting: the user can talk at once.
@@ -444,16 +477,21 @@ class GeminiLiveController(
         c.dropTurn = false
         c.userLine = null
         c.assistantLine = null
+        c.acting = false
         refresh(c)
     }
 
     private fun onToolCalls(c: Call, calls: List<LiveToolCall>) {
         val transport = c.transport ?: return
-        for (call in calls) addLine(
-            LiveTranscriptLine.Role.TOOL,
-            if (call.name == STEER_PHONE_TASK) "Updating the task: ${clip((call.args["instruction"] as? JsonPrimitive)?.content.orEmpty(), 200)}" else describe(call),
-        )
-        c.bridge?.let { bridge -> return calls.forEach(bridge::handle) }
+        c.acting = true
+        for (call in calls) {
+            // One by one: whether a call repeats another depends on what became of that one.
+            if (c.bridge?.repeats(call) != true) addLine(
+                LiveTranscriptLine.Role.TOOL,
+                if (call.name == STEER_PHONE_TASK) "Updating the task: ${clip((call.args["instruction"] as? JsonPrimitive)?.content.orEmpty(), 200)}" else describe(call),
+            )
+            c.bridge?.handle(call)
+        }
         val direct = c.direct ?: return
         c.scope.launch {
             var readScreen = false
@@ -468,24 +506,49 @@ class GeminiLiveController(
                     continue
                 }
                 val outcome = direct.execute(call) ?: continue
-                readScreen = readScreen || "screen" in outcome.responseJson
+                readScreen = readScreen || outcome.changesScreen
                 // A session replaced meanwhile does not know this call; its model looks at the screen again.
                 if (c.transport !== transport) return@launch
                 // The picture first: the response is what makes the model go on.
                 if (!transport.sendDirectResult(call, outcome)) {
                     direct.invalidateScreen()
-                } else if ("screen" in outcome.responseJson) {
-                    direct.watchScreen(idle = { c.transport === transport && c.idle && c.lateResults.isEmpty() }) { update ->
-                        if (update.screenshotJpeg != null && !transport.sendImageJpeg(update.screenshotJpeg)) {
-                            false
-                        } else {
-                            transport.sendClientText("[screen update] ${update.responseJson}", turnComplete = false)
-                            true
-                        }
-                    }
+                } else if (outcome.changesScreen) {
+                    direct.watchScreen(idle = { c.mayUpdate(transport) }) { sendScreenUpdate(transport, it) }
                 }
             }
         }
+    }
+
+    private fun Call.mayUpdate(to: LiveTransport): Boolean = transport === to && idle && lateResults.isEmpty()
+
+    /** Adds the new screen to what Gemini knows; it does not answer that. */
+    private fun sendScreenUpdate(transport: LiveTransport, update: DirectToolOutcome): Boolean {
+        if (update.screenshotJpeg != null && !transport.sendImageJpeg(update.screenshotJpeg)) return false
+        transport.sendClientText("[screen update] ${update.responseJson}", turnComplete = false)
+        return true
+    }
+
+    /** The user starts to talk, and may have used the phone since Gemini last saw it. */
+    private fun showScreenAsItIs(c: Call) {
+        val transport = c.transport ?: return
+        c.direct?.showIfChanged(idle = { c.mayUpdate(transport) }) { sendScreenUpdate(transport, it) }
+    }
+
+    /**
+     * Gemini ended its work in Direct mode with a mere announcement ("Typing OpenAI."): it is told that nothing was done,
+     * and goes on. True when it was. Only a few times per request, and not while the user is talking: they come first.
+     */
+    private fun remindOfStep(c: Call, answer: String): Boolean {
+        val transport = c.transport ?: return false
+        if (c.direct == null || c.speaking || c.reminders >= MAX_REMINDERS || !announcesStep(answer)) return false
+        c.reminders++
+        Log.w(TAG, "Gemini said \"$answer\" but called nothing; reminding it (${c.reminders})")
+        transport.sendClientText(
+            "[app] You said \"$answer\" but called no tool, so nothing happened on the phone after the last tool result. If the " +
+                "request is not finished, make the next tool call now. If it is, say what was done.",
+        )
+        awaitReply(c)
+        return true
     }
 
     // ---- while the call runs ------------------------------------------------------------------------
@@ -518,7 +581,12 @@ class GeminiLiveController(
             IMAGE_FAILED
         } else outcome.responseJson
         transport.sendClientText("[action result] $result")
-        c.replying = true // Until its answer arrives, so that nothing else is told into the gap.
+        awaitReply(c)
+    }
+
+    /** Gemini was told something it answers: it counts as replying already, so that nothing else is told into the gap. */
+    private fun awaitReply(c: Call) {
+        c.replying = true
         c.scope.launch {
             delay(REPLY_WAIT_MS)
             if (c.audio?.isSpeaking != true && c.assistantLine == null) c.replying = false
@@ -542,7 +610,10 @@ class GeminiLiveController(
                 elapsedSeconds = if (c.connectedAt == 0L) 0 else ((now() - c.connectedAt) / 1000).toInt(),
             )
         }
-        if (status != before) showNotification(_state.value)
+        if (status != before) {
+            AppLog.d(LOG) { "$before → $status" }
+            showNotification(_state.value)
+        }
     }
 
     private fun showActivity(c: Call, activity: String?) {
@@ -579,6 +650,7 @@ class GeminiLiveController(
     /** Ends the call and frees everything it held; the transcript stays on screen until the next one. */
     private fun hangUp(c: Call) {
         if (call !== c) return
+        AppLog.i(LOG) { "the call is over after ${if (c.connectedAt == 0L) 0 else (now() - c.connectedAt) / 1000} s, ${c.attempt} connections" }
         call = null
         quietly("the tools") { closeTools(c) }
         val transport = c.transport
@@ -607,6 +679,8 @@ class GeminiLiveController(
         _state.update { it.copy(transcript = (it.transcript + line).takeLast(MAX_LINES)) }
         return line.id
     }
+
+    private fun lineText(id: String?): String? = _state.value.transcript.find { it.id == id }?.text
 
     private var lineCount = 0L
 
@@ -650,6 +724,7 @@ class GeminiLiveController(
 
     private companion object {
         const val TAG = "GeminiLive"
+        const val LOG = "live"
         const val TICK_MS = 200L
         const val CONNECT_TIMEOUT_MS = 20_000L
 
@@ -658,6 +733,9 @@ class GeminiLiveController(
 
         /** How long Gemini gets to start its answer to a late result before something else is told. */
         const val REPLY_WAIT_MS = 1_500L
+
+        /** More than this and Gemini is not going to take the step; the user had better hear nothing more of it. */
+        const val MAX_REMINDERS = 2
         const val DEFAULT_GO_AWAY_SECONDS = 5.0
         const val GO_AWAY_MARGIN_MS = 2_000L
         const val MAX_LINES = 200

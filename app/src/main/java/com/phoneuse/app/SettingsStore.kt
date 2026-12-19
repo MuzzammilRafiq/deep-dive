@@ -71,6 +71,17 @@ class SettingsStore internal constructor(
 ) {
     constructor(context: Context, secrets: SecretBox = KeystoreSecretBox()) : this(context.applicationContext.dataStore, secrets)
 
+    /**
+     * What is set, for the verbose log: name to value. Secrets say only that they are there, and so does what the user
+     * wrote about themselves.
+     */
+    internal val forLog: Flow<Map<String, String>> = store.data.map { prefs ->
+        prefs.asMap().entries.associate { (key, value) ->
+            val private = key.name.startsWith("secret_") || key == ABOUT_ME || key == CALL_NAME || key in RETIRED_SECRETS
+            key.name to if (private) "(set, not logged)" else value.toString()
+        }.toSortedMap()
+    }
+
     val authMode: Flow<AuthMode> = store.data.map { modeOf(it) }
 
     /** The chosen model of the chosen provider (each provider keeps its own, see [ModelProviders]). */

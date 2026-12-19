@@ -7,7 +7,9 @@ import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.Log
+import com.phoneuse.log.TapLogged
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -100,6 +102,9 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
     private var voiceRequest: Int? = null
     private val listening: Boolean get() = voiceRequest != null
     private var closing = false
+
+    /** The conversation [show] was called for. */
+    private var shownFor: Long? = null
     private var panelDraft: PanelDraft? = null
 
     private val displayListener = object : DisplayManager.DisplayListener {
@@ -118,7 +123,9 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         if (shown || isClosed) return@onMain
         shown = true
         closing = false
+        shownFor = conversationId
         owner.resume()
+        AppLog.d(LOG) { "showing the overlay for conversation $conversationId" }
         try {
             addWindows(conversationId)
         } catch (e: RuntimeException) {
@@ -129,7 +136,13 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
 
     private fun addWindows(conversationId: Long?) {
         val bp = fullScreenParams(touchable = true)
-        val blockerView = View(service).apply { setOnTouchListener { _, _ -> true } }
+        @Suppress("ClickableViewAccessibility") // It only swallows touches.
+        val blockerView = View(service).apply {
+            setOnTouchListener { _, e ->
+                if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) AppLog.i("touch") { "the user touched the phone at (${e.rawX.toInt()}, ${e.rawY.toInt()}) while the agent has it: blocked" }
+                true
+            }
+        }
         wm.addView(blockerView, bp)
         blocker = blockerView
         blockerParams = bp
@@ -146,64 +159,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         borderParams = gp
 
         // During a Gemini Live session the always-on floating Live bubble replaces the bottom dock modal.
-        if (!AppGraph.live.state.value.active) {
-            val dp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                DOCK_BASE_FLAGS or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                PixelFormat.TRANSLUCENT,
-            ).apply {
-                gravity = dockGravity
-                @Suppress("DEPRECATION") // the replacement (setFitInsetsTypes) does not cover IME resizing on API 30
-                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-                title = "PhoneUse dock"
-            }
-            val draft = PanelDraft(conversationId)
-            panelDraft = draft
-            val dockView = composeView {
-                val s by state.collectAsState()
-                val clears by focusClears.collectAsState()
-                val handoff = s.card as? DockCard.HandOff
-                SideEffect { setHandoff(handoff?.id) }
-                DockContent(
-                    state = s,
-                    draft = draft.value,
-                    onDraftChange = { draft.value = it },
-                    focusClears = clears,
-                    onStop = { onStop() },
-                    onSubmit = { card ->
-                        shown && !closing && card == state.value.card && draft.submit { text ->
-                            submitDockText(card, text, onCardResult, onSteer)
-                        }
-                    },
-                    onCardResult = { id, result -> onCardResult(id, result) },
-                    onInputFocus = { setInputFocusable(it) },
-                    onVoice = { startVoice(draft::appendSpeech) },
-                    onMoveHandoff = {
-                        if (handoff != null && state.value.card == handoff) moveHandoff()
-                    },
-                    handoffSize = handoffSize,
-                    collapsed = dockCollapsed,
-                    onCollapse = { dockCollapsed = it },
-                    atTop = dockAtTop,
-                    onMovePanel = {
-                        if (shown && !closing && state.value.card !is DockCard.HandOff && handoffId == null) {
-                            dockAtTop = !dockAtTop
-                            dp.gravity = dockGravity
-                            applyState()
-                        }
-                    },
-                )
-            }
-            wm.addView(dockView, dp)
-            dock = dockView
-            dockParams = dp
-            dockFitInsets = dp.fitInsetsTypes
-            dockView.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
-                if (r - l != oldR - oldL || b - t != oldB - oldT) positionHandoff()
-            }
-        }
+        if (!AppGraph.live.state.value.active) addDock(conversationId)
 
         // Keep the Live controls above the new full-screen touch blocker.
         service.liveBubble?.bringToFront()
@@ -211,8 +167,71 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         applyState()
     }
 
+    private fun addDock(conversationId: Long?) {
+        val dp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            DOCK_BASE_FLAGS or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = dockGravity
+            @Suppress("DEPRECATION") // the replacement (setFitInsetsTypes) does not cover IME resizing on API 30
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            title = "PhoneUse dock"
+        }
+        val draft = PanelDraft(conversationId)
+        panelDraft = draft
+        val dockView = composeView {
+            val s by state.collectAsState()
+            val clears by focusClears.collectAsState()
+            val handoff = s.card as? DockCard.HandOff
+            SideEffect { setHandoff(handoff?.id) }
+            DockContent(
+                state = s,
+                draft = draft.value,
+                onDraftChange = { draft.value = it },
+                focusClears = clears,
+                onStop = {
+                    AppLog.i(LOG) { "Stop pressed on the panel" }
+                    onStop()
+                },
+                onSubmit = { card ->
+                    shown && !closing && card == state.value.card && draft.submit { text ->
+                        submitDockText(card, text, onCardResult, onSteer)
+                    }
+                },
+                onCardResult = { id, result -> onCardResult(id, result) },
+                onInputFocus = { setInputFocusable(it) },
+                onVoice = { startVoice(draft::appendSpeech) },
+                onMoveHandoff = {
+                    if (handoff != null && state.value.card == handoff) moveHandoff()
+                },
+                handoffSize = handoffSize,
+                collapsed = dockCollapsed,
+                onCollapse = { dockCollapsed = it },
+                atTop = dockAtTop,
+                onMovePanel = {
+                    if (shown && !closing && state.value.card !is DockCard.HandOff && handoffId == null) {
+                        dockAtTop = !dockAtTop
+                        dp.gravity = dockGravity
+                        applyState()
+                    }
+                },
+            )
+        }
+        wm.addView(dockView, dp)
+        dock = dockView
+        dockParams = dp
+        dockFitInsets = dp.fitInsetsTypes
+        dockView.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if (r - l != oldR - oldL || b - t != oldB - oldT) positionHandoff()
+        }
+    }
+
     fun hide() = onMain {
         if (!shown) return@onMain
+        AppLog.d(LOG) { "hiding the overlay" }
         shown = false
         displayManager.unregisterDisplayListener(displayListener)
         for (v in listOfNotNull(dock, border, blocker)) runCatching { wm.removeView(v) }
@@ -280,6 +299,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
 
     /** False while the user drives the phone themselves (hand-off). */
     override fun setBlocking(enabled: Boolean) = onMain {
+        if (blocking != enabled) AppLog.d(LOG) { if (enabled) "the user's touches are blocked" else "the user's touches go through again" }
         blocking = enabled
         applyState()
     }
@@ -367,7 +387,10 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
             }
             true
         }
-        if (applied != true) throw com.phoneuse.service.OverlayTimeoutException()
+        if (applied != true) {
+            AppLog.w(LOG) { "${views.size} overlay windows were not redrawn within $APPLIED_TIMEOUT_MS ms, so the action under them is not safe to do" }
+            throw com.phoneuse.service.OverlayTimeoutException()
+        }
     }
 
     /** Touch marks the border layer draws (see [TouchMarks]); each removes itself after [TOUCH_MARK_MS]. */
@@ -505,8 +528,20 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         }
     }
 
-    /** Re-evaluates dock visibility when Gemini Live starts or ends. */
-    fun refreshLiveState() = onMain { applyState() }
+    /**
+     * Re-evaluates dock visibility when Gemini Live starts or ends. A task that started during the call has no dock yet,
+     * and with the call's bubble gone nothing else on screen can stop it while touches are blocked.
+     */
+    fun refreshLiveState() = onMain {
+        if (shown && !closing && !isClosed && dock == null && !AppGraph.live.state.value.active) {
+            try {
+                addDock(shownFor)
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "the panel could not be added after the call", e)
+            }
+        }
+        applyState()
+    }
 
     /** Recomputes flags and visibility of all windows from the current counters. Main thread only. */
     private fun applyState() {
@@ -577,7 +612,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
             setContent {
                 // Loaded at process start, long before an overlay can come up; SYSTEM only covers a cold read.
                 val mode by AppGraph.themeMode.collectAsState()
-                PhoneUseTheme(isDark(mode ?: ThemeMode.SYSTEM)) { content() }
+                PhoneUseTheme(isDark(mode ?: ThemeMode.SYSTEM)) { TapLogged("panel", content) }
             }
         }
 
@@ -590,6 +625,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
     private companion object {
         /** A run never holds the screen on longer than this, even if the overlay is never hidden. */
         const val TAG = "PhoneUse"
+        const val LOG = "overlay"
         const val APPLY_DELAY_MS = 32L
         /** The longest a gesture waits for the blocker to stop taking touches (a frame that never comes). */
         const val APPLIED_TIMEOUT_MS = 400L

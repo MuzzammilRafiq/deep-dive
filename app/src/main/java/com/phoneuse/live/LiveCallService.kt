@@ -18,7 +18,8 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.util.Log
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.Log
 import com.phoneuse.R
 import com.phoneuse.i18n.tr
 import com.phoneuse.ui.MainActivity
@@ -45,6 +46,7 @@ class LiveCallService : Service() {
             return START_NOT_STICKY
         }
         instance = this
+        AppLog.d("live") { "the call service runs in the foreground" }
         holdAwake()
         // Not restarted if the app is killed: the call went with it.
         return START_NOT_STICKY
@@ -187,6 +189,7 @@ class LiveCallService : Service() {
 /** The notification's Hang up button. */
 class LiveCallHangUpReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        AppLog.i("live") { "hang up pressed on the notification" }
         if (intent.action == ACTION_HANG_UP) LiveCallService.hangUp(context.applicationContext)
     }
 

@@ -4,7 +4,8 @@ import android.app.RemoteInput
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.util.Log
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.Log
 import android.widget.Toast
 import com.phoneuse.app.AppGraph
 import com.phoneuse.app.Source
@@ -27,6 +28,7 @@ import kotlinx.coroutines.withContext
 class NotifyActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
+        AppLog.i("touch") { "notification button: $action" }
         val token = intent.getStringExtra(LaunchToken.EXTRA)
         fun signed(key: String) = LaunchToken.of(context).verify(LaunchToken.notifyAction(action, key), token)
         when (action) {

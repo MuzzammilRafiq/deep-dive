@@ -1,6 +1,7 @@
 package com.phoneuse.agent
 
 import com.phoneuse.i18n.tr
+import com.phoneuse.log.AppLog
 import com.phoneuse.model.ModelException
 import com.phoneuse.model.ModelFailure
 import kotlinx.coroutines.delay
@@ -58,9 +59,14 @@ internal object ModelRetry {
             try {
                 return block()
             } catch (e: ModelException) {
-                if (!shouldRetry(e, attempt)) throw e
+                if (!shouldRetry(e, attempt)) {
+                    AppLog.e("model", e) { "giving up after ${attempt + 1} tries: ${e.message}" }
+                    throw e
+                }
+                val wait = delayMs(e, attempt, random)
+                AppLog.w("model") { "try ${attempt + 1} failed (${e.message}); trying again in $wait ms" }
                 onRetry()
-                delay(delayMs(e, attempt, random))
+                delay(wait)
                 attempt++
             }
         }

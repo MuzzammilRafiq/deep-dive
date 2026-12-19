@@ -12,7 +12,7 @@ import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
-import android.util.Log
+import com.phoneuse.log.Log
 import com.phoneuse.R
 import com.phoneuse.app.ChatCard
 import com.phoneuse.app.QuietChannel

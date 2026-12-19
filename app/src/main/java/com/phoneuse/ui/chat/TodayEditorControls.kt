@@ -27,6 +27,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.phoneuse.log.logTaps
 import com.phoneuse.i18n.tr
 import com.phoneuse.today.TodayKind
 import com.phoneuse.ui.theme.ButtonKind
@@ -55,7 +56,7 @@ internal fun TodayHomeHeader(date: String, editing: Boolean, ready: Boolean, onE
         if (ready && !editing) {
             Box {
                 IconBtn(PuIcons.More, tr("More options for Today", "오늘 화면 더보기"), { menu = true }, Modifier.size(48.dp).rotate(90f))
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = c.surface) {
+                DropdownMenu(modifier = Modifier.logTaps("menu"), expanded = menu, onDismissRequest = { menu = false }, containerColor = c.surface) {
                     DropdownMenuItem(text = { Text(tr("Edit layout", "배치 편집"), color = c.text) }, onClick = { menu = false; onEdit() })
                     DropdownMenuItem(text = { Text(tr("Add widget", "위젯 추가"), color = c.text) }, onClick = { menu = false; onAdd() })
                 }

@@ -1,5 +1,10 @@
 package com.phoneuse.ui
 
+import com.phoneuse.log.logTaps
+import com.phoneuse.log.TapLogged
+import com.phoneuse.log.LogSetup
+import com.phoneuse.log.Log
+import com.phoneuse.log.AppLog
 import com.phoneuse.understand.UnderstandScheduler
 import com.phoneuse.understand.UnderstandText
 import com.phoneuse.i18n.tr
@@ -189,17 +194,20 @@ class MainActivity : ComponentActivity() {
             PhoneUseTheme(dark, fontSize.scale) {
                 // Card state by card, above every layout: a card keeps its selection when it moves between
                 // the chat, the unfolded result pane and flex mode.
-                AppRoot(
-                    theme, resumeTick, openRequest, nudgeRequest, { nudgeRequest = null },
-                    screenRequest, { screenRequest = null }, liveRequested, { liveRequested = false },
-                    promptRequest, { promptRequest = null },
-                ) { openRequest = null }
+                TapLogged("app") {
+                    AppRoot(
+                        theme, resumeTick, openRequest, nudgeRequest, { nudgeRequest = null },
+                        screenRequest, { screenRequest = null }, liveRequested, { liveRequested = false },
+                        promptRequest, { promptRequest = null },
+                    ) { openRequest = null }
+                }
             }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        AppLog.d("activity") { "MainActivity got a new intent: ${LogSetup.describe(intent)}" }
         setIntent(intent)
         conversationOf(intent)?.let { openRequest = it }
         nudgeOf(intent)?.let { nudgeRequest = it }
@@ -396,6 +404,7 @@ private fun AppRoot(
     }
 
     var screen by rememberSaveable { mutableStateOf(if (liveRequested) Screen.LIVE else Screen.CHAT) }
+    LaunchedEffect(screen) { AppLog.i("touch") { "the app shows ${screen.name}, conversation ${vm.current.value ?: "none"}" } }
     if (screen == Screen.LIVE) {
         LaunchedEffect(Unit) {
             AppGraph.uiVisible.collect { AppGraph.liveScreenVisible.value = it }
@@ -470,7 +479,7 @@ private fun AppRoot(
         try {
             AppGraph.connectors.store.load()
         } catch (e: Exception) {
-            android.util.Log.w("PhoneUse", "loading connectors failed", e)
+            Log.w("PhoneUse", "loading connectors failed", e)
         }
     }
     val connectorsSummary = (listOfNotNull("Google".takeIf { connectorGoogle?.connected == true }) + connectorServers.filter { it.enabled }.map { it.name })
@@ -600,6 +609,7 @@ private fun AppRoot(
             }
         }
         androidx.compose.material3.AlertDialog(
+            modifier = Modifier.logTaps("dialog"),
             onDismissRequest = { done(false) },
             containerColor = pu.surface,
             title = { androidx.compose.material3.Text(UnderstandText.NOTICE_TITLE, color = pu.text) },

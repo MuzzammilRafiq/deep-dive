@@ -11,7 +11,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.util.Log
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.Log
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.GoogleApiAvailability
@@ -196,6 +197,7 @@ class RoutineGeofences(context: Context) {
 /** The one routine alarm rang. */
 class RoutineAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        AppLog.d("broadcast") { "RoutineAlarmReceiver got ${intent.action}" }
         if (intent.action != RoutineScheduler.ACTION_TICK) return
         val done = goAsync()
         CoroutineScope(Dispatchers.Default).launch {
@@ -213,6 +215,7 @@ class RoutineAlarmReceiver : BroadcastReceiver() {
 /** After a reboot, an update or a clock change: alarms and geofences are set again (they do not survive a reboot). */
 class RoutineBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        AppLog.d("broadcast") { "RoutineBootReceiver got ${intent.action}" }
         // Geofences are gone after a reboot (and re-added after an update); a clock change keeps them.
         val force = when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> true
@@ -241,6 +244,7 @@ class RoutineBootReceiver : BroadcastReceiver() {
 /** Geofence crossings from Play services. */
 class GeofenceReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        AppLog.d("broadcast") { "GeofenceReceiver got ${intent.action}" }
         val event = GeofencingEvent.fromIntent(intent) ?: return
         if (event.hasError()) {
             // Location was turned off: Play services dropped every geofence. Paused until location is back.

@@ -1,13 +1,19 @@
 package com.phoneuse.live
 
 import android.content.Context
-import android.util.Log
+import com.phoneuse.log.msSince
+import com.phoneuse.log.AppLog
+import com.phoneuse.agent.LoggedUserGate
+import com.phoneuse.log.Log
 import com.phoneuse.agent.ArgException
 import com.phoneuse.agent.ServiceUnavailableException
 import com.phoneuse.agent.ToolExecutor
 import com.phoneuse.agent.ToolResult
 import com.phoneuse.agent.UserGate
+import com.phoneuse.agent.ScreenJournal
+import com.phoneuse.agent.int
 import com.phoneuse.agent.num
+import com.phoneuse.agent.str
 import com.phoneuse.app.LiveDeviceController
 import com.phoneuse.app.OverlaySession
 import com.phoneuse.app.ScreenAwake
@@ -17,6 +23,7 @@ import com.phoneuse.model.InputItem
 import com.phoneuse.overlay.koreanName
 import com.phoneuse.risk.RiskCategory
 import com.phoneuse.screen.CompressedScreen
+import com.phoneuse.screen.UiNode
 import com.phoneuse.service.PhoneUseAccessibilityService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -36,13 +43,19 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /** What a Direct mode function call gives back; the screenshot goes to the model as an image beside the response. */
-class DirectToolOutcome(val responseJson: JsonObject, val screenshotJpeg: ByteArray? = null)
+class DirectToolOutcome(
+    val responseJson: JsonObject, val screenshotJpeg: ByteArray? = null, val screenPending: Boolean = false,
+) {
+    val changesScreen: Boolean get() = screenPending || "screen" in responseJson
+}
 
 /**
  * Confirmations of a Direct mode call. The user answers by tapping ([answerApproval], or the overlay's own card from
@@ -228,36 +241,106 @@ internal class LiveDirectExecutor(
     private val turn = Mutex()
     private var tools: ToolExecutor? = null
     private var screen: CompressedScreen? = null
+    // A fling can recycle identical labels and bounds. Keep the old screen only for app/rotation checks.
+    private var scrollPending = false
+    private var scrollUpdatedAt = 0L
+
+    /** What [screen] was before the last update told on its own, and when that went out: see [executeDirect]. */
+    private var replaced: CompressedScreen? = null
+    private var replacedAt = 0L
+    private val spots = MovingSpots()
     private var refresh: Job? = null
     private var session = 0
 
     fun invalidateScreen() {
         refresh?.cancel()
         screen = null
+        scrollPending = false
+        scrollUpdatedAt = 0L
+        replaced = null
         session++
     }
 
-    /** Only observe for a short tail after a command. Never compete with a gesture or a different driver. */
+    /**
+     * Tells what still appears shortly after a command. Never competes with a gesture or a different driver, and only
+     * looks at the element list until that has something to tell: a screenshot costs time and Android rations them.
+     */
     fun watchScreen(idle: () -> Boolean, publish: (DirectToolOutcome) -> Boolean) {
         refresh?.cancel()
         val executor = tools ?: return
-        if (screen == null || closed) return
+        if ((screen == null && !scrollPending) || closed) return
+        fun free() = idle() && !busy && !closed && !phoneBusy() && overlay.active
         refresh = scope.launch {
             try {
-                watchDirectScreen {
-                    if (!idle() || busy || closed || phoneBusy() || !overlay.active) return@watchDirectScreen
+                val afterScroll = scrollPending
+                var toldSmall = false
+                watchDirectScreen(afterScroll) {
+                    if (!free() || (afterScroll && !scrollPending)) return@watchDirectScreen
                     turn.withLock {
+                        if (scrollPending) {
+                            // A feed can look identical after scrolling. Publish one checked frame even then.
+                            val result = withContext(Dispatchers.Default) { executor.observe() }
+                            val fresh = result.screen ?: return@withLock
+                            if (free() && publish(outcome(result))) {
+                                screen = fresh
+                                replaced = null
+                                scrollPending = false
+                                scrollUpdatedAt = System.currentTimeMillis()
+                            }
+                            return@withLock
+                        }
                         val before = screen ?: return@withLock
+                        val live = withContext(Dispatchers.Default) { executor.peek() }
+                        if (!mayTell(before, live, toldSmall)) return@withLock
                         val result = withContext(Dispatchers.Default) { executor.observe() }
                         val fresh = result.screen ?: return@withLock
-                        if (!idle() || busy || closed || phoneBusy() || !overlay.active) return@withLock
-                        if (!sameDirectScreen(before, fresh) && publish(outcome(result))) screen = fresh
+                        val change = lateChange(before, fresh)
+                        if (!free() || change == LateChange.NONE || (change == LateChange.SMALL && toldSmall)) return@withLock
+                        if (publish(outcome(result))) {
+                            if (change == LateChange.SMALL) toldSmall = true
+                            replaced = before
+                            replacedAt = System.currentTimeMillis()
+                            screen = fresh
+                        }
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w("GeminiLive", "Could not refresh the screen", e)
+            }
+        }
+    }
+
+    /**
+     * Shows Gemini the screen as it is now if it is no longer the one it saw last. For when the user starts to talk:
+     * between requests the phone is theirs, and "this picture" is the one they opened since. Not before, so that what
+     * they look at while they say nothing is not sent.
+     */
+    fun showIfChanged(idle: () -> Boolean, publish: (DirectToolOutcome) -> Boolean) {
+        val executor = tools ?: return
+        // Right after a command watchScreen still tells what changes.
+        if (scrollPending || screen == null || closed || busy || phoneBusy() || refresh?.isActive == true) return
+        refresh = scope.launch {
+            try {
+                turn.withLock {
+                    val before = screen ?: return@withLock
+                    val live = withContext(Dispatchers.Default) { executor.peek() }
+                    if (live.text == before.text && !picturesOnly(live)) return@withLock
+                    val result = withContext(Dispatchers.Default) { executor.observe() }
+                    val fresh = result.screen ?: return@withLock
+                    if (!anotherScreen(before, fresh) || !idle() || busy || closed || phoneBusy()) return@withLock
+                    if (publish(outcome(result))) {
+                        AppLog.d("live") { "the screen changed since Gemini last saw it; it got the new one" }
+                        // Gemini chooses only after the user has finished, so with this list, never with an earlier one.
+                        replaced = null
+                        screen = fresh
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("GeminiLive", "Could not show the screen as the user starts to talk", e)
             }
         }
     }
@@ -278,8 +361,15 @@ internal class LiveDirectExecutor(
     suspend fun execute(call: LiveToolCall): DirectToolOutcome? {
         refresh?.cancel()
         waitingCalls++
+        AppLog.i("live") { "Gemini calls ${call.name} ${call.args} (${call.id}), $waitingCalls waiting" }
+        val start = System.nanoTime()
         try {
-            return turn.withLock { run(call) }
+            return turn.withLock { run(call) }.also { outcome ->
+                AppLog.i("live") {
+                    "${call.name} (${call.id}) after ${msSince(start)} ms → " +
+                        if (outcome == null) "taken back" else "${outcome.responseJson}\npicture: ${outcome.screenshotJpeg?.let { "${it.size / 1024} KB" } ?: "none"}"
+                }
+            }
         } finally {
             waitingCalls--
             lastUsedAt = System.currentTimeMillis()
@@ -288,6 +378,7 @@ internal class LiveDirectExecutor(
 
     /** Gemini took calls back (the user talked over them): one that is running stops, one still waiting never starts. */
     fun cancelCalls(ids: List<String>) {
+        AppLog.d("live") { "Gemini takes back ${ids.joinToString()}" }
         cancelled += ids
         current?.takeIf { it.first in ids }?.second?.cancel()
     }
@@ -295,6 +386,13 @@ internal class LiveDirectExecutor(
     /** Gives the screen back after a pause, so that a chat during the call does not leave touches blocked. */
     fun releaseIfIdle() {
         if (overlay.active && !busy && System.currentTimeMillis() - lastUsedAt > IDLE_RELEASE_MS) releasePhone()
+    }
+
+    /** Gemini has answered and asks for nothing more: the phone is the user's again at once, not after the pause. */
+    fun handBack() {
+        if (!overlay.active || busy) return
+        AppLog.d("live") { "Gemini is done; the user gets the phone back" }
+        releasePhone()
     }
 
     fun close() {
@@ -345,7 +443,7 @@ internal class LiveDirectExecutor(
                 buildJsonObject {
                     put("status", "needs_approval")
                     put("question", clip(question, 300))
-                    put("next", "Ask the user aloud for a plain yes or no. The step then runs or is dropped by itself.")
+                    put("next", "Ask the user for a plain yes or no. The step then runs or is dropped by itself.")
                 },
             )
         } catch (e: CancellationException) {
@@ -368,8 +466,19 @@ internal class LiveDirectExecutor(
             // Reading and compressing a screen is work; the call's own thread keeps the audio going.
             val generation = session
             val seen = screen
-            val result = withContext(Dispatchers.Default) { executeDirect(executor, mapped, seen) }
-            if (generation == session) result.screen?.let { screen = it }
+            val earlier = replaced.takeIf { System.currentTimeMillis() - replacedAt < UPDATE_UNSEEN_MS }
+            val staleTargets = scrollPending || System.currentTimeMillis() - scrollUpdatedAt < UPDATE_UNSEEN_MS
+            // Set before dispatch so a cancellation during the Android gesture cannot restore old targets.
+            if (mapped.name == "scroll") scrollPending = true
+            val result = withContext(Dispatchers.Default) {
+                executeDirect(executor, mapped, seen, earlier, spots, staleTargets)
+            }
+            if (generation == session) result.screen?.let {
+                screen = it
+                scrollPending = false
+                scrollUpdatedAt = 0L
+                replaced = null
+            }
             outcome(result)
         }
     } catch (e: ServiceUnavailableException) {
@@ -387,7 +496,7 @@ internal class LiveDirectExecutor(
 
     private suspend fun newExecutor() = ToolExecutor(
         LiveDeviceController,
-        gate,
+        LoggedUserGate(gate),
         // Nobody typed these steps: what the model says the user authorized never skips a card.
         trustUserAuthorized = false,
         confirmSend = false,
@@ -395,39 +504,188 @@ internal class LiveDirectExecutor(
         appContext = context,
         inlineRisk = false,
         speculate = false,
+        liveDirect = true,
+        systemBars = false,
     )
 
     private companion object {
-        const val IDLE_RELEASE_MS = 8_000L
+        /** Longer than Gemini takes between two steps; only for when it stops without a word (see [handBack]). */
+        const val IDLE_RELEASE_MS = 5_000L
+
+        /** A call this soon after an update was chosen before Gemini had seen it. */
+        const val UPDATE_UNSEEN_MS = 1_500L
         const val NO_SERVICE =
             "VD can't control the phone: its accessibility service is off. Tell the user to turn on VD in Settings, Accessibility, then try again."
     }
 }
 
-/** A voice turn may take seconds. Never reinterpret an old index or gesture on a different frame. */
-internal suspend fun executeDirect(executor: ToolExecutor, call: InputItem.FunctionCall, seen: CompressedScreen?): ToolResult {
-    if (call.name !in setOf("tap", "long_press", "type_text", "scroll", "swipe", "press_key")) {
+/**
+ * Runs [call], chosen on [seen]. A voice turn takes seconds and many screens never rest (an ad, a video, a game), so
+ * each step asks only for what it needs to hit what Gemini meant, never for the whole screen to be as it was:
+ * - an element number: [ToolExecutor] finds that same element on the live screen, or stops. [earlier] is the list Gemini
+ *   may still have been looking at; a number that means something else there is refused.
+ * - a point: the picture around it must not have changed ([spots]); ToolExecutor checks the element under it.
+ * - a scroll of the screen, or Back: the same app, held the same way.
+ */
+internal suspend fun executeDirect(
+    executor: ToolExecutor, call: InputItem.FunctionCall, seen: CompressedScreen?,
+    earlier: CompressedScreen? = null, spots: MovingSpots = MovingSpots(),
+    staleTargets: Boolean = false,
+): ToolResult {
+    if (seen == null || call.name !in STEPS_ON_A_SCREEN) return executor.execute(call, seen)
+    val index: Int?
+    val point: Pair<Float, Float>?
+    try {
+        val args = Json.parseToJsonElement(call.argumentsJson) as? JsonObject ?: return executor.execute(call, seen)
+        if (call.name == "press_key" && args.str("key") == "home") return executor.execute(call, seen)
+        index = args.int("index")
+        point = spot(args)
+    } catch (_: SerializationException) {
+        return executor.execute(call, seen) // It says what is wrong with them.
+    } catch (_: ArgException) {
         return executor.execute(call, seen)
     }
-    val read = executor.observe()
-    val fresh = read.screen
-    if (seen == null || fresh == null || fresh.captureBlocked || !sameDirectScreen(seen, fresh)) {
-        return read.copy(output = "STOPPED: screen changed or unseen. Nothing was done. Choose again.\n\n" + read.output)
+
+    suspend fun stopped(why: String, look: ToolResult? = null): ToolResult {
+        AppLog.w("live") { "${call.name} ${call.argumentsJson} was not done: $why" }
+        val read = look ?: executor.observe()
+        return read.copy(output = "STOPPED: $why. Nothing was done. Choose again on this screen.\n\n" + read.output)
     }
-    return executor.execute(call, fresh)
+
+    if (index == null && (call.name == "scroll" || call.name == "press_key")) {
+        if (!sameDisplay(seen, executor.peek())) return stopped("another app or window is in front now")
+        if (!seen.captureBlocked || call.name == "press_key") return executor.execute(call, seen)
+        // It could not be shown before; a scroll needs no more than that it can be now.
+        val look = executor.observe()
+        return if (look.screen?.captureBlocked == false) executor.execute(call, look.screen) else stopped("the screen cannot be seen", look)
+    }
+    if (staleTargets) return stopped("the screen scrolled while you chose")
+    if (seen.captureBlocked) return stopped("you have not seen this screen yet")
+    if (index != null) {
+        return if (earlier == null || sameEntry(index, earlier, seen)) executor.execute(call, seen)
+        else stopped("the list was renumbered while you chose")
+    }
+    if (point == null || spots.restless(seen)) return executor.execute(call, seen)
+    val look = executor.observe()
+    val fresh = look.screen
+    return when {
+        fresh == null || fresh.captureBlocked || !sameDisplay(seen, fresh) -> stopped("the screen changed", look)
+        !pictureChanged(seen, fresh, point) || spots.movesAgain(fresh) -> executor.execute(call, seen)
+        else -> stopped("the picture changed at that point", look)
+    }
 }
 
-internal fun sameDirectScreen(a: CompressedScreen, b: CompressedScreen): Boolean =
-    a.displayWidth == b.displayWidth && a.displayHeight == b.displayHeight && a.packageName == b.packageName &&
-        a.text == b.text && a.visualHash == b.visualHash && a.elements.keys == b.elements.keys &&
-        a.elements.all { (index, node) ->
-            val next = b.elements.getValue(index)
-            node.windowId == next.windowId && node.viewId == next.viewId && node.path == next.path
-        }
+private val STEPS_ON_A_SCREEN = setOf("tap", "long_press", "type_text", "scroll", "swipe", "press_key")
 
-internal suspend fun watchDirectScreen(check: suspend () -> Unit) {
+/**
+ * The app whose picture moves by itself under the points Gemini picks (a game, a map following the user). The first
+ * change there stops a step, so that Gemini looks again; a second in a row says it will never hold still, and stopping
+ * every step would make the app impossible to operate.
+ */
+internal class MovingSpots {
+    private var stoppedIn: String? = null
+    private var restlessIn: String? = null
+
+    fun restless(screen: CompressedScreen): Boolean = restlessIn != null && restlessIn == screen.packageName
+
+    /** Records that the picture changed under a step in [screen]'s app; true when it had stopped the one before too. */
+    fun movesAgain(screen: CompressedScreen): Boolean {
+        if (stoppedIn == null || stoppedIn != screen.packageName) {
+            stoppedIn = screen.packageName
+            return false
+        }
+        restlessIn = stoppedIn
+        return true
+    }
+}
+
+/** The point a gesture starts at, 0..1 of each side; null when it has none. */
+private fun spot(args: JsonObject): Pair<Float, Float>? {
+    val x = args.num("x") ?: args.num("x1") ?: return null
+    val y = args.num("y") ?: args.num("y1") ?: return null
+    return (x / 1000).toFloat() to (y / 1000).toFloat()
+}
+
+private fun pictureChanged(a: CompressedScreen, b: CompressedScreen, at: Pair<Float, Float>): Boolean {
+    val before = a.picture
+    val after = b.picture
+    if (before != null && after != null) return before.changedAround(at.first, at.second, after)
+    return a.visualHash != null && b.visualHash != null && a.visualHash != b.visualHash
+}
+
+private fun sameDisplay(a: CompressedScreen, b: CompressedScreen): Boolean =
+    a.packageName == b.packageName && a.displayWidth == b.displayWidth && a.displayHeight == b.displayHeight
+
+/** Whether [index] names the same element on both lists; a clock or counter in its label may have moved on. */
+private fun sameEntry(index: Int, a: CompressedScreen, b: CompressedScreen): Boolean {
+    val was = a.elements[index] ?: return true // Only the newer list has it, so Gemini has seen that one.
+    val now = b.elements[index] ?: return false
+    return samePlace(was, now) && withoutDigits(a.fullLabels[index]) == withoutDigits(b.fullLabels[index])
+}
+
+private fun samePlace(a: UiNode, b: UiNode): Boolean =
+    a.windowId == b.windowId && a.path == b.path && a.viewId == b.viewId && a.className == b.className
+
+private fun withoutDigits(label: String?): String? = label?.replace(DIGITS, "")
+
+private val DIGITS = Regex("[0-9]")
+
+/** What became of a screen after Gemini was shown it. */
+internal enum class LateChange {
+    /** Nothing it needs: the same list, or only the picture behind it, a time or a counter moved. */
+    NONE,
+
+    /** The same elements with other words, or a screen without any that looks different: worth telling once. */
+    SMALL,
+
+    /** Elements came, went or changed places, or another app is in front. */
+    NEW,
+}
+
+internal fun lateChange(before: CompressedScreen, now: CompressedScreen): LateChange = when {
+    !sameDisplay(before, now) || before.elements.keys != now.elements.keys -> LateChange.NEW
+    before.elements.any { (index, node) -> !samePlace(node, now.elements.getValue(index)) } -> LateChange.NEW
+    ScreenJournal.treeFingerprint(before) != ScreenJournal.treeFingerprint(now) -> LateChange.SMALL
+    // Where nothing can be listed, the picture is all there is.
+    picturesOnly(now) && before.visualHash != null && now.visualHash != null && before.visualHash != now.visualHash -> LateChange.SMALL
+    else -> LateChange.NONE
+}
+
+/**
+ * Whether [now] is worth showing to Gemini when the user talks again. A number alone that moved is not, unless the
+ * picture is another one too: the next photo in a gallery may differ only in "152 of 1572".
+ */
+internal fun anotherScreen(before: CompressedScreen, now: CompressedScreen): Boolean =
+    lateChange(before, now) != LateChange.NONE ||
+        (before.text != now.text && before.picture?.let { was -> now.picture?.let(was::changedMuch) } == true)
+
+/**
+ * Whether [reply] only announces a step ("Typing OpenAI.", "On it", "Let me look"). Direct mode's work is over once
+ * Gemini answers without calling a tool, so nothing follows such a reply: the step was never taken.
+ */
+internal fun announcesStep(reply: String): Boolean = ANNOUNCEMENT.containsMatchIn(reply.lowercase().replace('’', '\''))
+
+private val ANNOUNCEMENT = Regex(
+    "^[^\\p{L}]*(?:(?:ok|okay|sure|alright|yes|now|still|and|just|i'm|i am)\\b[^\\p{L}]*)*" +
+        "(?:on it|one moment|one second|just a moment|hold on|let me|let's|i'll|i will|going to|(?:" +
+        "typ|search|open|clos|tapp|click|press|select|choos|scroll|swip|play|paus|skipp|go|switch|mov|send|post|enter|writ|" +
+        "load|refresh|reload|look|check|find|try|retry|start|launch|add|remov|delet|turn|gett|do|work|wait|read|" +
+        "navigat|return|continu|sett|chang|sav|download|shar|call|copy|past|submitt|clear|fill)ing)\\b",
+)
+
+/** Whether [live], a list read without its picture, makes it worth taking one. */
+private fun mayTell(before: CompressedScreen, live: CompressedScreen, toldSmall: Boolean): Boolean = when (lateChange(before, live)) {
+    LateChange.NEW -> true
+    LateChange.SMALL -> !toldSmall
+    LateChange.NONE -> !toldSmall && picturesOnly(live)
+}
+
+private fun picturesOnly(screen: CompressedScreen): Boolean = screen.elements.values.none { it.isActionable }
+
+internal suspend fun watchDirectScreen(afterScroll: Boolean = false, check: suspend () -> Unit) {
     withTimeoutOrNull(3500L) {
-        for (pause in listOf(550L, 800L, 1000L)) {
+        // Leave room for another scroll before competing for Android’s screenshot quota.
+        for (pause in listOf(if (afterScroll) 900L else 550L, 800L, 1000L)) {
             delay(pause)
             check()
         }
@@ -440,7 +698,7 @@ private const val SCREEN_MARK = "# Screen\n"
 
 private fun failure(reason: String) = DirectToolOutcome(buildJsonObject { put("error", reason) })
 
-private fun outcome(result: ToolResult): DirectToolOutcome = DirectToolOutcome(directResponse(result.output), result.screenshot)
+private fun outcome(result: ToolResult): DirectToolOutcome = DirectToolOutcome(directResponse(result.output), result.screenshot, result.screenPending)
 
 /** Splits an executor output ("OK", then "# Screen" and the element list) and trims the list to a safe size. */
 internal fun directResponse(output: String): JsonObject = buildJsonObject {

@@ -141,6 +141,7 @@ Paths are relative to `app/src/main/java/com/phoneuse/`. Tests mirror the same p
 | `phone`, `files` | Contacts, calendar, alarms, SMS, notifications, photos, location, file tools |
 | `routine`, `proactive`, `today` | Routines (time, place, device triggers), proactive nudges, the Today summary |
 | `connectors`, `mcp` | Google connectors, remote MCP servers |
+| `log` | The verbose log: `AppLog`, `LogStore` (files), `LogPage` (the HTML), `LogRedact` (masking), `HttpLog`, `TapLog` |
 | `overlay`, `assist`, `voice` | The overlay while a run works, the side-button assistant, voice input |
 | `notify`, `widget` | Notifications and their actions, the home-screen widgets (Jetpack Glance) |
 | `cards`, `ui` | Result cards, Jetpack Compose UI (chat, settings, foldable layouts) |
@@ -270,6 +271,21 @@ adb shell am broadcast -a com.phoneuse.DEBUG_OVERLAY --es mode hide
 ```
 
 The overlay also has the modes `think` and `block`. The benchmark runner also uses `DEBUG_RUN` (start a task, with `--es text` or base64 UTF-8 in `--es text64`, so quotes and Korean survive the shell), `DEBUG_MODEL` (`--es text <model id>`), `DEBUG_STOP`, `DEBUG_ANSWER` (answer a waiting confirm card; `--es mode no` declines it) and `DEBUG_PROBE` (for example `--es mode spec-off` to switch speculation off).
+
+### The verbose log
+
+With **Settings → Logs → Verbose log** on (the default in debug builds), everything the app does is written to one folder per start of the app, in `/sdcard/Android/data/<package>/files/logs/`:
+
+- `log.html`: each entry with its screenshot, the touch drawn on it, filters by part, and a "Next problem" button. Open it in a browser, or in the app under **View logs**.
+- `log.txt`: the same entries for `grep`, one per line, with details indented under them: `12:03:44.123 W phone: tap at (540, 1200) → FAILED (2051 ms)`.
+
+```bash
+scripts/pull-logs.sh                 # copies the newest session to logs/ and opens it
+scripts/pull-logs.sh --all           # every session
+adb logcat | grep " VD\."            # the headlines, live
+```
+
+To log from your own code, use `AppLog` (`AppLog.d("part") { "message" }`; it works in plain JVM code and costs nothing while the log is off) or `com.phoneuse.log.Log` in place of `android.util.Log`. `LogRedact` masks every secret opened through `SecretBox` and anything shaped like a token, but do not count on it: never log one. What is on the screen is not masked, so look through a log before you post it.
 
 ## Screenshots and the demo GIF
 

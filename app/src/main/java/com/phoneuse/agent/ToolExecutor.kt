@@ -6,6 +6,8 @@ import com.phoneuse.chat.ForgottenMemory
 import com.phoneuse.chat.MemoryRef
 import com.phoneuse.chat.PlanRevision
 import com.phoneuse.files.FileTools
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.msSince
 import com.phoneuse.model.InputItem
 import com.phoneuse.model.ToolSpec
 import com.phoneuse.phone.ContactAdder
@@ -45,6 +47,7 @@ data class ToolResult(
     val forgotten: ForgottenMemory? = null,
     val fact: ActionFact = ActionFact.Unknown,
     val plan: PlanRevision? = null,
+    val screenPending: Boolean = false,
 )
 
 /** Malformed or missing arguments; reported as "ERROR: invalid arguments: ...". */
@@ -83,8 +86,11 @@ internal suspend fun withActionFacts(
 }
 
 /** The element the model chose is no longer on the live screen [fresh]; nothing was done. */
-private class StaleTarget(val fresh: CompressedScreen, val fact: ActionFact = ActionFact.TargetChanged) : Exception("screen changed")
-private class WithheldScreen(val screen: CompressedScreen) : Exception("screen capture failed")
+private class StaleTarget(val fresh: CompressedScreen, val fact: ActionFact = ActionFact.TargetChanged) : Exception("screen changed: $fact")
+
+/** [screen] may not be shown: it could not be captured, or with [moving] it was captured but kept changing meanwhile. */
+private class WithheldScreen(val screen: CompressedScreen, val moving: Boolean = false) :
+    Exception(if (moving) "the screen kept changing" else "screen capture failed")
 
 /**
  * [trustUserAuthorized] false (a run started from a card button, whose text the user did not write) makes
@@ -125,6 +131,10 @@ class ToolExecutor(
     private val inlineRisk: Boolean = false,
     /** Use quick-settle + ScreenWatch speculation (true in AgentLoop; false when caller has no ScreenWatch). */
     private val speculate: Boolean = true,
+    /** List the status and navigation bar too. False leaves them out while an app is in front (a small context). */
+    private val systemBars: Boolean = true,
+    /** Live Direct has its own bounded late-screen refresh instead of AgentLoop’s speculative watch. */
+    private val liveDirect: Boolean = false,
     /** Builds the run's tool modules; tests may add one (see [ToolRegistry] for adding a module for real). */
     registry: (ToolDeps) -> List<ToolModule> = ToolRegistry::modules,
 ) {
@@ -286,12 +296,18 @@ class ToolExecutor(
     /** Apps checked this run (see [checkedScreen]): true for a confirmed block, false for a previous success. */
     private val protectedApps = HashMap<String, Boolean>()
 
-    private class ScreenRead(val tree: ScreenSnapshot, val session: Int?, val revision: Long) {
-        var screen = TreeCompressor.compress(tree)
+    private inner class ScreenRead(val tree: ScreenSnapshot, val session: Int?, val revision: Long) {
+        var screen = compress(tree)
         var captureSucceeded = false
     }
 
     private var lastRead: ScreenRead? = null
+
+    private fun compress(tree: ScreenSnapshot): CompressedScreen =
+        if (systemBars) TreeCompressor.compress(tree) else TreeCompressor.compressApps(tree)
+
+    /** The live element list, read without waiting, capturing or keeping it: only to compare with, never to show. */
+    suspend fun peek(): CompressedScreen = compress(device.snapshot())
 
     /** The pending [ScreenWatch] of the last screen read, if that read ended early; clears it. */
     fun takeWatch(): ScreenWatch? = watch.also { watch = null }
@@ -316,14 +332,23 @@ class ToolExecutor(
     ): ToolResult {
         helperCall = fromHelper
         if (call.name in DEVICE_TOOLS) actionSession = device.interruptions()
+        AppLog.i(LOG) { "▷ ${call.name} ${call.argumentsJson}" + (if (fromHelper) " (the helper's)" else "") + "\non the screen of ${current?.packageName ?: "(not read yet)"}" }
+        val start = System.nanoTime()
         return try {
             val result = withActionFacts(onFact) { record -> executeInner(call, current, record) }
+            logResult(call.name, result, msSince(start))
             // Any output but the user's own answer, a memory tool's echo or the user's own contacts and alarms is text the user did not write.
             if (call.name !in userText) markThirdParty()
             result.copy(deviceTool = call.name in DEVICE_TOOLS)
         } finally {
             helperCall = false
         }
+    }
+
+    private fun logResult(tool: String, result: ToolResult, ms: Long) {
+        val text = { "◁ $tool in $ms ms: ${result.output}\n\n[${result.fact}, screenshot for the model: ${result.screenshot?.let { "${it.size / 1024} KB" } ?: "none"}]" }
+        if (PROBLEMS.any { result.output.startsWith(it) } || PROBLEM_LINE.containsMatchIn(result.output.substringBefore("# Screen"))) AppLog.w(LOG, null, text)
+        else AppLog.i(LOG, text)
     }
 
     private suspend fun executeInner(
@@ -349,10 +374,14 @@ class ToolExecutor(
             }
             dispatch(call, args, CallContext(screen, onFact))
         } catch (e: ScreenInterruptedException) {
+            AppLog.w(LOG, e) { "${call.name}: the user took the screen over by voice input" }
             interrupted(onFact)
         } catch (e: WithheldScreen) {
-            withheldResult("STOPPED: nothing was done.\n\n# Screen\n", e.screen)
+            AppLog.w(LOG, e) { "${call.name}: the screen of ${e.screen.packageName} cannot be shown" }
+            withheldResult("STOPPED: nothing was done.\n\n# Screen\n", e)
         } catch (e: StaleTarget) {
+            // The trace says which check found the change.
+            AppLog.w(LOG, e) { "${call.name}: the screen is not the one the model chose on\n== what it chose on ==\n${current?.text}\n\n== what is there now ==\n${e.fresh.text}" }
             onFact(e.fact)
             screenResult("STOPPED: $STALE Nothing was done.", e.fresh).copy(fact = e.fact)
         } catch (e: ServiceUnavailableException) {
@@ -360,10 +389,13 @@ class ToolExecutor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: ArgException) {
+            AppLog.w(LOG, e) { "${call.name}: the model's arguments are wrong" }
             error("invalid arguments: ${e.message}")
         } catch (e: StepFail) {
+            AppLog.w(LOG, e) { "${call.name}: the step could not be carried out" }
             error(e.message ?: "failed").copy(fact = e.fact)
         } catch (e: Exception) {
+            AppLog.e(LOG, e) { "${call.name}: unexpected error" }
             error(e.message ?: e.toString())
         }
 
@@ -405,14 +437,23 @@ class ToolExecutor(
                     // The settle compares against the live screen the step acted on, when it read one.
                     val result = runStep(name, args, current, onPartial = context::recordFact) ?: return cancelled()
                     context.recordFact(dispatchedFact(name))
+                    if (liveDirect && name == "scroll" && args.int("index") == null) {
+                        return ToolResult(
+                            "OK: scroll gesture sent. Screen pending. Only repeat a whole-screen scroll or call get_screen until the update.",
+                            null, null, null, fact = dispatchedFact(name), screenPending = true,
+                        )
+                    }
                     val clickedAt = clickFallback
                     val baseline = actedOn ?: current
                     var settled = settled(result, name, baseline)
                     if (unchanged(settled, baseline)) {
+                        AppLog.d(LOG) { "$name changed nothing on the screen" + if (clickedAt != null) "; maybe touching $clickedAt for real" else "" }
                         // An app may report a click as done and do nothing: touch the same spot for real, once. A slow
                         // app may still answer after the quick settle, so it looks once more before touching.
                         if (clickedAt != null) {
-                            settled = settled(result, baseline = baseline)
+                            // A quick Live read must never bring the fallback touch forward.
+                            settled = if (liveDirect) settled(result, name, baseline, fullWait = true)
+                            else settled(result, baseline = baseline)
                             if (unchanged(settled, baseline) && baseline != null && actionSession == device.interruptions() &&
                                 sameContact(clickedAt.first, clickedAt.second, baseline, checkNotNull(settled.screen)) &&
                                 device.tap(clickedAt.first, clickedAt.second)
@@ -566,7 +607,7 @@ class ToolExecutor(
                 val node = element(index, now)
                 if (node.password || isPasswordField(node)) throw StepFail("password field — use hand_to_user")
                 if (isSensitiveField(node)) throw StepFail("card or ID number field — use hand_to_user")
-                if (!node.editable) throw StepFail("element [$asked] is not editable")
+                if (!node.editable) throw StepFail("element [$asked] is not editable, so nothing was typed; if it opens a text field, tap it first, then type into that field")
                 val text = args.requireStr("text")
                 // A field whose label reads as a send ("Send a message") asks with the text on the card, so the user
                 // never approves a send without seeing what goes.
@@ -592,8 +633,14 @@ class ToolExecutor(
             "scroll" -> {
                 val direction = args.requireStr("direction")
                 if (direction !in DIRECTIONS) throw ArgException("direction must be one of $DIRECTIONS")
-                val now = liveScreen(live)
-                val node = args.int("index")?.let { asked ->
+                val index = args.int("index")
+                // A whole-screen fling has no visual target. Check capture permission without encoding pixels.
+                val now = if (liveDirect && index == null && live == null) {
+                    val fresh = requireVisible(readNow(), probeOnly = true)
+                    if (screenOrNull != null) checkDisplay(screenOrNull, fresh)
+                    fresh.also { actedOn = it }
+                } else liveScreen(live)
+                val node = index?.let { asked ->
                     val seen = need(screenOrNull)
                     element(liveIndex(asked, seen, now), now)
                 }
@@ -949,11 +996,13 @@ class ToolExecutor(
         typed: String? = null,
     ): Gate {
         val check = requiredConfirmation(tool, index, screen, args, point, swipe, typed) ?: return Gate.PASSED
-        return when {
+        val gate = when {
             !confirmOnScreen(screen, check.category, check.summary) -> Gate.DENIED
             check.category == RiskCategory.SEND -> Gate.CONFIRMED_SEND
             else -> Gate.CONFIRMED_OTHER
         }
+        AppLog.i(LOG) { "risk check of $tool: ${check.category} → $gate\n${check.summary}" }
+        return gate
     }
 
     private fun requiredConfirmation(
@@ -1079,6 +1128,7 @@ class ToolExecutor(
                 break
             }
             try {
+                AppLog.i(LOG) { "batch step $n of ${actions.size}: $tool $stepArgs" }
                 val target = stepArgs.str("target")?.takeIf { it.isNotBlank() && stepArgs.int("index") == null }
                 if (n >= 2 && interruptedSinceRead()) {
                     stop = ActionFact.Interrupted
@@ -1137,14 +1187,16 @@ class ToolExecutor(
                 acted = tool
                 actedOn?.let { working = it }
             } catch (e: ScreenInterruptedException) {
+                AppLog.w(LOG, e) { "batch step $n ($tool): the user took the screen over by voice input" }
                 stop = ActionFact.Interrupted
                 lines += "$n. $tool: STOPPED: $INTERRUPTED"
                 break
             } catch (e: WithheldScreen) {
                 stop = ActionFact.ScreenUnavailable
                 lines += "$n. $tool: STOPPED: nothing was done."
-                return batchResult(withheldResult(lines.joinToString("\n") + "\n\n# Screen\n", e.screen))
+                return batchResult(withheldResult(lines.joinToString("\n") + "\n\n# Screen\n", e))
             } catch (e: StaleTarget) {
+                AppLog.w(LOG, e) { "batch step $n ($tool): the screen changed\n${e.fresh.text}" }
                 stop = e.fact
                 lines += "$n. $tool: STOPPED: $STALE"
                 finalScreen = e.fresh
@@ -1154,10 +1206,12 @@ class ToolExecutor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ArgException) {
+                AppLog.w(LOG, e) { "batch step $n ($tool): the model's arguments are wrong" }
                 stop = ActionFact.Failed
                 lines += "$n. $tool: ERROR: invalid arguments: ${e.message}"
                 break
             } catch (e: Exception) {
+                AppLog.w(LOG, e) { "batch step $n ($tool) failed" }
                 stop = (e as? StepFail)?.fact ?: ActionFact.Failed
                 lines += "$n. $tool: ERROR: ${e.message ?: e.toString()}"
                 break
@@ -1186,7 +1240,10 @@ class ToolExecutor(
                 if (confirmedIndex != null) return visible to confirmedIndex
                 screen = visible
             }
-            if (waited >= TARGET_WAIT_MS) return screen to null
+            if (waited >= TARGET_WAIT_MS) {
+                AppLog.w(LOG) { "no element called \"$label\" appeared in $waited ms; the last screen was\n${screen.text}" }
+                return screen to null
+            }
             delay(TARGET_POLL_MS)
             waited += TARGET_POLL_MS
             screen = readNow()
@@ -1229,7 +1286,9 @@ class ToolExecutor(
      * Waits for the UI, then reads the screen. [afterTool] is the action just taken, if any: then the wait is the
      * settle after an action (see [DeviceController.settleAfterAction]), [baseline] being the screen it acted on.
      */
-    private suspend fun refresh(afterTool: String? = null, baseline: CompressedScreen? = null): CompressedScreen {
+    private suspend fun refresh(
+        afterTool: String? = null, baseline: CompressedScreen? = null, fullWait: Boolean = false,
+    ): CompressedScreen {
         seenInterruptions = device.interruptions()
         watch = null
         val waitStart = System.nanoTime()
@@ -1240,7 +1299,10 @@ class ToolExecutor(
                 device.waitForIdle()
                 null
             }
-            else -> if (speculate && Speculation.enabled) {
+            else -> if (liveDirect && !fullWait) {
+                // LiveDirectExecutor watches for late changes itself. Never arm an AgentLoop ScreenWatch here.
+                device.settleQuick(baseline?.text, settleKind(afterTool, baseline)).how
+            } else if (!fullWait && speculate && Speculation.enabled) {
                 val quick = device.settleQuick(baseline?.text, settleKind(afterTool, baseline))
                 remaining = quick.remainingMs
                 quick.how
@@ -1260,7 +1322,7 @@ class ToolExecutor(
      * The live screen's [ScreenJournal.treeFingerprint] (digits left out), read without waiting and without touching
      * the interruption count; for the speculative watch, which ignores a ticking clock or a progress number.
      */
-    suspend fun liveFingerprint(): Int = ScreenJournal.treeFingerprint(TreeCompressor.compress(device.snapshot()))
+    suspend fun liveFingerprint(): Int = ScreenJournal.treeFingerprint(peek())
 
     private fun sinceMs(startNs: Long) = (System.nanoTime() - startNs) / 1_000_000
 
@@ -1292,8 +1354,16 @@ class ToolExecutor(
         return ScreenRead(tree, seenInterruptions, revision).also { lastRead = it }.screen
     }
 
-    private suspend fun settled(head: String, afterTool: String? = null, baseline: CompressedScreen? = null): ToolResult =
-        screenResult(head, refresh(afterTool, baseline))
+    private suspend fun settled(
+        head: String, afterTool: String? = null, baseline: CompressedScreen? = null, fullWait: Boolean = false,
+    ): ToolResult {
+        val screen = refresh(afterTool, baseline, fullWait)
+        // On a cold start the first frame can still belong to the launcher or the previous app.
+        if (liveDirect && afterTool == "open_app" && launchedPackage != null && screen.packageName != launchedPackage) {
+            return screenResult(head, refresh(afterTool, baseline, fullWait = true))
+        }
+        return screenResult(head, screen)
+    }
 
     private suspend fun screenResult(head: String, screen: CompressedScreen, includeImage: Boolean = screenshots): ToolResult {
         val prefix = if (head.isEmpty()) "# Screen\n" else "$head\n\n# Screen\n"
@@ -1301,7 +1371,8 @@ class ToolExecutor(
             val (visible, image) = checkedScreen(screen, if (includeImage) Capture.MARKED else Capture.PROBE)
             ToolResult(prefix + visible.text, visible, image, null, fact = ActionFact.Read)
         } catch (e: WithheldScreen) {
-            withheldResult(prefix, e.screen)
+            AppLog.w(LOG, e) { "the screen of ${e.screen.packageName} is withheld from the model" }
+            withheldResult(prefix, e)
         }
     }
 
@@ -1318,6 +1389,8 @@ class ToolExecutor(
     /** A past success cannot authorize a new view in the same app. Each published image doubles as its check. */
     private suspend fun checkedScreen(
         screen: CompressedScreen, capture: Capture, retryFor: String? = null, resynced: Boolean = false,
+        /** An action is checked and nothing is shown: of a screen that never rests it wants the newest read. */
+        forAction: Boolean = false,
     ): Pair<CompressedScreen, ByteArray?> {
         val pkg = screen.packageName
         val read = lastRead
@@ -1330,19 +1403,36 @@ class ToolExecutor(
         }
         val visible = if (capture == Capture.PROBE) device.canCaptureScreen() else image != null
         if (visible) {
+            var shown = screen
             // Include events during the tree walk, overlay frame barrier, rate-limit retry and JPEG encoding.
             if (read == null || read.screen !== screen || read.revision != device.screenRevision()) {
+                AppLog.d(LOG) { "the screen moved while it was captured; reading it again" + if (resynced) " to see whether it still is the same" else "" }
+                if (!resynced) {
+                    // A fling or a page coming up ends soon; right away Android would refuse a second screenshot anyway.
+                    device.waitForIdle(RESYNC_IDLE_MS)
+                    return checkedScreen(readNow(), capture, retryFor, resynced = true, forAction = forAction)
+                }
                 val fresh = readNow()
-                if (!resynced) return checkedScreen(fresh, capture, retryFor, resynced = true)
-                // An animation can keep firing events. Publish only if a final read verifies the same tree.
-                if (read == null || read.tree != lastRead?.tree) throw WithheldScreen(fresh)
+                val now = lastRead
+                if (read == null || read.tree != now?.tree) {
+                    // A video's time or captions never rest. The capture went through between two reads of the same
+                    // windows, so it covers them; with a window come or gone it may have been of something else.
+                    if (read == null || now == null || read.screen !== screen || !sameWindows(read.tree, now.tree)) {
+                        throw WithheldScreen(fresh, moving = true)
+                    }
+                    AppLog.d(LOG) { "it keeps changing in the same windows; using " + if (forAction) "the newest read" else "the list its picture belongs to" }
+                    // The numbers on the picture are those of the list read before it.
+                    if (forAction) shown = fresh else lastRead = read
+                    watch = null // It would go off at once, every time.
+                }
             }
             if (pkg != null) protectedApps[pkg] = false
-            val result = if (image == null && screen.visualHash == null) screen else screen.copy(visualHash = image?.visualHash)
+            val result = if (image == null && shown.visualHash == null) shown else shown.copy(visualHash = image?.visualHash, picture = image?.tiles)
             lastRead?.let { it.screen = result; it.captureSucceeded = true }
             watch = watch?.copy(hash = result.text.hashCode(), print = ScreenJournal.treeFingerprint(result))
             return result to image?.jpeg
         }
+        AppLog.w(LOG) { "the screen of $pkg could not be captured" + if (retryFor != null) ", twice: it counts as protected" else "" }
         if (pkg == null) throw WithheldScreen(screen)
         val previouslyVisible = protectedApps.remove(pkg) == false
         if (retryFor != null) {
@@ -1353,27 +1443,39 @@ class ToolExecutor(
         if (previouslyVisible) throw WithheldScreen(screen)
         delay(PROTECTED_RETRY_MS)
         // Do not pair a successful retry with labels from a window whose capture failed.
-        return checkedScreen(readNow(), capture, retryFor = pkg, resynced = resynced)
+        return checkedScreen(readNow(), capture, retryFor = pkg, resynced = resynced, forAction = forAction)
     }
 
-    private suspend fun requireVisible(screen: CompressedScreen, freshCapture: Boolean = false): CompressedScreen {
+    private fun sameWindows(a: ScreenSnapshot, b: ScreenSnapshot): Boolean =
+        a.packageName == b.packageName && a.displayWidth == b.displayWidth && a.displayHeight == b.displayHeight &&
+            a.activeIsSystem == b.activeIsSystem && a.keyboardVisible == b.keyboardVisible &&
+            a.appRoots.mapTo(HashSet()) { it.windowId } == b.appRoots.mapTo(HashSet()) { it.windowId }
+
+    private suspend fun requireVisible(
+        screen: CompressedScreen, freshCapture: Boolean = false, probeOnly: Boolean = false,
+    ): CompressedScreen {
         val session = seenInterruptions ?: device.interruptions()
         if (session != device.interruptions()) throw ScreenInterruptedException()
         val read = lastRead
         if (!freshCapture && read?.screen === screen && read.captureSucceeded && read.revision == device.screenRevision() &&
             (!screenshots || screen.visualHash != null)
         ) return screen
-        val (visible, _) = checkedScreen(screen, if (screenshots) Capture.PLAIN else Capture.PROBE)
+        val (visible, _) = checkedScreen(screen, if (screenshots && !probeOnly) Capture.PLAIN else Capture.PROBE, forAction = true)
         if (session != device.interruptions()) throw ScreenInterruptedException()
         if (visible.packageName != screen.packageName) throw StaleTarget(visible)
         return visible
     }
 
     /** Journals and later tool calls get the same redacted screen and recovery instructions as the model. */
-    private fun withheldResult(prefix: String, screen: CompressedScreen): ToolResult {
+    private fun withheldResult(prefix: String, withheld: WithheldScreen): ToolResult {
         watch = null
         lastRead = null
-        val notice = if (protectedApps[screen.packageName] == true) PROTECTED else CAPTURE_FAILED
+        val screen = withheld.screen
+        val notice = when {
+            protectedApps[screen.packageName] == true -> PROTECTED
+            withheld.moving -> STILL_CHANGING
+            else -> CAPTURE_FAILED
+        }
         val text = "app: ${screen.packageName}\n$notice"
         val masked = CompressedScreen(
             text, emptyMap(), emptyMap(), screen.packageName, emptyMap(),
@@ -1407,11 +1509,23 @@ class ToolExecutor(
     }
 
     companion object {
+        private const val LOG = "tool"
+
+        /** How an output that did not work out starts, for the log. */
+        private val PROBLEMS = listOf("ERROR", "STOPPED", "CANCELLED", "NOT RUN")
+
+        /** The same in one of a batch's lines. */
+        private val PROBLEM_LINE = Regex("""(?m)^\d+\. \w+: (ERROR|STOPPED|CANCELLED)""")
+
         /** At most this many tags on a marked screenshot; past it they hide the screen they label. */
         private const val MAX_MARKS = 120
 
         private const val PROTECTED_RETRY_MS = 400L
         private const val CAPTURE_FAILED = "Screen capture failed. Call get_screen to check again before acting."
+        private const val STILL_CHANGING = "The screen was still changing, so it could not be read. Call get_screen to look again before acting."
+
+        /** How long a screen that moved during its capture may take to come to rest before it is captured again. */
+        private const val RESYNC_IDLE_MS = 600L
 
         /** In place of the screen of an app that blocks screen capture. */
         const val PROTECTED =

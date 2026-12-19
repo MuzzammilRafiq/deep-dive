@@ -821,7 +821,10 @@ class ToolExecutorTest {
     @Test fun typeTextOnNonEditableErrorsWithoutDeviceCall() = runTest {
         val (dev, _, ex) = setup()
         val r = ex.execute(call("type_text", """{"index":1,"text":"hi"}"""), screenOf(base))
-        assertEquals("ERROR: element [1] is not editable", r.output)
+        assertEquals(
+            "ERROR: element [1] is not editable, so nothing was typed; if it opens a text field, tap it first, then type into that field",
+            r.output,
+        )
         assertTrue(dev.calls.none { it.startsWith("setText") || it.startsWith("tap") })
     }
 

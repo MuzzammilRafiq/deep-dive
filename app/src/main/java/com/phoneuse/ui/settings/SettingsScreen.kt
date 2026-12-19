@@ -1,5 +1,8 @@
 package com.phoneuse.ui.settings
 
+import com.phoneuse.log.LogActivity
+import com.phoneuse.log.LogSetup
+import com.phoneuse.log.logTaps
 import com.phoneuse.understand.UnderstandScheduler
 import com.phoneuse.understand.UnderstandText
 import com.phoneuse.i18n.tr
@@ -368,6 +371,8 @@ fun SettingsScreen(
                 }
             }
 
+            LogSettings()
+
             Section(tr("About", "정보"))
             Group {
                 Row(
@@ -384,6 +389,7 @@ fun SettingsScreen(
 
     if (themeDialog) {
         AlertDialog(
+            modifier = Modifier.logTaps("dialog"),
             onDismissRequest = { themeDialog = false },
             containerColor = c.surface,
             shape = RoundedCornerShape(22.dp),
@@ -459,6 +465,7 @@ fun SettingsScreen(
     }
     shorten?.let { (days, count) ->
         AlertDialog(
+            modifier = Modifier.logTaps("dialog"),
             onDismissRequest = { shorten = null },
             containerColor = c.surface,
             shape = RoundedCornerShape(22.dp),
@@ -503,6 +510,32 @@ fun SettingsScreen(
         AboutDialog(memory.personalization.about, onSave = { text ->
             scope.launch { settings.setPersonalization(memory.personalization.copy(about = text)) }
         }, onDismiss = { aboutDialog = false })
+    }
+}
+
+/** Settings > Logs: the verbose log's switch, and the way to read, share and delete what it kept. */
+@Composable
+private fun LogSettings() {
+    val context = LocalContext.current
+    var on by remember { mutableStateOf(LogSetup.enabled(context)) }
+    Section(tr("Logs", "로그"))
+    Group {
+        SwitchRow(
+            tr("Verbose log", "자세한 로그"),
+            tr(
+                "Records every tap, step, model call and error with screenshots, to find out what went wrong. It can hold anything that was on the screen and stays on this phone until you share it.",
+                "문제를 찾을 수 있게 모든 탭, 단계, 모델 호출과 오류를 스크린샷과 함께 기록해요. 화면에 있던 내용이 들어갈 수 있고, 공유하기 전에는 이 폰에만 있어요.",
+            ),
+            on, first = true,
+        ) {
+            LogSetup.setEnabled(context, it)
+            on = it
+        }
+        SubRow(
+            tr("View logs", "로그 보기"),
+            tr("Read, save as a file, share or delete", "읽기, 파일로 저장, 공유, 삭제"),
+            onClick = { context.startActivity(Intent(context, LogActivity::class.java)) },
+        )
     }
 }
 
@@ -573,6 +606,7 @@ private fun StyleDialog(initial: Personalization, onSave: (Personalization) -> U
     var polite by rememberSaveable { mutableStateOf(initial.polite) }
     var length by rememberSaveable { mutableStateOf(initial.length) }
     AlertDialog(
+        modifier = Modifier.logTaps("dialog"),
         onDismissRequest = onDismiss,
         containerColor = c.surface,
         shape = RoundedCornerShape(22.dp),
@@ -604,6 +638,7 @@ private fun AboutDialog(initial: String, onSave: (String) -> Unit, onDismiss: ()
     val c = pu
     var text by rememberSaveable { mutableStateOf(initial) }
     AlertDialog(
+        modifier = Modifier.logTaps("dialog"),
         onDismissRequest = onDismiss,
         containerColor = c.surface,
         shape = RoundedCornerShape(22.dp),
@@ -700,6 +735,7 @@ private fun AccountCard(
 
     if (planWelcome) {
         AlertDialog(
+            modifier = Modifier.logTaps("dialog"),
             onDismissRequest = { planWelcome = false },
             containerColor = c.surface,
             shape = RoundedCornerShape(22.dp),
@@ -1081,6 +1117,7 @@ private fun <T> ChoiceDialog(
 ) {
     val c = pu
     AlertDialog(
+        modifier = Modifier.logTaps("dialog"),
         onDismissRequest = onDismiss,
         containerColor = c.surface,
         shape = RoundedCornerShape(22.dp),

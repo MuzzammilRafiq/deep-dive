@@ -2,6 +2,7 @@ package com.phoneuse.security
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import com.phoneuse.log.LogRedact
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -58,6 +59,7 @@ class KeystoreSecretBox(private val alias: String = "phoneuse_secrets") : Secret
     }
 
     override fun seal(plain: String): String {
+        LogRedact.hide(plain)
         val cipher = Cipher.getInstance(TRANSFORM)
         cipher.init(Cipher.ENCRYPT_MODE, key())
         val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
@@ -69,7 +71,7 @@ class KeystoreSecretBox(private val alias: String = "phoneuse_secrets") : Secret
         return try {
             val cipher = Cipher.getInstance(TRANSFORM)
             cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
-            String(cipher.doFinal(ct), Charsets.UTF_8)
+            String(cipher.doFinal(ct), Charsets.UTF_8).also(LogRedact::hide)
         } catch (_: Exception) {
             null
         }

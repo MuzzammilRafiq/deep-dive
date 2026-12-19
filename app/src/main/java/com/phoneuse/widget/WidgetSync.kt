@@ -1,7 +1,7 @@
 package com.phoneuse.widget
 
 import android.content.Context
-import android.util.Log
+import com.phoneuse.log.Log
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.updateAll

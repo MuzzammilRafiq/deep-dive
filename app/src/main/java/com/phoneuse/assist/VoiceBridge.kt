@@ -1,5 +1,6 @@
 package com.phoneuse.assist
 
+import com.phoneuse.log.AppLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,6 +41,7 @@ object VoiceBridge {
             _activeSession.value = id
             revision.value++
         }
+        AppLog.i("voice") { "the panel listens (voice session $id); the agent waits" }
         old?.let { it.onResult(it.partial) }
         return id
     }
@@ -74,6 +76,7 @@ object VoiceBridge {
     /** A null result is an explicit cancellation, including when the recognizer already had some words. */
     fun deliver(id: Int, text: String?) {
         val request = take(id) ?: return
+        AppLog.i("voice") { "voice session $id ended: ${text ?: "cancelled"}" }
         request.onResult(text?.takeIf { it.isNotBlank() })
     }
 

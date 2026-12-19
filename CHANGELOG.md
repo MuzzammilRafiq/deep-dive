@@ -4,6 +4,16 @@ All notable changes to OpenPhoneUse are listed here, newest first. The format fo
 
 ## [Unreleased]
 
+- A verbose log of everything the app does, to find out what went wrong: every tap (yours and the agent's), each step with its screenshots and the touch drawn on them, what the model was sent and answered, every request with its errors, live calls, and why an action was refused or failed. Crashes and the reason the app ended last time are in it too. Turn it on under **Settings → Logs** (on already in debug builds), and read it, save it to Downloads as a zip, share or delete it there. It stays on the phone until you share it; tokens and keys are masked.
+
+- In a Live call in Direct mode, taps, scrolls and Back work on screens that never hold still (an autoplaying ad, a playing video, a game). Before, anything that moved anywhere on the screen stopped the action. Now a tap only needs its own button, or its own spot, to be as it was, and a scroll or Back only needs the same app in front.
+- During a Live call the phone's media sound is muted while the microphone listens, so the assistant no longer takes a video's voice for yours. Mute the call's microphone to hear the sound again; it also comes back when the call ends. Sound in headphones stays on.
+- A screen that keeps changing while it is read, such as a video with captions, no longer comes back as "Screen capture failed".
+- Ending a Live call also stops the task it started, and the touchscreen is yours again at once. Before, the task ran on with your touches blocked and no **Stop** button. If the connection drops by itself the task goes on, and its panel with **Stop** appears.
+- In a Delegate mode call, something you say once is handed to the agent once. Gemini could repeat it many times, so one "again" scrolled three times.
+- In a Direct mode call, when you start to talk the assistant gets the screen as it is now, if it changed since its last step. So "explain this picture" is about the picture you opened yourself. And when it only says "Typing…" or "Searching…" without doing it, the app tells it to go on.
+- In a Direct mode call you get the touchscreen back as soon as the assistant has answered, instead of 8 seconds later. The call also sends far fewer repeated screens, and no status bar icons.
+
 - OpenCode Go and Zen work as an **Other (OpenAI-compatible)** server. A chat request now carries the per-conversation `x-opencode-session` header those gateways require, so it answers instead of failing with `400 MissingSessionID`.
 - Tap the search summary under an answer to see the queries and cited pages. Searches with the same queries share a heading. Pages already listed on a results card stay on the card. When there are no other citations, the summary shows just the search count and opens the queries if available. When the sheet lists pages, the source count includes all distinct citations in the answer. Pages without a matching search appear under "Sources cited". (#36)
 - Source links on results cards now open even when the address starts with uppercase `HTTPS://`. A link without a title shows its site name.

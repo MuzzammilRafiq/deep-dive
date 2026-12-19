@@ -1,5 +1,7 @@
 package com.phoneuse.assist
 
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.TapLogged
 import com.phoneuse.i18n.tr
 import android.Manifest
 import android.app.KeyguardManager
@@ -190,16 +192,18 @@ class PhoneUseSession(context: Context) : VoiceInteractionSession(context) {
                 val mode by AppGraph.themeMode.collectAsState()
                 val fontSize by AppGraph.fontSize.collectAsState()
                 PhoneUseTheme(isDark(mode ?: ThemeMode.SYSTEM), (fontSize ?: FontSize.DEFAULT).scale) {
-                    AssistSheet(
-                        lifecycle = owner.lifecycle,
-                        canListenOnOpen = ::canListenOnOpen,
-                        onDismiss = { hide() },
-                        onSend = { text, conversation, suggested ->
-                            AssistSession.sender.submit(text, conversation, suggested) { hide() }
-                        },
-                        onVoice = { conversation -> startVoice(conversation) },
-                        onOpenAccessibility = { openAccessibilitySettings() },
-                    )
+                    TapLogged("assistant sheet") {
+                        AssistSheet(
+                            lifecycle = owner.lifecycle,
+                            canListenOnOpen = ::canListenOnOpen,
+                            onDismiss = { hide() },
+                            onSend = { text, conversation, suggested ->
+                                AssistSession.sender.submit(text, conversation, suggested) { hide() }
+                            },
+                            onVoice = { conversation -> startVoice(conversation) },
+                            onOpenAccessibility = { openAccessibilitySettings() },
+                        )
+                    }
                 }
             }
         }
@@ -207,6 +211,7 @@ class PhoneUseSession(context: Context) : VoiceInteractionSession(context) {
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
+        AppLog.i("assist") { "the assistant sheet opens (flags $showFlags)" }
         allowVoiceOnShow = showFlags and (SHOW_SOURCE_APPLICATION or SHOW_SOURCE_ACTIVITY) == 0
         owner.resume()
     }

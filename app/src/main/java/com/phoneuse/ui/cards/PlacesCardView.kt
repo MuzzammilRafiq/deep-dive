@@ -1,5 +1,6 @@
 package com.phoneuse.ui.cards
 
+import com.phoneuse.log.logTaps
 import com.phoneuse.i18n.tr
 import android.content.Context
 import android.graphics.Bitmap
@@ -238,7 +239,7 @@ private fun FullMap(
     onDismiss: () -> Unit,
 ) {
     Dialog(onDismiss, DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        Box(Modifier.fillMaxSize().background(pu.bg)) {
+        Box(Modifier.logTaps("map").fillMaxSize().background(pu.bg)) {
             PinMap(card.items, card.center, selected, interactive = true, Modifier.fillMaxSize(), onPinClick = onSelect)
             OsmAttribution(Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(bottom = 104.dp))
             Row(

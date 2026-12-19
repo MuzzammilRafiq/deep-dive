@@ -11,7 +11,8 @@ import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
 import android.location.LocationManager
 import android.os.Build
-import android.util.Log
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.Log
 import com.phoneuse.R
 import com.phoneuse.app.AppGraph
 import com.phoneuse.app.QuietHours
@@ -294,6 +295,7 @@ class RoutineSystem private constructor(private val app: Context) : RoutineHost 
     }
 
     private suspend fun handle(event: RoutineEvent) = eventLock.withLock {
+        AppLog.d("routine") { "trigger: $event" }
         val stateBefore = store.inside
         for (r in store.all()) decide(r, event)
         if (event is RoutineEvent.PlaceCrossed) store.inside = RoutineEngine.afterCrossing(stateBefore, event.routineId, event.edge)
@@ -308,7 +310,9 @@ class RoutineSystem private constructor(private val app: Context) : RoutineHost 
 
     /** [checkAs] is what the decision looks at; the run itself (its prompt, its trust) always uses [event]. */
     private suspend fun decide(r: Routine, event: RoutineEvent, checkAs: RoutineEvent = event) {
-        when (RoutineEngine.shouldRun(r, checkAs, ZonedDateTime.now(), state())) {
+        val decision = RoutineEngine.shouldRun(r, checkAs, ZonedDateTime.now(), state())
+        AppLog.i("routine") { "\"${r.title}\" (${r.id}): $decision on $event, ${state()}" }
+        when (decision) {
             Decision.RUN -> execute(r, event)
             Decision.DEFER -> defer(r, event)
             Decision.NOTIFY_LOCKED -> {

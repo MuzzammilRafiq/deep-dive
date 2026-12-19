@@ -35,6 +35,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.phoneuse.log.logTaps
 import com.phoneuse.cards.CardAction
 import com.phoneuse.cards.CardSpec
 import com.phoneuse.cards.ResultsCard
@@ -152,6 +153,7 @@ internal fun SourcesButton(summary: SearchSummary, onCardAction: (CardAction) ->
 @Composable
 private fun SourcesSheet(summary: SearchSummary, onCardAction: (CardAction) -> Unit, onDismiss: () -> Unit) {
     ModalBottomSheet(
+        modifier = Modifier.logTaps("sheet"),
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),

@@ -11,7 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import android.util.Log
+import com.phoneuse.log.Log
 import android.util.Size
 import androidx.exifinterface.media.ExifInterface
 import com.phoneuse.cards.LatLng

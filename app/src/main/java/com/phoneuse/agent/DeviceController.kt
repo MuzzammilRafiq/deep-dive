@@ -1,6 +1,7 @@
 package com.phoneuse.agent
 
 import com.phoneuse.screen.Bounds
+import com.phoneuse.screen.PictureTiles
 import com.phoneuse.screen.ScreenSnapshot
 import com.phoneuse.screen.UiNode
 
@@ -19,7 +20,7 @@ data class ScreenMark(val index: Int, val bounds: Bounds)
 data class SwipePath(val x1: Int, val y1: Int, val x2: Int, val y2: Int)
 
 /** Hash the pixels before adding marks, so plain and labelled reads can be compared. */
-data class ScreenImage(val jpeg: ByteArray, val visualHash: Long)
+data class ScreenImage(val jpeg: ByteArray, val visualHash: Long, val tiles: PictureTiles? = null)
 
 data class AppInfo(val packageName: String, val label: String)
 

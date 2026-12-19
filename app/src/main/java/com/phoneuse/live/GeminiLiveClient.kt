@@ -1,5 +1,6 @@
 package com.phoneuse.live
 
+import com.phoneuse.log.AppLog
 import java.net.URLEncoder
 import java.util.Base64
 import java.util.concurrent.TimeUnit
@@ -51,6 +52,7 @@ class GeminiLiveClient internal constructor(
     override suspend fun connect(apiKey: String, config: LiveSetupConfig) {
         close()
         val connection = Connection(buildSetupJson(config))
+        AppLog.i(LOG) { "dialing Gemini Live: ${config.model}, voice ${config.voiceName}, thinking ${config.thinkingLevel ?: "default"}, resuming: ${config.resumptionHandle != null}\ntools: ${config.tools.joinToString { it.name }}\n\n${config.systemInstruction}" }
         current.set(connection)
         val client = http.newBuilder()
             .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -67,7 +69,27 @@ class GeminiLiveClient internal constructor(
         if (pcm16kMono.isEmpty()) return
         val socket = current.get()?.takeIf { it.ready }?.socket ?: return
         // Drop late microphone samples, never a tool's matching image.
-        if (socket.queueSize() <= MAX_QUEUED_AUDIO_BYTES) socket.send(mediaJson("audio", "audio/pcm;rate=16000", pcm16kMono))
+        val sent = socket.queueSize() <= MAX_QUEUED_AUDIO_BYTES && socket.send(mediaJson("audio", "audio/pcm;rate=16000", pcm16kMono))
+        countMic(pcm16kMono.size, sent)
+    }
+
+    // The mic thread's own counts: its pieces come ten or more a second, so they are logged summed up.
+    private var micBytes = 0L
+    private var micLost = 0L
+    private var micLoggedAt = 0L
+
+    private fun countMic(bytes: Int, sent: Boolean) {
+        if (!AppLog.on) return
+        if (sent) micBytes += bytes else micLost += bytes
+        val now = System.nanoTime()
+        if (micLoggedAt == 0L) micLoggedAt = now
+        if (now - micLoggedAt < MIC_LOG_NS) return
+        val lost = micLost
+        val text = "mic: ${micBytes / 1024} KB sent" + (if (lost > 0) ", ${lost / 1024} KB DROPPED (the connection is too slow)" else "") + " in the last ${(now - micLoggedAt) / 1_000_000_000} s"
+        micLoggedAt = now
+        micBytes = 0
+        micLost = 0
+        if (lost > 0) AppLog.w(LOG) { text } else AppLog.v(LOG) { text }
     }
 
     override fun sendImageJpeg(jpeg: ByteArray): Boolean =
@@ -77,8 +99,11 @@ class GeminiLiveClient internal constructor(
         if (jpeg.isEmpty()) return false
         val frame = mediaJson("video", "image/jpeg", jpeg)
         // Base64 JSON is ASCII. Leave headroom for the response below OkHttp's 16 MiB hard limit.
-        if (socket.queueSize() + frame.length > 15L * 1024 * 1024) return false
-        return socket.send(frame)
+        if (socket.queueSize() + frame.length > 15L * 1024 * 1024) {
+            AppLog.w(LOG) { "picture not sent: ${socket.queueSize() / 1024} KB still wait on the connection" }
+            return false
+        }
+        return socket.send(frame).also { AppLog.d(LOG) { "→ picture ${jpeg.size / 1024} KB, accepted=$it" } }
     }
 
     override fun sendClientText(text: String, turnComplete: Boolean) {
@@ -96,7 +121,8 @@ class GeminiLiveClient internal constructor(
     }
 
     private fun send(json: String) {
-        current.get()?.takeIf { it.ready }?.socket?.send(json)
+        val sent = current.get()?.takeIf { it.ready }?.socket?.send(json) == true
+        if (sent) AppLog.d(LOG) { "→ $json" } else AppLog.w(LOG) { "not sent, the session is not open: $json" }
     }
 
     private inner class Connection(private val setup: String) : WebSocketListener() {
@@ -105,6 +131,7 @@ class GeminiLiveClient internal constructor(
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
             socket = webSocket
+            AppLog.d(LOG) { "connected (HTTP ${response.code}); sending the setup\n$setup" }
             if (current.get() === this) webSocket.send(setup) else webSocket.cancel()
         }
 
@@ -113,15 +140,34 @@ class GeminiLiveClient internal constructor(
         // Gemini sends its JSON in binary frames.
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) = receive(bytes.utf8())
 
+        private var audioPieces = 0
+
         private fun receive(raw: String) {
-            for (event in parseServerMessage(raw)) {
+            val events = parseServerMessage(raw)
+            logReceived(raw, events)
+            for (event in events) {
                 if (current.get() !== this) return
                 if (event is LiveServerEvent.SetupComplete) ready = true
                 _events.tryEmit(event)
             }
         }
 
+        /** Everything but the voice itself, which comes in many large pieces and is only counted. */
+        private fun logReceived(raw: String, events: List<LiveServerEvent>) {
+            if (!AppLog.on) return
+            if (events.any { it is LiveServerEvent.AudioDelta }) {
+                audioPieces++
+                val rest = events.filter { it !is LiveServerEvent.AudioDelta }
+                if (rest.isNotEmpty()) AppLog.d(LOG) { "← voice, and ${rest.joinToString()}" }
+                return
+            }
+            val pieces = audioPieces
+            audioPieces = 0
+            AppLog.d(LOG) { "← " + (if (pieces > 0) "(after $pieces pieces of voice) " else "") + raw.trim() }
+        }
+
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            AppLog.d(LOG) { "Gemini is closing the connection: $code $reason" }
             webSocket.close(1000, null)
             finish(code, reason)
         }
@@ -129,6 +175,9 @@ class GeminiLiveClient internal constructor(
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = finish(code, reason)
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            // Our own hang-up cancels the socket, which also ends here.
+            if (current.get() === this) AppLog.e(LOG, t) { "the connection to Gemini failed: $t, HTTP ${response?.code}" }
+            else AppLog.d(LOG) { "an old connection ended: $t" }
             // A refused handshake has no close code of its own.
             val refused = response != null && response.code != 101
             finish(
@@ -187,7 +236,11 @@ class GeminiLiveClient internal constructor(
                 putJsonObject("inputAudioTranscription") {}
                 putJsonObject("outputAudioTranscription") {}
                 // Without it a long call outgrows the context window and the free tier's tokens per minute.
-                putJsonObject("contextWindowCompression") { putJsonObject("slidingWindow") {} }
+                // Its own default waits for 80% of the window: each step resends everything before it, screens included.
+                putJsonObject("contextWindowCompression") {
+                    put("triggerTokens", COMPRESS_AT_TOKENS)
+                    putJsonObject("slidingWindow") { put("targetTokens", COMPRESS_TO_TOKENS) }
+                }
                 putJsonObject("sessionResumption") { config.resumptionHandle?.let { put("handle", it) } }
             }
         }.toString()
@@ -237,6 +290,10 @@ class GeminiLiveClient internal constructor(
         } ?: return emptyList()
         return buildList {
             if (root["setupComplete"] is JsonObject) add(LiveServerEvent.SetupComplete)
+            when (root.obj("voiceActivity")?.text("type")) {
+                "ACTIVITY_START" -> add(LiveServerEvent.UserVoice(speaking = true))
+                "ACTIVITY_END" -> add(LiveServerEvent.UserVoice(speaking = false))
+            }
             root.obj("serverContent")?.let { addContent(it) }
             root.obj("toolCall")?.objects("functionCalls")
                 ?.mapNotNull { call ->
@@ -292,9 +349,18 @@ class GeminiLiveClient internal constructor(
     private fun JsonObject.flag(key: String): Boolean = (get(key) as? JsonPrimitive)?.booleanOrNull == true
 
     companion object {
+        private const val LOG = "gemini"
+        private const val MIC_LOG_NS = 10_000_000_000L
         private const val ENDPOINT =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
         private const val MAX_QUEUED_AUDIO_BYTES = 512 * 1024L
+
+        /**
+         * A Direct step adds 2 to 3 thousand tokens, so this leaves some twenty steps before the oldest half goes, and
+         * keeps the last ten or so with the request they are for. Strings: Gemini's JSON writes 64-bit numbers so.
+         */
+        private const val COMPRESS_AT_TOKENS = "60000"
+        private const val COMPRESS_TO_TOKENS = "30000"
 
         // Whole words: "rate" is also in "bidiGenerateContent", which Gemini names when it doesn't know a model.
         private val QUOTA = Regex("""quota|\brate\b|exhausted|\b429\b""", RegexOption.IGNORE_CASE)

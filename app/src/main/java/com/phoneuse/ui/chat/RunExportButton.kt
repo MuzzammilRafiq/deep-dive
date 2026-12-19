@@ -11,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.phoneuse.log.logTaps
 import com.phoneuse.chat.*
 import com.phoneuse.i18n.tr
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +40,7 @@ internal fun RunExportButton(messages: List<ChatMessage>, reply: ChatMessage) {
     if (!open) return
     val preview = remember(messages, reply, include) { runReport(messages, reply, include) }
     AlertDialog(
+        modifier = Modifier.logTaps("dialog"),
         onDismissRequest = { open = false; include = false },
         title = { Text(tr("Review before saving", "저장할 내용 확인")) },
         text = {

@@ -45,6 +45,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.phoneuse.log.logTaps
 import com.phoneuse.R
 import com.phoneuse.i18n.tr
 import com.phoneuse.today.TodayKind
@@ -82,6 +83,7 @@ internal fun TodayWidgetPicker(layout: TodayLayout, onDismiss: () -> Unit, onPic
         (kind.displayName() + " " + aliases).contains(query.trim(), ignoreCase = true)
     }
     ModalBottomSheet(
+        modifier = Modifier.logTaps("sheet"),
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = pu.bg,

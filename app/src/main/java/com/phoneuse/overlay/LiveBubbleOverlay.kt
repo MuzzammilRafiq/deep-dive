@@ -6,7 +6,9 @@ import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import com.phoneuse.log.TapLogged
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.Log
 import android.view.Gravity
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -137,7 +139,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
             setContent {
                 val mode by AppGraph.themeMode.collectAsState()
                 val state by AppGraph.live.state.collectAsState()
-                PhoneUseTheme(isDark(mode ?: ThemeMode.SYSTEM)) { SingleBubble(state) }
+                PhoneUseTheme(isDark(mode ?: ThemeMode.SYSTEM)) { TapLogged("call bubble") { SingleBubble(state) } }
             }
             addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
                 if (v === view) syncWindowPosition(v)
@@ -155,6 +157,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
             return@onMain
         }
         view = bubble
+        AppLog.d("overlay") { "the call bubble is up" }
         displays.registerDisplayListener(displayListener, main)
     }
 
@@ -163,6 +166,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         controlsOpen = false
         peekText = null
         val bubble = view ?: return@onMain
+        AppLog.d("overlay") { "the call bubble is taken down" }
         view = null
         displays.unregisterDisplayListener(displayListener)
         service.idleWaiter.ownWindowsChanged()

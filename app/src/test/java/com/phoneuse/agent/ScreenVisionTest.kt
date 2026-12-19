@@ -118,6 +118,54 @@ class ScreenVisionTest {
         assertFalse(result.output.contains("\"Map\""))
     }
 
+    /** Every capture is followed by an event, and every read finds the button [step] px further down. */
+    private fun restless(step: Int, window: (Int) -> Int = { 1 }): Pair<FakeDeviceController, DeviceController> {
+        var reads = 0
+        val inner = FakeDeviceController(listOf(page))
+        inner.snapshotHook = { tree ->
+            val top = step * reads++
+            tree.copy(roots = listOf(canvas.copy(className = "Button", text = "Play", windowId = window(reads), bounds = Bounds(0, top, 100, top + 100))))
+        }
+        return inner to object : DeviceController by inner {
+            var revision = 0L
+            override fun screenRevision() = revision
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int) =
+                inner.screenImage(marks, width, height).also { revision++ }
+        }
+    }
+
+    @Test fun aScreenThatNeverRestsIsShownWithTheListItsMarksWereDrawnFrom() = runTest {
+        val (inner, device) = restless(step = 10)
+        val result = ToolExecutor(device, FakeUserGate()).observe()
+        assertFalse(result.output, "could not be read" in result.output || "capture failed" in result.output)
+        assertNotNull(result.screenshot)
+        assertFalse(result.screen!!.captureBlocked)
+        assertEquals(2, inner.marks.size)
+        assertEquals(inner.marks.last().single().bounds, result.screen.elements.getValue(1).bounds)
+        assertTrue("it may come to rest first", "waitForIdle()" in inner.calls.dropWhile { it != "screenshot()" })
+    }
+
+    @Test fun anActionOnAScreenThatNeverRestsUsesTheNewestRead() = runTest {
+        val (inner, device) = restless(step = 10)
+        val executor = ToolExecutor(device, FakeUserGate())
+        val seen = executor.observe().screen
+        val result = executor.execute(call("tap", """{"index":1}"""), seen)
+        assertTrue(result.output, result.output.startsWith("OK"))
+        val before = inner.calls.takeWhile { !it.startsWith("tap(") }
+        val top = 10 * (before.count { it == "snapshot()" } - 1)
+        assertEquals("tap(50,${top + 50})", inner.calls.single { it.startsWith("tap(") })
+    }
+
+    @Test fun aWindowThatComesUpDuringEveryCaptureIsWithheldAndNotCalledAFailedCapture() = runTest {
+        val (_, device) = restless(step = 10, window = { it })
+        val result = ToolExecutor(device, FakeUserGate()).observe()
+        assertTrue(result.screen!!.captureBlocked)
+        assertNull(result.screenshot)
+        assertFalse(result.output, "Play" in result.output)
+        assertTrue(result.output, "still changing" in result.output)
+        assertFalse(result.output, "capture failed" in result.output)
+    }
+
     @Test fun legacyAndNormalizedRouteSwipesKeepTheirOwnUnits() = runTest {
         val device = FakeDeviceController(listOf(page))
         val executor = ToolExecutor(device, FakeUserGate())

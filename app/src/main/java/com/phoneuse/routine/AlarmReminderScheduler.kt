@@ -1,5 +1,6 @@
 package com.phoneuse.routine
 
+import com.phoneuse.log.AppLog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -37,6 +38,7 @@ class AlarmReminderScheduler(context: Context) : ReminderScheduler {
 /** Reminders set before routines took them over (an alarm still pending from an older version). */
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        AppLog.d("broadcast") { "ReminderReceiver got ${intent.action}" }
         if (intent.action != AlarmReminderScheduler.ACTION) return
         val text = intent.getStringExtra(AlarmReminderScheduler.EXTRA_TEXT)?.takeIf { it.isNotBlank() } ?: return
         RoutineSystem.postReminder(context, intent.getIntExtra(AlarmReminderScheduler.EXTRA_ID, 0), text)

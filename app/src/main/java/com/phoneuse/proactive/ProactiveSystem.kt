@@ -11,7 +11,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.util.Log
+import com.phoneuse.log.AppLog
+import com.phoneuse.log.Log
 import com.phoneuse.R
 import com.phoneuse.app.AppGraph
 import com.phoneuse.cards.LatLng
@@ -163,6 +164,7 @@ class ProactiveSystem private constructor(private val app: Context) {
             } else {
                 ProactiveEngine.fallbackCheck(lastNext, nowMs, failedChecks).also { failedChecks++ }
             }
+            AppLog.d("proactive") { "checked, full=$full, ok=${done != null}, failed in a row: $failedChecks; next at ${Instant.ofEpochMilli(n.at)} exact=${n.exact}" }
             alarms.setProactive(Instant.ofEpochMilli(maxOf(n.at, nowMs + MIN_GAP_MS)), n.exact)
         }
     }
@@ -183,6 +185,7 @@ class ProactiveSystem private constructor(private val app: Context) {
             NudgeSources()
         }
         val due = ProactiveEngine.plan(now, sources, settings, log.all())
+        if (due.isNotEmpty()) AppLog.i("proactive") { "due now: ${due.joinToString { "${it.kind} \"${it.title}\"" }}" }
         // Logged even when notifications are off: the home screen still shows them as cards.
         val notify = canPost()
         for (n in due) {
@@ -453,6 +456,7 @@ class ProactiveSystem private constructor(private val app: Context) {
  */
 class ProactiveReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        AppLog.d("broadcast") { "ProactiveReceiver got ${intent.action}" }
         val system = ProactiveSystem.get(context)
         val work: suspend () -> Unit = when (intent.action) {
             ACTION_TICK -> {

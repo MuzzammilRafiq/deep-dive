@@ -1,5 +1,6 @@
 package com.phoneuse.ui.connectors
 
+import com.phoneuse.log.logTaps
 import com.phoneuse.phone.Declared
 import com.phoneuse.i18n.tr
 import android.Manifest
@@ -544,6 +545,7 @@ private fun GoogleDialog(
     var clientId by remember { mutableStateOf(savedClientId) }
     var secret by remember { mutableStateOf("") }
     AlertDialog(
+        modifier = Modifier.logTaps("dialog"),
         onDismissRequest = onDismiss,
         containerColor = c.surface,
         shape = RoundedCornerShape(22.dp),
@@ -598,6 +600,7 @@ private fun ServerDialog(
     val c = pu
     var token by remember { mutableStateOf("") }
     AlertDialog(
+        modifier = Modifier.logTaps("dialog"),
         onDismissRequest = onDismiss,
         containerColor = c.surface,
         shape = RoundedCornerShape(22.dp),

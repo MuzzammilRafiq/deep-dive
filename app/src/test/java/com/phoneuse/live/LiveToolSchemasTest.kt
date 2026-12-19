@@ -85,11 +85,11 @@ class LiveToolSchemasTest {
     @Test
     fun instructionsCarryTheirMode() {
         val delegate = buildDelegateInstructions("ChatGPT subscription · gpt", "Monday, 9:00 AM", "User: hi")
-        for (part in listOf("run_phone_task", "steer_phone_task", "stop_phone_task", "check_phone_task", "answer_task_approval", "Never say a task is done", "On it", "ChatGPT subscription · gpt", "Monday, 9:00 AM", "User: hi", "not spoken aloud", "3 to 10 words")) {
+        for (part in listOf("run_phone_task", "steer_phone_task", "stop_phone_task", "check_phone_task", "answer_task_approval", "Never say a task is done", "On it", "ChatGPT subscription · gpt", "Monday, 9:00 AM", "User: hi", "not spoken aloud", "always speaks English", "always answer in English", "3 to 10 words")) {
             assertTrue(part, part in delegate)
         }
         val direct = buildDirectInstructions("Monday, 9:00 AM", "")
-        for (part in listOf("get_screen", "without asking for confirmation", "not spoken aloud", "3 to 10 words", "Monday, 9:00 AM")) assertTrue(part, part in direct)
+        for (part in listOf("get_screen", "without asking for confirmation", "not spoken aloud", "always speaks English", "always answer in English", "3 to 10 words", "Monday, 9:00 AM", "Never announce a step", "start with [app]", "The user uses the phone too")) assertTrue(part, part in direct)
         assertFalse("run_phone_task" in direct)
         assertFalse("conversation so far" in direct)
         assertFalse("Ask the user before" in direct)

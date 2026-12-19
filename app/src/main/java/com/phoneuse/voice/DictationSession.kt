@@ -7,7 +7,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.SpeechRecognizer
-import android.util.Log
+import com.phoneuse.log.Log
 
 /**
  * Runs one [DictationFlow] on Android's [recognizer]: the mic stays open across the service's own endings for
