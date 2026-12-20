@@ -1,7 +1,7 @@
 package com.phoneuse.memory
 
 /**
- * A flow that worked, kept to be replayed in one step (see docs/superpowers/specs/2026-12-08-app-routes-design.md).
+ * A flow that worked, kept to be replayed in one step.
  * [actions] is a JSON array of `batch` steps naming elements by label, with typed text as `{{n}}` slots ([slots] of
  * them); [task] is a short summary of what it does (never the user's message), [outline] its steps on one line.
  */

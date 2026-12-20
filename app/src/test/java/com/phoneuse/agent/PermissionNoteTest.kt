@@ -14,17 +14,17 @@ class PermissionNoteTest {
     @Before fun remember() { saved = Lang.korean }
     @After fun restore() { Lang.korean = saved }
 
-    @Test fun koreanNamesTheKoreanButton() {
+    @Test fun koreanNamesTheKoreanSettings() {
         Lang.korean = true
-        val t = PermissionNote.text("권한 필요: 위치")
-        assertTrue(t, t.contains("[권한 허용]"))
+        val t = PermissionNote.text("권한 필요: 위치", "위치")
+        assertTrue(t, t.contains("VD > 설정 > 폰 권한") && t.contains("위치"))
         assertFalse(t, t.contains("—"))
     }
 
-    @Test fun englishNamesTheEnglishButtonAndHasNoHangul() {
+    @Test fun englishNamesTheEnglishSettingsAndHasNoHangul() {
         Lang.korean = false
-        val t = PermissionNote.text("Permission needed")
-        assertTrue(t, t.contains("[Allow permission]"))
+        val t = PermissionNote.text("Permission needed", "Location")
+        assertTrue(t, t.contains("VD > Settings > Phone permissions") && t.contains("Location"))
         assertFalse(t, HANGUL.containsMatchIn(t.substringAfter("Permission needed")))
         assertFalse(t, t.contains("—"))
     }

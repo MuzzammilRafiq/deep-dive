@@ -9,7 +9,7 @@ enum class AgentPhase { IDLE, THINKING, ACTING, WAITING_USER }
 sealed interface DockCard {
     val id: Long
 
-    data class Confirm(val category: RiskCategory, val summary: String, override val id: Long = 0, val alarm: com.phoneuse.voice.AlarmTicket? = null) : DockCard
+    data class Confirm(val category: RiskCategory, val summary: String, override val id: Long = 0) : DockCard
     data class Ask(val question: String, val options: List<String>, override val id: Long = 0) : DockCard
     data class HandOff(val reason: String, override val id: Long = 0) : DockCard
 }

@@ -10,32 +10,7 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Identity of the PendingIntents that open the app. Android treats intents that differ only in extras as one
- * PendingIntent, and FLAG_UPDATE_CURRENT then overwrites the extras: so each target gets its own data URI, and
- * each kind its own request-code range.
- */
-object LaunchTargets {
-    enum class Kind(val path: String) {
-        CONVERSATION("conversation"),
-        ROUTINE("routine"),
-        REMINDER("reminder"),
-        ROUTINES_BROKEN("routines-broken"),
-        SUMMARY("summary"),
-        NUDGE("nudge"),
-        SCREEN("screen"),
-        NOTIFY_ACTION("notify"),
-        WIDGET("widget"),
-    }
-
-    fun uri(kind: Kind, key: String): String = "phoneuse://${kind.path}/$key"
-
-    /** The kind in the top bits, the id below; ids past 2^24 wrap, which the data URI still tells apart. */
-    fun requestCode(kind: Kind, id: Long): Int = (kind.ordinal shl 24) or (id and 0xFFFFFF).toInt()
-}
-
-/**
- * Proves an intent to the exported MainActivity came from one of our own PendingIntents: another app can put
- * a nudge or conversation extra on an intent, but cannot sign it. The key is random per install and stored sealed
+ * Proves a notification button came from one of our own PendingIntents: another app cannot sign one. The key is random per install and stored sealed
  * with the Keystore (SecretBox), like every other secret of the app.
  */
 class LaunchToken(key: ByteArray) {
@@ -57,22 +32,8 @@ class LaunchToken(key: ByteArray) {
         private const val KEYSTORE_ALIAS = "phoneuse_launch_token"
         const val EXTRA = "com.phoneuse.extra.LAUNCH_TOKEN"
 
-        fun conversation(id: Long) = "conversation:$id"
-
-        fun nudge(id: String, action: Int) = "nudge:$id:$action"
-
-        /** An app screen a notification opens (notify/AppScreen). */
-        fun screen(name: String) = "screen:$name"
-
         /** A notification button handled by NotifyActionReceiver: the action and what it acts on. */
         fun notifyAction(action: String, key: String) = "notify:$action:$key"
-
-        /** A home-screen widget's prompt: [typed] (the user's words) or a chip/tile, to [conversationId] or a new chat. */
-        fun widgetPrompt(typed: Boolean, conversationId: Long?, text: String) =
-            "widget-prompt:${if (typed) "typed" else "card"}:${conversationId ?: -1}:$text"
-
-        /** A widget button that acts without opening the app ("stop", "routine:<id>", "quick-ask:<mode>:<id>"). */
-        fun widgetAction(action: String) = "widget-action:$action"
 
         @Volatile private var instance: LaunchToken? = null
 

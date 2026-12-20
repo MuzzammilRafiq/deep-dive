@@ -3,8 +3,6 @@ package com.phoneuse.ui.settings
 import com.phoneuse.log.LogActivity
 import com.phoneuse.log.LogSetup
 import com.phoneuse.log.logTaps
-import com.phoneuse.understand.UnderstandScheduler
-import com.phoneuse.understand.UnderstandText
 import com.phoneuse.i18n.tr
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -53,7 +51,6 @@ import com.phoneuse.app.ControlSpeed
 import com.phoneuse.app.FontSize
 import com.phoneuse.app.QuietHours
 import com.phoneuse.app.ScreenContent
-import com.phoneuse.app.UnfoldedLayout
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -94,11 +91,6 @@ import com.phoneuse.live.DEFAULT_LIVE_VOICE
 import com.phoneuse.live.LIVE_MODEL_PRESETS
 import com.phoneuse.live.LIVE_VOICE_PRESETS
 import com.phoneuse.live.LiveTaskMode
-import com.phoneuse.ui.chat.DeleteDialog
-import com.phoneuse.ui.chat.EFFORT_OPTIONS
-import com.phoneuse.ui.chat.FAST_MODE_LABEL
-import com.phoneuse.ui.chat.REASONING_EFFORT_LABEL
-import com.phoneuse.ui.chat.modelDisplayName
 import com.phoneuse.ui.theme.ButtonKind
 import com.phoneuse.ui.theme.IconBtn
 import com.phoneuse.ui.theme.MonoStyle
@@ -164,13 +156,6 @@ fun SettingsScreen(
     onDeleteAll: suspend () -> String,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    /** Board Connectors; [connectorsSummary] is its sub line (what is connected). */
-    onOpenConnectors: () -> Unit = {},
-    connectorsSummary: String = "",
-    /** Board Digest (알림 요약). */
-    onOpenDigest: () -> Unit = {},
-    /** Board NudgeSettings (알아서 챙기기). */
-    onOpenNudges: () -> Unit = {},
     /** "대화 내보내기": writes the JSON to Downloads and returns the file name; throws when it could not. */
     onExport: suspend () -> String = { error("export unavailable") },
     /** How many conversations a retention of this many days would delete right now (asked before shortening). */
@@ -189,21 +174,13 @@ fun SettingsScreen(
     var permissionsOpen by rememberSaveable { mutableStateOf(false) }
     var licensesOpen by rememberSaveable { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
-    var diagnosticControls by remember { mutableStateOf(com.phoneuse.chat.diagnosticsEnabled(context)) }
     // A shorter retention that would delete conversations at once: (days, how many) until confirmed.
     var shorten by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     val modelAuto by settings.modelAuto.collectAsState(true)
     val retention by settings.retentionDays.collectAsState(0)
-    val understand by settings.understandNotifications.collectAsState(true)
-    val assistAction by settings.assistAction.collectAsState(SettingsStore.DEFAULT_ASSIST_ACTION)
     val speed by settings.controlSpeed.collectAsState(ControlSpeed.NORMAL)
-    val summaryMinute by settings.summaryMinute.collectAsState(SettingsStore.DEFAULT_SUMMARY_MINUTE)
     val quiet by settings.quietHours.collectAsState(QuietHours())
     val fontSize by settings.fontSize.collectAsState(FontSize.DEFAULT)
-    val unfolded by settings.unfoldedLayout.collectAsState(UnfoldedLayout.SIDE_BY_SIDE)
-    val voice by settings.voiceLanguage.collectAsState(SettingsStore.DEFAULT_VOICE_LANGUAGE)
-    val dictationWait by settings.dictationWaitSeconds.collectAsState(SettingsStore.DEFAULT_DICTATION_WAIT_SECONDS)
-    val readAloud by settings.readAloud.collectAsState(false)
     val screenContent by settings.screenContent.collectAsState(ScreenContent.ALL)
 
     if (permissionsOpen) {
@@ -269,68 +246,39 @@ fun SettingsScreen(
                 )
                 SwitchRow(tr("Use memory", "기억 사용"), tr("Uses what it remembered when answering", "답할 때 기억해 둔 것을 참고해요"), memory.enabled) { v -> scope.launch { settings.setMemoryEnabled(v) } }
                 SwitchRow(
-                    tr("Remember from chats automatically", "대화에서 자동으로 기억"),
+                    tr("Remember automatically", "자동으로 기억"),
                     tr("Saves new things you share, like family, places and tastes", "가족, 장소, 취향처럼 새로 알려준 것을 저장해요"),
                     memory.autoRemember,
                     enabled = memory.enabled,
                 ) { v -> scope.launch { settings.setAutoRemember(v) } }
-                ValueRow(tr("Keep chat history", "대화 기록 보관"), label(RETENTION_LABELS, retention), onClick = { choice = Choice.RETENTION })
+                ValueRow(tr("Keep history", "기록 보관"), label(RETENTION_LABELS, retention), onClick = { choice = Choice.RETENTION })
             }
 
-            Section(tr("Connections", "연결"))
+            Section(tr("Phone control", "폰 조작"))
             Group {
-                SubRow(tr("Connectors", "커넥터"), connectorsSummary.ifEmpty { tr("Google, Notion, MCP servers", "Google, Notion, MCP 서버") }, onClick = onOpenConnectors, first = true)
                 val missing = permissions.count { !it.granted }
                 ValueRow(
                     tr("Phone permissions", "폰 권한"),
                     if (missing == 0) tr("All allowed", "모두 허용") else tr("$missing needed", "${missing}개 필요"),
                     onClick = { permissionsOpen = true },
+                    first = true,
                     sub = tr("Accessibility, files, notifications, location", "접근성, 파일, 알림, 위치"),
                     dot = if (missing == 0) c.success else c.accentText,
                 )
-            }
-
-            Section(tr("Phone control", "폰 조작"))
-            Group {
-                LockRow(tr("You enter passwords yourself", "비밀번호 입력은 직접"), first = true)
-                ValueRow(tr("Press and hold side button", "측면 버튼 길게 누르기"), label(ASSIST_LABELS, assistAction), onClick = { choice = Choice.ASSIST })
+                LockRow(tr("You enter passwords yourself", "비밀번호 입력은 직접"))
                 ValueRow(tr("Control speed", "조작 속도"), label(SPEED_LABELS, speed), onClick = { choice = Choice.SPEED })
             }
 
-            Section(tr("Notifications and routines", "알림과 루틴"))
-            Group {
-                SubRow(tr("Notification summary", "알림 요약"), tr("Sorts incoming notifications into replies, money and parcels", "받은 알림을 답장 필요 · 돈 · 택배로 묶어 봐요"), onClick = onOpenDigest, first = true)
-                SubRow(tr("Proactive help", "알아서 챙기기"), tr("Tells you before you ask · briefing, leaving, replies, anniversaries", "물어보기 전에 먼저 알려줘요 · 브리핑, 출발, 답장, 기념일"), onClick = onOpenNudges)
-                ValueRow(tr("Daily summary", "오늘 요약 받기"), summaryLabel(summaryMinute), onClick = { choice = Choice.SUMMARY }, mono = summaryMinute >= 0)
-                ValueRow(tr("Quiet hours", "방해하지 않는 시간"), quietLabel(quiet), onClick = { choice = Choice.QUIET }, mono = quiet.on)
-            }
-
-            Section(tr("Display and voice", "화면과 음성"))
+            Section(tr("Display and notifications", "화면과 알림"))
             Group {
                 ValueRow(tr("Theme", "테마"), THEME_OPTIONS.first { it.first == theme }.second, onClick = { themeDialog = true }, first = true)
                 ValueRow(tr("Text size", "글자 크기"), label(FONT_LABELS, fontSize), onClick = { choice = Choice.FONT })
-                ValueRow(tr("On the unfolded screen", "펼친 화면에서"), label(UNFOLDED_LABELS, unfolded), onClick = { choice = Choice.UNFOLDED })
-                ValueRow(tr("Speak by voice", "음성으로 말하기"), label(VOICE_LABELS, voice), onClick = { choice = Choice.VOICE })
-                ValueRow(tr("Dictation wait time", "받아쓰기 대기 시간"), label(DICTATION_WAIT_LABELS, dictationWait), onClick = { choice = Choice.DICTATION_WAIT })
-                com.phoneuse.voice.AlarmVoiceSetting { enabled, change ->
-                    SwitchRow(tr("Voice approval for alarms", "알람 음성 승인"),
-                        tr("Reads alarms aloud, then listens for “approve alarm” or “cancel” for 5 seconds. Anyone nearby could answer. Requires offline speech and the phone speaker.",
-                            "알람을 읽고 5초간 ‘알람 승인’ 또는 ‘취소’를 들어요. 주변 사람도 답할 수 있어요. 기기 내 음성 인식과 휴대전화 스피커가 필요해요."), enabled, onChange = change)
-                }
-                SwitchRow(tr("Show diagnostic controls", "진단 도구 표시"),
-                    tr("Record masked tool details for new steps and preview one run before saving.", "새 단계의 도구 정보를 가려서 기록하고 한 작업씩 미리 보고 저장해요."), diagnosticControls) {
-                    com.phoneuse.chat.setDiagnostics(context, it)
-                    diagnosticControls = it
-                }
-                SwitchRow(tr("Read answers aloud", "답 소리 내어 읽기"), tr("Reads the answer when a task finishes", "작업이 끝나면 답을 읽어 줘요"), readAloud) { v -> scope.launch { settings.setReadAloud(v) } }
+                ValueRow(tr("Quiet hours", "방해하지 않는 시간"), quietLabel(quiet), onClick = { choice = Choice.QUIET }, mono = quiet.on)
             }
 
             Section(tr("Privacy", "개인정보"))
             Group {
                 ValueRow(tr("Screen content sent to the model", "모델에 보내는 화면 내용"), label(SCREEN_LABELS, screenContent), onClick = { choice = Choice.SCREEN }, first = true)
-                SwitchRow(UnderstandText.TITLE, UnderstandText.subtitle(account.mode), understand) { v ->
-                    scope.launch { UnderstandScheduler.setEnabled(context, v) }
-                }
                 RowDivider(false)
                 Row(
                     Modifier
@@ -354,7 +302,7 @@ fun SettingsScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(tr("Export chats", "대화 내보내기"), Modifier.weight(1f), fontSize = 15.sp, color = c.text)
+                    Text(tr("Export history", "기록 내보내기"), Modifier.weight(1f), fontSize = 15.sp, color = c.text)
                     Text(if (exporting) tr("Saving…", "저장 중…") else "JSON", fontSize = 13.5.sp, color = c.textSub)
                     RowChevron()
                 }
@@ -367,7 +315,7 @@ fun SettingsScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(tr("Delete all chats and memory", "모든 대화와 기억 삭제"), fontSize = 15.sp, color = c.danger)
+                    Text(tr("Delete all history and memory", "모든 기록과 기억 삭제"), fontSize = 15.sp, color = c.danger)
                 }
             }
 
@@ -425,7 +373,7 @@ fun SettingsScreen(
         val close = { choice = null }
         when (open) {
             Choice.RETENTION -> ChoiceDialog(
-                tr("Keep chat history", "대화 기록 보관"), RETENTION_LABELS, retention, close,
+                tr("Keep history", "기록 보관"), RETENTION_LABELS, retention, close,
                 note = tr("Chats older than this, counted from the last message, are cleared every day. Deleted chats can't be restored.", "마지막 대화 뒤로 이 기간이 지난 대화는 매일 정리돼요. 지운 대화는 되돌릴 수 없어요."),
             ) { v ->
                 scope.launch {
@@ -434,29 +382,15 @@ fun SettingsScreen(
                     if (count > 0) shorten = v to count else settings.setRetentionDays(v)
                 }
             }
-            Choice.ASSIST -> ChoiceDialog(
-                tr("Press and hold side button", "측면 버튼 길게 누르기"), ASSIST_LABELS, assistAction, close,
-                note = tr("‘Ideas for this screen’ sends the text on screen to a light model, which suggests things to do. Nothing happens before you press.", "‘이 화면으로 할 일’은 지금 화면의 글자를 가벼운 모델에 보내 할 만한 일을 골라 줘요. 누르기 전에는 아무것도 하지 않아요."),
-            ) { v -> scope.launch { settings.setAssistAction(v) } }
             Choice.SPEED -> ChoiceDialog(
                 tr("Control speed", "조작 속도"), SPEED_LABELS, speed, close,
                 note = tr("How long it waits for the screen to change. If it keeps mis-tapping on a slow phone or app, try ‘Slow’.", "화면이 바뀌기를 기다리는 시간이에요. 느린 폰이나 앱에서 자꾸 헛누르면 ‘천천히’로 바꿔 보세요."),
             ) { v -> scope.launch { settings.setControlSpeed(v) } }
-            Choice.SUMMARY -> ChoiceDialog(
-                tr("Daily summary", "오늘 요약 받기"), SUMMARY_OPTIONS.map { it to summaryLabel(it) }, summaryMinute, close,
-                note = tr("Counts the day's notifications as replies, money and parcels.", "하루 동안 온 알림을 답장 필요 · 돈 · 택배로 세어 알려줘요."),
-            ) { v -> scope.launch { settings.setSummaryMinute(v) } }
             Choice.QUIET -> ChoiceDialog(
                 tr("Quiet hours", "방해하지 않는 시간"), QUIET_OPTIONS.map { it to quietLabel(it) }, if (quiet.on) quiet else QUIET_OPTIONS.first(), close,
-                note = tr("During this time, OpenPhoneUse notifications arrive without sound or vibration.", "이 시간에는 OpenPhoneUse 알림이 소리와 진동 없이 와요."),
+                note = tr("During this time, VD notifications arrive without sound or vibration.", "이 시간에는 VD 알림이 소리와 진동 없이 와요."),
             ) { v -> scope.launch { settings.setQuietHours(v) } }
             Choice.FONT -> ChoiceDialog(tr("Text size", "글자 크기"), FONT_LABELS, fontSize, close) { v -> scope.launch { settings.setFontSize(v) } }
-            Choice.UNFOLDED -> ChoiceDialog(tr("On the unfolded screen", "펼친 화면에서"), UNFOLDED_LABELS, unfolded, close) { v -> scope.launch { settings.setUnfoldedLayout(v) } }
-            Choice.VOICE -> ChoiceDialog(tr("Speak by voice", "음성으로 말하기"), VOICE_LABELS, voice, close) { v -> scope.launch { settings.setVoiceLanguage(v) } }
-            Choice.DICTATION_WAIT -> ChoiceDialog(
-                tr("Dictation wait time", "받아쓰기 대기 시간"), DICTATION_WAIT_LABELS, dictationWait, close,
-                note = tr("How long the mic waits for your first word. In the chat box and the floating panel it also waits this long through a pause.", "마이크가 첫마디를 기다리는 시간이에요. 채팅 입력창과 플로팅 패널에서는 말하다 멈췄을 때도 이만큼 기다려요."),
-            ) { seconds -> scope.launch { settings.setDictationWaitSeconds(seconds) } }
             Choice.SCREEN -> ChoiceDialog(
                 tr("Screen content sent to the model", "모델에 보내는 화면 내용"), SCREEN_LABELS, screenContent, close,
                 note = tr("With ‘Text only’, no screenshots are sent, just the text and structure of the screen. Screens made only of images get harder to handle.", "‘글자만’이면 화면 캡처는 보내지 않고 화면의 글자와 구조만 보내요. 그림으로만 된 화면은 다루기 어려워져요."),
@@ -490,8 +424,8 @@ fun SettingsScreen(
     if (deleteAllDialog) {
         DeleteDialog(
             title = tr("Delete all chats and memory?", "모든 대화와 기억을 지울까요?"),
-            body = tr("Saved chats and messages, memories, app tips, 'About me', notification history, routines and usage will all be deleted. ", "저장된 대화와 메시지, 기억, 앱 조작 요령, '나에 대해', 알림 기록, 루틴과 사용량이 전부 지워져요. ") +
-                tr("This can't be undone. Sign-ins for connected services stay (you can disconnect them on the Connections screen).", "되돌릴 수 없어요. 연결한 서비스의 로그인은 남아요(연결 화면에서 끊을 수 있어요)."),
+            body = tr("Saved chats and messages, memories, app tips, 'About me', notification history and usage will all be deleted. ", "저장된 대화와 메시지, 기억, 앱 조작 요령, '나에 대해', 알림 기록과 사용량이 전부 지워져요. ") +
+                tr("This can't be undone. Your sign-in and API key stay.", "되돌릴 수 없어요. 로그인과 API 키는 남아요."),
             confirm = tr("Delete all", "모두 삭제"),
             onConfirm = {
                 deleteAllDialog = false
@@ -716,7 +650,7 @@ private fun AccountCard(
                         throw com.phoneuse.auth.AuthException(tr("Couldn't open the browser", "브라우저를 열 수 없어요"))
                     }
                 }
-                // A run that started while the browser was up (a routine) doesn't go on under the new sign-in.
+                // A run that started while the browser was up doesn't go on under the new sign-in.
                 if (account.chatGptSignedIn) com.phoneuse.app.AppGraph.runner.stop()
                 onAccountChanged()
                 if (signed.canUsePlan && settings.claimPlanWelcome()) planWelcome = true
@@ -742,7 +676,7 @@ private fun AccountCard(
             title = { Text(tr("You're using your ChatGPT plan", "ChatGPT 요금제를 사용하고 있어요"), fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.text) },
             text = {
                 Text(
-                    tr("Eligible AI requests in this app use your ChatGPT plan. You can manage usage in ChatGPT settings. ", "이 앱의 AI 요청은 ChatGPT 요금제를 사용해요. 사용량은 ChatGPT 설정에서 관리할 수 있어요. ") + backgroundUseNote(),
+                    tr("Eligible AI requests in this app use your ChatGPT plan. You can manage usage in ChatGPT settings.", "이 앱의 AI 요청은 ChatGPT 요금제를 사용해요. 사용량은 ChatGPT 설정에서 관리할 수 있어요."),
                     fontSize = 14.sp, lineHeight = 20.sp, color = c.text2,
                 )
             },
@@ -828,7 +762,7 @@ private fun AccountCard(
                     } else {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(tr("ChatGPT account", "ChatGPT 계정"), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = c.text)
-                            Text(tr("Sign in through your browser to use your ChatGPT plan. Manage usage in ChatGPT settings.", "ChatGPT 요금제 사용: 이 앱의 AI 요청은 ChatGPT 요금제에 포함된 사용량을 쓰고, ChatGPT 설정에서 관리해요. 브라우저에서 로그인해요.") + " " + backgroundUseNote(), fontSize = 12.5.sp, lineHeight = 18.sp, color = c.textSub)
+                            Text(tr("Sign in through your browser to use your ChatGPT plan. Manage usage in ChatGPT settings.", "ChatGPT 요금제 사용: 이 앱의 AI 요청은 ChatGPT 요금제에 포함된 사용량을 쓰고, ChatGPT 설정에서 관리해요. 브라우저에서 로그인해요."), fontSize = 12.5.sp, lineHeight = 18.sp, color = c.textSub)
                         }
                         // A saved account signs in under its own registration; any other account registers its own.
                         for (saved in savedAccounts) {
@@ -1071,11 +1005,7 @@ private fun ValueRow(
     }
 }
 
-/** Said wherever the ChatGPT plan is offered: a routine runs on its own schedule, with nobody tapping. */
-private fun backgroundUseNote(): String =
-    tr("Background routines also count toward your plan.", "루틴은 백그라운드에서도 실행되어 직접 누르지 않아도 요금제를 사용할 수 있어요.")
-
-/** "폰 권한" (board Settings → 연결): each permission with what it is for and the way to grant it. */
+/** "폰 권한" (Settings → 폰 조작): each permission with what it is for and the way to grant it. */
 @Composable
 private fun PermissionsPage(permissions: List<PermissionStatus>, onBack: () -> Unit, modifier: Modifier) {
     val c = pu
@@ -1222,7 +1152,7 @@ private fun PermissionRow(p: PermissionStatus, first: Boolean, onOpen: () -> Uni
             PuButton(tr("Open", "열기"), onOpen, kind = if (p.granted) ButtonKind.OUTLINE else ButtonKind.PRIMARY, height = 36.dp, radius = 12.dp, fontSize = 13)
         }
         val hint = p.hint
-        if (hint != null && (!p.granted || p.key == PermissionKey.ASSISTANT)) {
+        if (hint != null && !p.granted) {
             Text(
                 hint,
                 Modifier
@@ -1236,4 +1166,23 @@ private fun PermissionRow(p: PermissionStatus, first: Boolean, onOpen: () -> Uni
             )
         }
     }
+}
+
+@Composable
+private fun DeleteDialog(title: String, body: String, confirm: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    val c = pu
+    AlertDialog(
+        modifier = Modifier.logTaps("dialog"),
+        onDismissRequest = onDismiss,
+        containerColor = c.surface,
+        shape = RoundedCornerShape(22.dp),
+        title = { Text(title, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.text) },
+        text = { Text(body, fontSize = 14.5.sp, lineHeight = 21.sp, color = c.text2) },
+        confirmButton = {
+            TextButton(onClick = onConfirm) { Text(confirm, color = c.danger, fontWeight = FontWeight.SemiBold, fontSize = 15.sp) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(tr("Cancel", "취소"), color = c.text, fontSize = 15.sp) }
+        },
+    )
 }

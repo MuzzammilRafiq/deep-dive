@@ -59,7 +59,7 @@ class CallTool(
             wait(VERIFY_INTERVAL_MS)
             if (source.inCall()) {
                 return PhoneReply.Ok(
-                    "OK: ${who.shown}에 전화를 걸고 있어요. 통화 화면이 떠 있으니 더 조작하지 말고 stay_in_app=true로 finish 하세요.",
+                    "OK: ${who.shown}에 전화를 걸고 있어요. 통화 화면이 떠 있으니 더 조작하지 말고 finish 하세요.",
                     outcome = PhoneOutcome.callStarted,
                 )
             }

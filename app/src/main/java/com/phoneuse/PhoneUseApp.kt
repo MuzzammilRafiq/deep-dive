@@ -5,8 +5,6 @@ import com.phoneuse.app.AppGraph
 import com.phoneuse.i18n.Lang
 import com.phoneuse.log.AppLog
 import com.phoneuse.log.LogSetup
-import org.osmdroid.config.Configuration
-import java.io.File
 
 class PhoneUseApp : Application() {
     override fun onCreate() {
@@ -14,12 +12,6 @@ class PhoneUseApp : Application() {
         // Before anything else, so that a failure in the rest of the start is logged.
         LogSetup.start(this)
         updateLanguage(resources.configuration)
-        // OSM tile policy: identify the app; keep tiles in the cache dir (no storage permission needed).
-        Configuration.getInstance().apply {
-            userAgentValue = "PhoneUse/${BuildConfig.VERSION_NAME}"
-            osmdroidBasePath = File(cacheDir, "osmdroid")
-            osmdroidTileCache = File(cacheDir, "osmdroid/tiles")
-        }
         AppGraph.init(this)
     }
 

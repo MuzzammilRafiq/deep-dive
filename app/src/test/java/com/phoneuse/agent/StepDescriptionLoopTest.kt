@@ -89,8 +89,6 @@ class StepDescriptionLoopTest {
         assertEquals(rowText, live.first().single().text)
         assertEquals(expected, live.last())
         assertEquals(expected, StepsCodec.decode(StepsCodec.encode(rows.finish())))
-        // What the expanded row reads: the app's own account first, then the model's sentence as the model's.
-        assertEquals("$own\nAI가 본 내용: $observed", expected.single().detailText)
         assertEquals(listOf("openUri($uri)"), device.calls.filter { it.startsWith("openUri(") })
         assertEquals(2, model.inputs.size)
     }

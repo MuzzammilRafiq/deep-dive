@@ -1,7 +1,6 @@
 package com.phoneuse.agent
 
 import com.phoneuse.i18n.tr
-import com.phoneuse.cards.CardSpec
 import com.phoneuse.chat.ForgottenMemory
 import com.phoneuse.chat.MemoryRef
 import com.phoneuse.chat.PlanRevision
@@ -35,10 +34,6 @@ data class ToolResult(
     val finishedSummary: String?,
     /** True when the tool acted on or read the phone screen (not a file, ask_user, finish or list_apps call). */
     val deviceTool: Boolean = false,
-    /** A valid card from show_card, to be shown with this run's reply. */
-    val card: CardSpec? = null,
-    /** finish's stay_in_app: the result is the other app on screen, so the run does not return to the chat. */
-    val stayInApp: Boolean = false,
     /** finish's success (default true); false when the model reported the task could not be done. */
     val finishedOk: Boolean = true,
     /** A memory remember saved; the reply shows "기억했어요 · <text> [취소]" for it. */
@@ -103,12 +98,8 @@ class ToolExecutor(
     private val trustUserAuthorized: Boolean = true,
     memory: MemoryAccess? = null,
     phone: PhoneAccess? = null,
-    /** Tools of connected MCP servers and Google for this run (see [ConnectorTools]); null = none. */
-    private val connectors: ConnectorTools? = null,
     /** Notification and text-message tools (see [MessagingAccess]); null = none. */
     messaging: MessagingAccess? = null,
-    /** make_routine; null leaves it out. */
-    routines: RoutineAccess? = null,
     /**
      * Settings "메시지 보내기 전 확인" (see [ConfirmPolicy]): false lets SEND and CHANGE go without a card. It applies
      * only where the user wrote the request ([trustUserAuthorized]); send_sms, MONEY and SECURITY always ask, and
@@ -120,11 +111,9 @@ class ToolExecutor(
     /**
      * An earlier run of this conversation read third-party text (ChatRepository.thirdPartySeen): its
      * history may carry that text, so remember only guesses, user_authorized is ignored, the confirm setting
-     * does not skip cards and a typed confirmed write is refused. The card's own button still saves.
+     * does not skip cards.
      */
     private val historyTainted: Boolean = false,
-    /** A routine run's saved message: user_authorized then skips SEND only for exactly it (see [FixedSend]). */
-    val fixedSend: FixedSend? = null,
     /** The app context, for modules that read the phone themselves (see [ToolDeps.context]); null in unit tests. */
     appContext: android.content.Context? = null,
     /** Settings "AI 안전 검사": the acting model's inline risk declaration counts (see [RiskJudge]); false = keywords only. */
@@ -141,11 +130,10 @@ class ToolExecutor(
     /**
      * The gate for every confirmation the setting may skip; send_sms keeps [gate] (it always asks). Decided at each
      * confirmation: a card is skipped only while the switch is off, the user wrote the request, the history is clean
-     * and this run has not read third-party text so far (a screen, a notification, a mail). A routine run ignores the
-     * switch (its only skip is its own [fixedSend] match; the runner also passes confirmSend for every routine).
+     * and this run has not read third-party text so far (a screen, a notification, a mail).
      */
     private val confirming: UserGate = ConfirmPolicyGate(gate) {
-        confirmSend || !trustUserAuthorized || historyTainted || runThirdParty || fixedSend != null
+        confirmSend || !trustUserAuthorized || historyTainted || runThirdParty
     }
     /** Third-party text entered this run itself (history aside). */
     @Volatile private var runThirdParty = false
@@ -175,11 +163,11 @@ class ToolExecutor(
     /**
      * Whether the user's own words in this run fix both [to] and exactly [body]: the text appears verbatim and the
      * recipient's number or name does too, as a number or a word of its own ([saysNumber], [saysName]). Such a send
-     * was decided by the user, so it needs no card whatever the run read since. Never in a routine or card-started
+     * was decided by the user, so it needs no card whatever the run read since. Never in an untrusted
      * run, and never for the helper.
      */
     fun userFixedSend(to: String, body: String): Boolean {
-        if (!trustUserAuthorized || helperCall || fixedSend != null) return false
+        if (!trustUserAuthorized || helperCall) return false
         val words = userWords.toString()
         val text = norm(body)
         if (text.isEmpty() || !words.contains(text)) return false
@@ -188,10 +176,10 @@ class ToolExecutor(
 
     /**
      * Whether the user's own words in this run ask for a deletion (a delete verb in [userWords]). Deterministic: what
-     * the run read on screens never counts. Never in a routine or card-started run, and never for the helper.
+     * the run read on screens never counts. Never in an untrusted run, and never for the helper.
      */
     fun userAskedDelete(): Boolean {
-        if (!trustUserAuthorized || helperCall || fixedSend != null) return false
+        if (!trustUserAuthorized || helperCall) return false
         val words = userWords.toString()
         return DELETE_VERBS_CJK.any { it in words } || DELETE_VERBS_EN.containsMatchIn(words)
     }
@@ -202,7 +190,7 @@ class ToolExecutor(
      * number or the call log, or not to call, is not asking to call. Deterministic like [userAskedDelete].
      */
     fun userAskedCall(names: List<String>, number: String): Boolean {
-        if (!trustUserAuthorized || helperCall || fixedSend != null) return false
+        if (!trustUserAuthorized || helperCall) return false
         var words = userWords.toString()
         NOT_A_CALL.forEach { words = words.replace(it, " ") }
         words = NOT_A_CALL_EN.replace(words, " ")
@@ -216,14 +204,14 @@ class ToolExecutor(
      * that could have chosen them. Deterministic like [userAskedDelete].
      */
     fun userAskedAlarm(): Boolean {
-        if (!trustUserAuthorized || helperCall || fixedSend != null || runThirdParty) return false
+        if (!trustUserAuthorized || helperCall || runThirdParty) return false
         val words = NOT_AN_ALARM.fold(userWords.toString()) { left, phrase -> phrase.replace(left, " ") }
         return ALARM_WORDS_CJK.any { it in words } || ALARM_WORDS_EN.containsMatchIn(words)
     }
 
     /** Whether the user's own words in this run ask to start a timer; as [userAskedAlarm]. */
     fun userAskedTimer(): Boolean {
-        if (!trustUserAuthorized || helperCall || fixedSend != null || runThirdParty) return false
+        if (!trustUserAuthorized || helperCall || runThirdParty) return false
         val words = NOT_A_TIMER.fold(userWords.toString()) { left, phrase -> phrase.replace(left, " ") }
         return TIMER_WORDS_CJK.any { it in words } || TIMER_WORDS_EN.containsMatchIn(words)
     }
@@ -233,7 +221,7 @@ class ToolExecutor(
      * [name], and the [email] when there is one. A name or an address the model chose still gets the card.
      */
     fun userGaveContact(name: String, number: String, email: String?): Boolean {
-        if (!trustUserAuthorized || helperCall || fixedSend != null) return false
+        if (!trustUserAuthorized || helperCall) return false
         val words = userWords.toString()
         return number.count(Char::isDigit) >= 6 && saysNumber(words, number) && saysName(words, name) &&
             (email == null || norm(email).let { it.isNotEmpty() && it in words })
@@ -265,7 +253,7 @@ class ToolExecutor(
     /** This run's tool modules, from [ToolRegistry] unless a test passes its own list. */
     private val modules: List<ToolModule> = registry(
         ToolDeps(
-            device, gate, confirming, files, memory, phone, messaging, routines, connectors,
+            device, gate, confirming, files, memory, phone, messaging,
             runTainted = { runThirdParty }, historyTainted = historyTainted, screen = ScreenModule(), context = appContext,
             userFixedSend = ::userFixedSend, userAskedDelete = ::userAskedDelete,
             userAskedCall = ::userAskedCall, userAskedAlarm = ::userAskedAlarm, userAskedTimer = ::userAskedTimer,
@@ -312,7 +300,6 @@ class ToolExecutor(
     /** The pending [ScreenWatch] of the last screen read, if that read ended early; clears it. */
     fun takeWatch(): ScreenWatch? = watch.also { watch = null }
 
-    fun playingOrInCall(): Boolean = device.playingOrInCall()
 
     /** The live screen's hash (see [DeviceController.screenHash]). */
     suspend fun liveScreenHash(): Int? = device.screenHash()
@@ -641,7 +628,7 @@ class ToolExecutor(
                 // never approves a send without seeing what goes.
                 val gated = allowed(tool, index, now, args, typed = text)
                 if (gated == Gate.DENIED) return null
-                if (args.bool("submit") == true && !userAuthorized(args, now, index, text) &&
+                if (args.bool("submit") == true && !userAuthorized(args, now, text) &&
                     gated != Gate.CONFIRMED_SEND && !isSearchField(node) &&
                     !confirmOnScreen(now, RiskCategory.SEND, tr("Type and send: ", "입력 후 전송: ") + quotedSend(text))
                 ) {
@@ -849,13 +836,11 @@ class ToolExecutor(
     }
 
     /**
-     * Whether the model's user_authorized counts. In a routine run with a saved message ([fixedSend]) it counts
-     * only when the live [screen] is the saved recipient's chat with exactly the saved text in its message field
-     * (for a type_text with submit, [typed] about to go into [typedInto]); nothing typed earlier in the run counts.
+     * Whether the model's user_authorized counts for a send on the live [screen] (for a type_text with submit, [typed]
+     * is about to go in).
      */
-    private fun userAuthorized(args: JsonObject, screen: CompressedScreen? = null, typedInto: Int? = null, typed: String? = null): Boolean {
+    private fun userAuthorized(args: JsonObject, screen: CompressedScreen? = null, typed: String? = null): Boolean {
         if (args.bool("user_authorized") != true || !trustUserAuthorized || historyTainted || helperCall) return false
-        fixedSend?.let { fixed -> return screen != null && fixed.matches(screen, typedInto, typed) }
         if (!runThirdParty) return true
         // Text the user did not write (a chat bubble, a page, a notification) may have asked for this send. The claim
         // then holds only when what is sent is the user's own words from this run.
@@ -1130,7 +1115,7 @@ class ToolExecutor(
         val judgment = if (inlineRisk && !replaying && RiskJudge.judges(tool, screen.packageName)) RiskJudge.fromArgs(args) else null
         val cat = RiskCombine.combine(match, judgment) ?: return null
         val needsConfirm = when (cat) {
-            RiskCategory.SEND -> tool in TWO_FINGER_TOOLS || !userAuthorized(args, screen, index.takeIf { typed != null }, typed)
+            RiskCategory.SEND -> tool in TWO_FINGER_TOOLS || !userAuthorized(args, screen, typed)
             RiskCategory.DELETE -> tool in TWO_FINGER_TOOLS || !deleteSkips(judgment, label, context, name, screen.packageName)
             else -> true
         }

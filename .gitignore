@@ -6,16 +6,10 @@ build/
 .idea/
 .kotlin/
 dist/
-docs/superpowers/
 .claude/
-bench/results/
 /logs/
-docs/reviews/
 *.apk
 __pycache__/
-docs/promo/out/
-docs/promo/promo.html
-docs/internal/
 keystore.properties
 *.jks
 *.keystore

@@ -38,11 +38,11 @@ android {
         }
     }
 
-    // The release key stays outside the repository: in ~/.openphoneuse/keystore.properties on the maintainer's
+    // The release key stays outside the repository: in ~/.vd/keystore.properties on the maintainer's
     // machine, or in RELEASE_* environment variables in the release workflow. A build without either stays unsigned.
     if (isReleaseBuild) {
         val releaseKeys = Properties().apply {
-            val file = File(System.getProperty("user.home"), ".openphoneuse/keystore.properties")
+            val file = File(System.getProperty("user.home"), ".vd/keystore.properties")
             if (file.isFile) file.inputStream().use { load(it) }
             mapOf(
                 "storeFile" to "RELEASE_STORE_FILE",
@@ -115,7 +115,6 @@ dependencies {
     implementation(libs.compose.material3)
     implementation(libs.compose.ui.text.google.fonts)
     implementation(libs.activity.compose)
-    implementation(libs.fragment) // A library brings 1.1.0, too old for registerForActivityResult (release lint).
     implementation(libs.coroutines.android)
     implementation(libs.serialization.json)
     implementation(libs.okhttp)
@@ -124,14 +123,6 @@ dependencies {
     implementation(libs.lifecycle.service)
     implementation(libs.savedstate)
     implementation(libs.exifinterface)
-    implementation(libs.osmdroid)
-    implementation(libs.window)
-    // Place routines: geofences (Galaxy phones have Play services; without them place routines are off).
-    implementation(libs.play.services.location)
-    // Home-screen widgets (widget/): Glance, and WorkManager for the Today brief's background refresh.
-    implementation(libs.glance.appwidget)
-    implementation(libs.glance.material3)
-    implementation(libs.work.runtime)
 
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)

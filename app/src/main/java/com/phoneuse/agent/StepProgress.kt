@@ -8,9 +8,9 @@ internal class StepProgress(private val emit: suspend (AgentEvent) -> Unit) {
     private var nextId = 1
     private var previousTap: Any? = null
 
-    suspend fun start(description: String, call: InputItem.FunctionCall? = null): Int {
+    suspend fun start(description: String): Int {
         val id = nextId++
-        emit(AgentEvent.Acting(description, id, call?.let { com.phoneuse.chat.toolSummary(it.name, it.argumentsJson) }))
+        emit(AgentEvent.Acting(description, id))
         return id
     }
 
@@ -35,7 +35,7 @@ internal class StepProgress(private val emit: suspend (AgentEvent) -> Unit) {
 
     private fun detail(id: Int, fact: ActionFact): AgentEvent.StepDetail {
         val direct = if (fact.repeatKey != null && fact.repeatKey == previousTap) fact.detail() + " " + tr(
-            "OpenPhoneUse tried the same control again.", "OpenPhoneUse가 같은 항목을 다시 조작했어요.",
+            "VD tried the same control again.", "VD가 같은 항목을 다시 조작했어요.",
         ) else fact.detail()
         return AgentEvent.StepDetail(id, direct, fact.uncertain)
     }

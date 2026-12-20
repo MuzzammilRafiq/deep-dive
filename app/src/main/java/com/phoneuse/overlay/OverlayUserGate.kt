@@ -42,11 +42,8 @@ class OverlayUserGate(private val overlay: CardSink) : UserGate {
         overlay.onClosed = { pending?.answer?.completeExceptionally(ServiceUnavailableException()) }
     }
 
-    override suspend fun confirm(category: RiskCategory, summary: String): Boolean {
-        val alarm = kotlin.coroutines.coroutineContext[com.phoneuse.voice.AlarmTicket]
-            ?.takeIf { category == RiskCategory.CHANGE && it.summary == summary }
-        return request { DockCard.Confirm(category, summary, it, alarm) } == CONFIRM_YES
-    }
+    override suspend fun confirm(category: RiskCategory, summary: String): Boolean =
+        request { DockCard.Confirm(category, summary, it) } == CONFIRM_YES
 
     override suspend fun ask(question: String, options: List<String>): String =
         request { DockCard.Ask(question, options, it) }

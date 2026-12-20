@@ -3,7 +3,7 @@ package com.phoneuse.app
 import com.phoneuse.agent.UserGate
 import com.phoneuse.risk.RiskCategory
 
-/** Sends each request to the overlay while it is up, and to the chat screen otherwise. */
+/** Sends each request to the overlay while it is up, and to [ChatUserGate] otherwise. */
 class RoutingUserGate(
     private val overlay: UserGate,
     private val chat: UserGate,

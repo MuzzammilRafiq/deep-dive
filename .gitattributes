@@ -23,8 +23,3 @@ gradlew.bat text eol=crlf
 *.apk binary
 *.keystore binary
 *.jks binary
-
-# GitHub's language bar: count the Kotlin app, not the landing page, the promo film or the benchmark output.
-docs/** linguist-documentation
-bench/reports/** linguist-documentation
-bench/results/** linguist-generated

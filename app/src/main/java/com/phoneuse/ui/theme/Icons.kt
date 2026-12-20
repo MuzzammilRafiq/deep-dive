@@ -32,7 +32,6 @@ object PuIcons {
         return b.build()
     }
 
-    val Menu by lazy { stroke("menu", 2f, "M4 8h16M4 16h10") }
     val Plus by lazy { stroke("plus", 2f, "M12 5v14M5 12h14") }
     val ChevronDown by lazy { stroke("down", 2.2f, "m6 9 6 6 6-6") }
     val ChevronUp by lazy { stroke("up", 2f, "m6 15 6-6 6 6") }
@@ -44,14 +43,10 @@ object PuIcons {
     val Send by lazy { stroke("send", 2.4f, "M12 19V5M5.5 11.5 12 5l6.5 6.5") }
     val Step by lazy { stroke("step", 2f, "M5 12h14M13 6l6 6-6 6") }
     val Search by lazy { stroke("search", 2f, circle(11f, 11f, 6f), "m20 20-4-4") }
-    val Pin by lazy {
-        stroke("pin", 2.2f, "M12 21s-6.5-6.2-6.5-11a6.5 6.5 0 0 1 13 0c0 4.8-6.5 11-6.5 11z", circle(12f, 10f, 2.2f))
-    }
     val Route by lazy {
         stroke("route", 2.2f, circle(6f, 18f, 2.2f), circle(18f, 6f, 2.2f), "M8.2 18H15a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h6.8")
     }
     val Photo by lazy { stroke("photo", 2.2f, rect(3.5f, 4.5f, 17f, 15f, 2.5f), "m3.5 16 5-4.5 4 3.5 3-2.5 5 4") }
-    val Lines by lazy { stroke("lines", 2.2f, "M4 6h16M4 12h10M4 18h7") }
     val Calendar by lazy { stroke("calendar", 2.2f, rect(3.5f, 5f, 17f, 15f, 2.5f), "M3.5 10h17M8 3v4M16 3v4") }
     val Folder by lazy {
         stroke("folder", 2.2f, "M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z")
@@ -70,7 +65,6 @@ object PuIcons {
     val Phone by lazy {
         stroke("phone", 2.1f, "M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z")
     }
-    val Expand by lazy { stroke("expand", 2.2f, "M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7") }
     val Close by lazy { stroke("close", 2.2f, "M6 6l12 12M18 6 6 18") }
 
     // Attach sheet (ChatPhoto board).

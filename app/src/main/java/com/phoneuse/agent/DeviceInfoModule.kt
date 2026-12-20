@@ -26,7 +26,7 @@ fun interface BatteryProvider {
 
 /**
  * An example module, and the template for a new one: a single read-only tool, battery_status. It is not in
- * [ToolRegistry], so the model never sees it; this line there would offer it (see CONTRIBUTING.md):
+ * [ToolRegistry], so the model never sees it; this line there would offer it:
  *
  *     d.context?.let { DeviceInfoModule(BatteryProvider.of(it)) },
  *

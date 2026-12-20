@@ -547,7 +547,7 @@ internal class LiveDirectExecutor(
         if (!overlay.engage(conversationId ?: 0, describe(call))) {
             failure(NO_SERVICE)
         } else {
-            awake.hold(wakeUp = true)
+            awake.hold()
             overlay.addLine(describe(call))
             val executor = tools ?: newExecutor().also { tools = it }
             // Reading and compressing a screen is work; the call's own thread keeps the audio going.

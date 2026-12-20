@@ -1,6 +1,5 @@
 package com.phoneuse.agent
 
-import com.phoneuse.cards.PermissionCard
 import com.phoneuse.phone.CallEntry
 import com.phoneuse.phone.CallKind
 import com.phoneuse.phone.CallLogSource
@@ -15,7 +14,6 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.ZoneId
@@ -149,21 +147,15 @@ class PeopleModuleTest {
     }
 
     @Test
-    fun permissionCardIsShownOncePerLabel() {
+    fun aMissingPermissionSaysWhereToAllowIt() {
         val m = module()
         callsAllowed = false
         writable = false
         val denied = run(m, "recent_calls", "{}")
-        assertTrue(denied.output, denied.output.startsWith("권한 필요: 통화 기록") && denied.output.contains("[권한 허용]"))
-        assertEquals(PermissionCard("통화 기록", listOf("android.permission.READ_CALL_LOG")), denied.card)
-        assertNull(run(m, "recent_calls", "{}").card)
-        // Another label brings its own card, once.
+        assertTrue(denied.output, denied.output.startsWith("권한 필요: 통화 기록") && denied.output.contains("폰 권한"))
+        assertEquals(ActionFact.Permission, denied.fact)
         val save = run(m, "add_contact", minsu)
         assertTrue(save.output, save.output.startsWith("권한 필요: 연락처 저장"))
-        assertEquals(PermissionCard("연락처 저장", listOf("android.permission.WRITE_CONTACTS")), save.card)
-        assertNull(run(m, "add_contact", minsu).card)
         assertTrue(gate.confirms.isEmpty())
-        // A new run asks again.
-        assertEquals(PermissionCard("통화 기록", listOf("android.permission.READ_CALL_LOG")), run(module(), "recent_calls", "{}").card)
     }
 }

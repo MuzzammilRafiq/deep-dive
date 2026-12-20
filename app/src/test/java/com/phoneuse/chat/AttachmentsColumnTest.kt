@@ -1,6 +1,5 @@
 package com.phoneuse.chat
 
-import com.phoneuse.app.Source
 import com.phoneuse.model.InputItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -44,13 +43,6 @@ class AttachmentsColumnTest {
         assertEquals("사진", Attachment.title(" ", listOf(Attachment.image("a.jpg"), Attachment.image("b.jpg"))))
         assertEquals("보고서.pdf 1쪽", Attachment.title("", listOf(Attachment.image("a.jpg", "보고서.pdf 1쪽"))))
         assertEquals("메모.txt", Attachment.title("", listOf(Attachment.text("메모.txt", "x"))))
-    }
-
-    @Test fun cardMessagesNeverCarryAttachments() {
-        val list = listOf(Attachment.image("a.jpg"))
-        assertEquals(emptyList<Attachment>(), Source.CARD.allowed(list))
-        assertEquals(list, Source.APP.allowed(list))
-        assertEquals(list, Source.ASSIST.allowed(list))
     }
 
     @Test fun imageBudgetLetsTheFirstImagesThrough() {

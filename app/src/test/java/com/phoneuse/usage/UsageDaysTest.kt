@@ -34,9 +34,9 @@ class UsageDaysTest {
         val days = UsageDays.fill(
             today, 2,
             listOf(
-                UsageRow(today, RequestKind.UNDERSTAND, 2, inputTokens = 5000, outputTokens = 900),
+                UsageRow(today, RequestKind.DEVICE, 2, inputTokens = 5000, outputTokens = 900),
                 UsageRow(today, RequestKind.CHAT, 1, inputTokens = 1000, outputTokens = 100),
-                UsageRow(today.minusDays(1), RequestKind.UNDERSTAND, 1, inputTokens = 2500, outputTokens = 400),
+                UsageRow(today.minusDays(1), RequestKind.DEVICE, 1, inputTokens = 2500, outputTokens = 400),
             ),
         )
         assertEquals(6000, days.last().inputTokens)
@@ -47,8 +47,8 @@ class UsageDaysTest {
     @Test fun everyKindHasAName() {
         Lang.korean = false
         RequestKind.entries.forEach { UsageText.KIND_NAMES.getValue(it) }
-        assertEquals("Notification analysis", UsageText.KIND_NAMES.getValue(RequestKind.UNDERSTAND))
+        assertEquals("Phone control", UsageText.KIND_NAMES.getValue(RequestKind.DEVICE))
         Lang.korean = true
-        assertEquals("알림 분석", UsageText.KIND_NAMES.getValue(RequestKind.UNDERSTAND))
+        assertEquals("폰 조작", UsageText.KIND_NAMES.getValue(RequestKind.DEVICE))
     }
 }

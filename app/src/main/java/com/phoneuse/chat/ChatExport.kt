@@ -25,7 +25,7 @@ object ChatExport {
 
     fun json(conversations: List<Pair<Conversation, List<ChatMessage>>>, exportedAt: Long): String {
         val root = buildJsonObject {
-            put("app", "OpenPhoneUse")
+            put("app", "VD")
             put("exported_at", Instant.ofEpochMilli(exportedAt).toString())
             putJsonArray("conversations") {
                 for ((c, messages) in conversations) {

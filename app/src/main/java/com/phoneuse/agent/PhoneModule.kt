@@ -1,15 +1,11 @@
 package com.phoneuse.agent
 
 import com.phoneuse.i18n.tr
-import com.phoneuse.cards.LatLng
-import com.phoneuse.cards.PermissionCard
 import com.phoneuse.model.ToolSpec
 import com.phoneuse.phone.AlarmTool
 import com.phoneuse.phone.CalendarTool
 import com.phoneuse.phone.CallLogTool
 import com.phoneuse.phone.CallTool
-import com.phoneuse.phone.ConfirmGate
-import com.phoneuse.phone.ConfirmKind
 import com.phoneuse.phone.ContactAdder
 import com.phoneuse.phone.ContactsTool
 import com.phoneuse.phone.ControlsTool
@@ -23,10 +19,7 @@ import com.phoneuse.phone.PhoneOutcome
 import com.phoneuse.phone.PhotoQuery
 import com.phoneuse.phone.PhotosTool
 import com.phoneuse.phone.PlaceSearch
-import com.phoneuse.phone.RunTrigger
 import com.phoneuse.risk.RiskCategory
-import com.phoneuse.routine.ReminderScheduler
-import com.phoneuse.routine.ReminderTime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonNull
@@ -38,11 +31,10 @@ import java.io.IOException
 import java.time.DayOfWeek
 import java.time.ZonedDateTime
 
-/** Phone data tools a run may use; a null part leaves its tool out. [now] is for remind_at's "HH:mm". */
+/** Phone data tools a run may use; a null part leaves its tool out. */
 class PhoneAccess(
     val location: LocationTool?,
     val places: PlaceSearch?,
-    val reminders: ReminderScheduler?,
     val contacts: ContactsTool? = null,
     val calendar: CalendarTool? = null,
     val alarms: AlarmTool? = null,
@@ -52,24 +44,19 @@ class PhoneAccess(
     val controls: ControlsTool? = null,
     val callLog: CallLogTool? = null,
     val contactAdder: ContactAdder? = null,
-    /** Who started the run; confirmed calendar/album writes need the user (see [ConfirmGate]). */
-    val trigger: RunTrigger = RunTrigger.Other,
     val now: () -> ZonedDateTime = ZonedDateTime::now,
 )
 
 /**
- * get_location / geocode / remind_at, contacts, calls, calendar, alarms and photos, plus open_route (directions in
- * the map app, which needs only the [device]). Keeps the run's last location for places cards. set_alarm and
- * set_timer ask on [gate] first and call on [asks], unless the user's own message asked for exactly that.
+ * get_location / geocode, contacts, calls, calendar, alarms and photos, plus open_route (directions in
+ * the map app, which needs only the [device]). Tools that
+ * change something ask on [gate] first and call on [asks]; alarms, timers and calls do not when the user's own message
+ * asked for exactly that.
  */
 internal class PhoneModule(
     private val access: PhoneAccess?,
     private val device: DeviceController,
     private val gate: UserGate? = null,
-    /** True once third-party text entered the run (ToolExecutor's taint). */
-    private val tainted: () -> Boolean = { true },
-    /** An earlier run of this conversation read third-party text (see ConfirmGate.refusal). */
-    private val historyTainted: Boolean = false,
     /** Asks every time: a call's card is not one Settings can switch off. */
     private val asks: UserGate? = null,
     private val userAskedCall: (names: List<String>, number: String) -> Boolean = { _, _ -> false },
@@ -83,27 +70,25 @@ internal class PhoneModule(
         val a = access ?: return@buildSet
         if (a.location != null) add("get_location")
         if (a.places != null) add("geocode")
-        if (a.reminders != null) add("remind_at")
         if (a.contacts != null) add("find_contact")
         if (a.calls != null && asks != null) add("call")
-        if (a.calendar != null) addAll(listOf("calendar_list", "calendar_add"))
+        if (a.calendar != null) {
+            add("calendar_list")
+            if (gate != null) add("calendar_add")
+        }
         if (a.alarms != null) {
             add("next_alarm")
             if (gate != null) addAll(listOf("set_alarm", "set_timer"))
         }
         if (a.photos != null) {
-            addAll(listOf("photos_find", "photos_look", "photos_album"))
-            if (gate != null) add("set_wallpaper")
+            addAll(listOf("photos_find", "photos_look"))
+            if (gate != null) addAll(listOf("photos_album", "set_wallpaper"))
         }
     }
 
     override val offered: Set<String> = enabled + ROUTE
 
     override val userText: Set<String> get() = OWN_DATA
-
-    /** The last fix get_location returned in this run. */
-    var lastLocation: LatLng? = null
-        private set
 
     override suspend fun run(name: String, args: JsonObject, context: ToolContext): ToolResult {
         if (name == ROUTE) return openRoute(args, context)
@@ -113,7 +98,6 @@ internal class PhoneModule(
             when (name) {
                 "get_location" -> location(a.location!!)
                 "geocode" -> geocode(a.places!!, args)
-                "remind_at" -> remind(a.reminders!!, a.now(), args)
                 "find_contact" -> reply(io { a.contacts!!.find(args.str("name") ?: throw IllegalArgumentException("name required")) })
                 "call" -> {
                     val to = args.requireStr("to")
@@ -127,9 +111,7 @@ internal class PhoneModule(
                 "calendar_list" -> reply(io { a.calendar!!.list(args.requireStr("from"), args.requireStr("to")) })
                 "calendar_add" -> {
                     val draft = EventDraft(args.requireStr("title"), args.requireStr("start"), args.requireStr("end"), args.str("location"), args.int("reminder_min"))
-                    val confirmed = args.bool("confirmed") == true
-                    if (confirmed) ConfirmGate.refusal(ConfirmKind.EVENT, a.trigger, tainted(), historyTainted)?.let { return fail(it) }
-                    reply(io { a.calendar!!.add(draft, confirmed) })
+                    reply(io { a.calendar!!.add(draft) { gate!!.confirm(RiskCategory.CHANGE, it) } })
                 }
                 "next_alarm" -> reply(io { a.alarms!!.next() })
                 "set_alarm" -> {
@@ -139,9 +121,7 @@ internal class PhoneModule(
                     val result = a.alarms!!.set(hour, minute, args.str("label").orEmpty(), days,
                         onRequested = { context.recordFact(ActionFact.Native(PhoneOutcome.alarmRequested)) },
                     ) { summary ->
-                        userAskedAlarm() || kotlinx.coroutines.withContext(com.phoneuse.voice.AlarmTicket(summary)) {
-                            gate!!.confirm(RiskCategory.CHANGE, summary)
-                        }
+                        userAskedAlarm() || gate!!.confirm(RiskCategory.CHANGE, summary)
                     }
                     reply(result)
                 }
@@ -165,9 +145,7 @@ internal class PhoneModule(
                 "photos_album" -> {
                     val name = args.requireStr("name")
                     val uris = args.strings("uris")
-                    val confirmed = args.bool("confirmed") == true
-                    if (confirmed) ConfirmGate.refusal(ConfirmKind.ALBUM, a.trigger, tainted(), historyTainted)?.let { return fail(it) }
-                    reply(io { a.photos!!.album(name, uris, confirmed) })
+                    reply(io { a.photos!!.album(name, uris) { gate!!.confirm(RiskCategory.CHANGE, it) } })
                 }
                 "set_wallpaper" -> {
                     val uri = args.requireStr("uri")
@@ -209,10 +187,9 @@ internal class PhoneModule(
 
     private suspend fun location(tool: LocationTool): ToolResult = when (val reply = tool.get()) {
         is LocationReply.Ok -> {
-            lastLocation = LatLng(reply.lat, reply.lng)
             ok(reply.text)
         }
-        LocationReply.PermissionNeeded -> permissionNeeded(reply.text, tr("Location", "위치"), LocationTool.PERMISSIONS)
+        LocationReply.PermissionNeeded -> permissionNeeded(reply.text, tr("Location", "위치"))
         is LocationReply.Failed -> ToolResult(reply.text, null, null, null, fact = ActionFact.Failed)
     }
 
@@ -241,46 +218,17 @@ internal class PhoneModule(
         )
     }
 
-    private suspend fun remind(scheduler: ReminderScheduler, now: ZonedDateTime, args: JsonObject): ToolResult {
-        val time = args.str("time") ?: throw IllegalArgumentException("time required")
-        val text = args.str("text")?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: throw IllegalArgumentException("text required")
-        val at = ReminderTime.parse(time, now) ?: throw IllegalArgumentException("time must be HH:mm or ISO 8601 date-time ($time)")
-        if (!at.isAfter(now)) return fail("지난 시간이에요 ($time)")
-        if (!scheduler.canNotify()) {
-            return permissionNeeded(
-                ReminderScheduler.PERMISSION_NEEDED, tr("Notifications", "알림"), scheduler.notifyPermissions(), PermissionCard.SETTINGS_NOTIFICATIONS,
-            )
-        }
-        // In a run that read third-party text, the user sees the text before it becomes our own notification.
-        if ((tainted() || historyTainted) &&
-            gate?.confirm(RiskCategory.CHANGE, tr("Schedule reminder: ${ReminderTime.describe(at, now)} \"${text.take(MAX_TEXT)}\"", "알림 예약: ${ReminderTime.describe(at, now)} \"${text.take(MAX_TEXT)}\"")) == false
-        ) {
-            return ToolResult("CANCELLED by user", null, null, null, fact = ActionFact.Declined)
-        }
-        val exact = scheduler.oneShot(at.toInstant(), text.take(MAX_TEXT))
-        val late = if (exact) "" else " 정확한 시각 알림이 허용되지 않아 몇 분 늦게 울릴 수 있어요. 사용자에게 그렇게 알려 주세요."
-        return ok("OK: ${ReminderTime.describe(at, now)}에 알림을 예약했어요 (알람이 아니라 앱 알림).$late")
-    }
-
     private suspend fun <T> io(block: suspend () -> T): T = withContext(Dispatchers.IO) { block() }
 
-    /** A data tool's answer as a tool result; a missing permission brings the [권한 허용] card. */
+    /** A data tool's answer as a tool result; a missing permission says where the user allows it. */
     private fun reply(r: PhoneReply): ToolResult = when (r) {
-        is PhoneReply.Ok -> ToolResult(r.text, null, null, null, card = r.card, fact = r.actionFact())
-        is PhoneReply.PermissionNeeded -> permissionNeeded(r.text, r.label, r.permissions)
+        is PhoneReply.Ok -> ToolResult(r.text, null, null, null, fact = r.actionFact())
+        is PhoneReply.PermissionNeeded -> permissionNeeded(r.text, r.label)
         is PhoneReply.Failed, PhoneReply.Cancelled -> ToolResult(r.text, null, null, null, fact = r.actionFact())
     }
 
-    /** Labels whose permission card this run already showed; a second call does not add another. */
-    private val asked = HashSet<String>()
-
-    private fun permissionNeeded(head: String, label: String, permissions: List<String>, settings: String? = null) = ToolResult(
-        PermissionNote.text(head),
-        null, null, null,
-        card = if (asked.add(label)) PermissionCard(label, permissions, settings) else null,
-        fact = ActionFact.Permission,
-    )
+    private fun permissionNeeded(head: String, label: String) =
+        ToolResult(PermissionNote.text(head, label), null, null, null, fact = ActionFact.Permission)
 
     private fun ok(output: String) = ToolResult(output, null, null, null, fact = ActionFact.Returned)
 
@@ -292,6 +240,5 @@ internal class PhoneModule(
 
         /** Tools whose output is the user's own data or the app's words, so it does not mark the run third-party. */
         val OWN_DATA = setOf("find_contact", "call", "next_alarm", "set_alarm", "set_timer", "photos_find", "photos_album", "set_wallpaper")
-        const val MAX_TEXT = 200
     }
 }

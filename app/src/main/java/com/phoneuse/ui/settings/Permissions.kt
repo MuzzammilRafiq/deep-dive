@@ -1,13 +1,15 @@
 package com.phoneuse.ui.settings
 
 import com.phoneuse.i18n.tr
+import android.Manifest
 import android.app.NotificationManager
-import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
@@ -15,7 +17,7 @@ import android.widget.Toast
 import com.phoneuse.phone.PhoneUseNotificationListener
 import com.phoneuse.service.PhoneUseAccessibilityService
 
-enum class PermissionKey { ACCESSIBILITY, ALL_FILES, NOTIFICATIONS, NOTIFICATION_ACCESS, ASSISTANT, BATTERY }
+enum class PermissionKey { ACCESSIBILITY, ALL_FILES, NOTIFICATIONS, NOTIFICATION_ACCESS, LOCATION, CALENDAR, PHOTOS, BATTERY }
 
 data class PermissionStatus(
     val key: PermissionKey,
@@ -23,7 +25,7 @@ data class PermissionStatus(
     /** Why the app needs it. */
     val purpose: String,
     val granted: Boolean,
-    /** Extra guidance shown while not granted (or always, for the assistant row). */
+    /** Extra guidance shown while not granted. */
     val hint: String?,
 )
 
@@ -34,7 +36,7 @@ object Permissions {
     fun status(context: Context, key: PermissionKey): PermissionStatus = when (key) {
         PermissionKey.ACCESSIBILITY -> PermissionStatus(
             key, tr("Accessibility service", "접근성 서비스"), tr("Reads the screen and taps for you", "화면을 읽고 대신 눌러요"), accessibilityOn(context),
-            tr("If OpenPhoneUse is greyed out in the list: Settings › Apps › OpenPhoneUse › top-right ⋮ › Allow restricted settings, then turn it on again.", "목록에서 OpenPhoneUse가 회색으로 막혀 있으면: 설정 › 애플리케이션 › OpenPhoneUse › 오른쪽 위 ⋮ › ‘제한된 설정 허용’ 후 다시 켜 주세요."),
+            tr("If VD is greyed out in the list: Settings › Apps › VD › top-right ⋮ › Allow restricted settings, then turn it on again.", "목록에서 VD가 회색으로 막혀 있으면: 설정 › 애플리케이션 › VD › 오른쪽 위 ⋮ › ‘제한된 설정 허용’ 후 다시 켜 주세요."),
         )
         PermissionKey.ALL_FILES -> PermissionStatus(
             key, tr("All files access", "모든 파일 접근"), tr("Tidies your Downloads and Photos folders", "다운로드·사진 폴더를 정리해요"), Environment.isExternalStorageManager(), null,
@@ -44,12 +46,19 @@ object Permissions {
             context.getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() == true, null,
         )
         PermissionKey.NOTIFICATION_ACCESS -> PermissionStatus(
-            key, tr("Notification access", "알림 읽기"), tr("Groups incoming notifications into replies, money and parcels", "받은 알림을 답장·돈·택배로 묶어 요약해요"), PhoneUseNotificationListener.enabled(context),
+            key, tr("Notification access", "알림 읽기"), tr("Reads and clears notifications when you ask", "부탁하면 알림을 읽고 지워요"), PhoneUseNotificationListener.enabled(context),
             tr("Notification text stays on your phone for 7 days and goes to the model only when you ask for a summary.", "알림 내용은 폰 안에만 7일 동안 두고, 요약을 부탁할 때만 모델에 보내요."),
         )
-        PermissionKey.ASSISTANT -> PermissionStatus(
-            key, tr("Default digital assistant", "기본 디지털 어시스턴트"), tr("Call it with the side button", "측면 버튼으로 바로 불러요"), assistantHeld(context),
-            tr("Galaxy: Settings › Advanced features › Side key › Press and hold › choose Wake digital assistant to call it with the side button.", "갤럭시: 설정 › 유용한 기능 › 측면 버튼 › 길게 누르기 › ‘디지털 어시스턴트 깨우기’를 고르면 측면 버튼으로 불러요."),
+        PermissionKey.LOCATION -> PermissionStatus(
+            key, tr("Location", "위치"), tr("Finds places near you and directions", "가까운 곳과 길을 찾아요"),
+            granted(context, Manifest.permission.ACCESS_FINE_LOCATION) || granted(context, Manifest.permission.ACCESS_COARSE_LOCATION), null,
+        )
+        PermissionKey.CALENDAR -> PermissionStatus(
+            key, tr("Calendar", "캘린더"), tr("Reads and adds events", "일정을 보고 추가해요"),
+            granted(context, Manifest.permission.READ_CALENDAR) && granted(context, Manifest.permission.WRITE_CALENDAR), null,
+        )
+        PermissionKey.PHOTOS -> PermissionStatus(
+            key, tr("Photos", "사진"), tr("Finds photos and makes albums", "사진을 찾고 앨범을 만들어요"), granted(context, photosPermission), null,
         )
         PermissionKey.BATTERY -> PermissionStatus(
             key, tr("Battery optimization exemption", "배터리 최적화 예외"), tr("Long tasks won't be cut off midway", "긴 작업이 중간에 끊기지 않아요"),
@@ -65,10 +74,11 @@ object Permissions {
         return enabled.split(':').any { ComponentName.unflattenFromString(it) == me }
     }
 
-    private fun assistantHeld(context: Context): Boolean {
-        val rm = context.getSystemService(RoleManager::class.java) ?: return false
-        return rm.isRoleAvailable(RoleManager.ROLE_ASSISTANT) && rm.isRoleHeld(RoleManager.ROLE_ASSISTANT)
-    }
+    private val photosPermission =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
+
+    private fun granted(context: Context, permission: String) =
+        context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
     /** Opens the system screen for [key]; the first intent that resolves wins. */
     fun open(context: Context, key: PermissionKey) {
@@ -90,9 +100,8 @@ object Permissions {
                 ),
                 Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
             )
-            PermissionKey.ASSISTANT -> listOf(
-                Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
-                Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
+            PermissionKey.LOCATION, PermissionKey.CALENDAR, PermissionKey.PHOTOS -> listOf(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg),
             )
             PermissionKey.BATTERY -> listOf(
                 Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkg),

@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -114,9 +116,10 @@ fun LiveVoiceScreen(
     onAnswerApproval: (Boolean) -> Unit,
     onSelectTaskMode: (LiveTaskMode) -> Unit,
     onOpenSettings: () -> Unit,
-    onBack: () -> Unit,
+    onMinimize: () -> Unit,
 ) {
-    BackHandler { onBack() }
+    // A call goes on in the bubble; without one, Back leaves the app as usual.
+    BackHandler(enabled = state.active) { onMinimize() }
     val c = pu
     var typing by remember(state.active, state.pendingApproval) { mutableStateOf(false) }
     var draft by remember(state.active) { mutableStateOf("") }
@@ -132,7 +135,7 @@ fun LiveVoiceScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             if (showHeader) {
-                CallHeader(state, !shortWindow, onBack, onOpenSettings, onSelectTaskMode)
+                CallHeader(state, !shortWindow, onMinimize, onOpenSettings, onSelectTaskMode)
             }
             if (!hasGeminiKey && !state.active) {
                 MissingKey(onOpenSettings)
@@ -183,17 +186,17 @@ fun LiveVoiceScreen(
 private fun CallHeader(
     state: LiveUiState,
     showMode: Boolean,
-    onBack: () -> Unit,
+    onMinimize: () -> Unit,
     onOpenSettings: () -> Unit,
     onSelectTaskMode: (LiveTaskMode) -> Unit,
 ) {
     val c = pu
     Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconBtn(
-            if (state.active) PuIcons.ChevronDown else PuIcons.Back,
-            if (state.active) tr("Minimize call", "통화 최소화") else tr("Back", "뒤로"),
-            onBack,
-        )
+        if (state.active) {
+            IconBtn(PuIcons.ChevronDown, tr("Minimize call", "통화 최소화"), onMinimize)
+        } else {
+            Spacer(Modifier.width(44.dp))
+        }
         Row(
             Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),

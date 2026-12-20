@@ -6,19 +6,12 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AskAndFinishToolTest {
     private fun call(name: String, args: String) = InputItem.FunctionCall("c1", name, args)
     private val gate = FakeUserGate()
     private val ex = ToolExecutor(FakeDeviceController(listOf(ScreenSnapshot("com.app", 1080, 2400, emptyList()))), gate)
-
-    @Test fun finishCarriesStayInApp() = runTest {
-        assertTrue(ex.execute(call("finish", """{"summary":"재생 중","stay_in_app":true}"""), null).stayInApp)
-        assertFalse(ex.execute(call("finish", """{"summary":"보냈어요"}"""), null).stayInApp)
-    }
 
     @Test fun askWithFewerThanTwoOptionsStillShowsTheCard() = runTest {
         gate.askResult = "내일"
@@ -35,7 +28,5 @@ class AskAndFinishToolTest {
         val options = (ask.parameters["properties"] as JsonObject)["options"] as JsonObject
         assertEquals(JsonPrimitive(2), options["minItems"])
         assertEquals(JsonPrimitive(4), options["maxItems"])
-        val finish = specs.first { it.name == "finish" }
-        assertTrue("stay_in_app" in (finish.parameters["properties"] as JsonObject))
     }
 }

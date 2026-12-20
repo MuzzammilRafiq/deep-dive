@@ -62,8 +62,6 @@ class ToolDeps internal constructor(
     val memory: MemoryAccess?,
     val phone: PhoneAccess?,
     val messaging: MessagingAccess?,
-    val routines: RoutineAccess?,
-    val connectors: ConnectorTools?,
     /** True once third-party text entered this run itself (history aside). */
     val runTainted: () -> Boolean,
     /** An earlier run of this conversation read third-party text. */

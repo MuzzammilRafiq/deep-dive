@@ -27,9 +27,6 @@ data class Attachment(
     companion object {
         const val MAX_TEXT_CHARS = 20_000
 
-        /** Album, camera and screenshot attachments together. */
-        const val MAX_PER_MESSAGE = 4
-
         fun image(file: String, name: String? = null) = Attachment(AttachmentKind.IMAGE, file = file, name = name)
 
         fun text(name: String, text: String) = Attachment(AttachmentKind.TEXT, name = name, text = text.take(MAX_TEXT_CHARS))

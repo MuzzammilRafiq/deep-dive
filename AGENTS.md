@@ -2,7 +2,7 @@
 
 ## Overview & Stack
 
-**VD** is a standalone, 100% on-device Android agentic phone-control app (forked from `OpenPhoneUse`). All phone perception and gesture control run on-device via Android's `AccessibilityService`; LLM calls go to the cloud.
+**VD** is a standalone, 100% on-device Android agentic phone-control app (forked from `OpenPhoneUse`). The app is Gemini Live plus Settings: there is no text chat. All phone perception and gesture control run on-device via Android's `AccessibilityService`; LLM calls go to the cloud.
 
 - **Package & Identity:** `applicationId = "com.vd.agent"`, app label `VD`, Kotlin `namespace = "com.phoneuse"`. Co-installable alongside original `OpenPhoneUse` (`com.phoneuse`) with completely isolated Android sandbox storage (`chat.db`, `usage.db`, DataStore, Keystore, `FileProvider` `${applicationId}.attachments`).
 - **Toolchain:** Kotlin `2.5.0`, AGP `9.5.3`, Gradle `9.9.4`, Java 17 target, Jetpack Compose (`compose-bom 2026.09.00`), OkHttp `5.5.1`, Kotlinx Serialization `1.13.0`, DataStore, SQLite.
@@ -11,7 +11,7 @@
 ## Commands
 
 ```bash
-# Run full JVM unit test suite (~1,930+ tests)
+# Run full JVM unit test suite (~1,320 tests)
 ./gradlew testDebugUnitTest
 
 # Fast incremental debug APK (app/build/outputs/apk/debug/app-debug.apk)
@@ -34,7 +34,7 @@ scripts/pull-logs.sh --all    # all sessions
 
 All sources live under `app/src/main/java/com/phoneuse/` (tests under `app/src/test/java/com/phoneuse/`).
 
-- **`app/`:** Process singletons (`AppGraph`), settings (`SettingsStore`), model provider wiring (`ModelProviders`, `ModelBackend`), execution orchestration (`AgentRunner`, `ReturnPolicy`, `OverlaySession`).
+- **`app/`:** Process singletons (`AppGraph`), settings (`SettingsStore`), model provider wiring (`ModelProviders`, `ModelBackend`), execution orchestration (`AgentRunner`, `OverlaySession`).
   - *Important:* `AgentRunner.runBody` is close to a D8 register limit that can trigger `VerifyError` on device—keep new logic extracted into small helper methods.
 - **`live/`:** Gemini Live (`BidiGenerateContent` WebSocket) voice-to-phone-control subsystem.
   - `LiveContracts.kt`: Shared interfaces (`LiveSessionController`, `LiveTransport`, `LiveAudioIO`, `LiveForegroundHost`, `LiveUiState`, `LiveTaskMode`).
@@ -44,10 +44,11 @@ All sources live under `app/src/main/java/com/phoneuse/` (tests under `app/src/t
   - `GeminiLiveController.kt`, `LiveDirectExecutor.kt`, `LiveDelegateBridge.kt`, `LiveToolSchemas.kt`: Coordinates **Direct** and **Delegate** execution modes.
 - **`agent/`:** Core loop (`AgentLoop`), tool execution (`ToolExecutor`, `ToolRegistry`, `ScreenToolSpecs`), loop/revisit tracking (`ScreenJournal`), speculative reload watch (`ScreenWatch`), and safety (`RiskJudge`, `ConfirmPolicyGate`, `UserGate`).
 - **`service/` & `screen/`:** On-device perception and gestures (`PhoneUseAccessibilityService`, `AccessibilityDeviceController`, `AccessibilityTreeReader`, `IdleWaiter`, `MarkPainter`, `VisualHash`, `ScreenCoordinates`, `TreeCompressor`, `ScreenBusy`, `NodeMatch`).
-- **`overlay/`:** Accessibility overlays (`OverlayManager` for touch blocking, edge glow, touch marks, and text-chat dock; `LiveBubbleOverlay` for the always-on single circular floating Live bubble).
+- **`overlay/`:** Accessibility overlays (`OverlayManager` for touch blocking, edge glow, touch marks, and the steering dock; `LiveBubbleOverlay` for the always-on single circular floating Live bubble).
+- **`chat/` & `memory/`:** Stored conversations (`chat.db`; Delegate runs and their history) and user memories. There is no chat screen.
 - **`model/` & `auth/`:** Cloud clients (`OpenAiResponsesClient`, `ChatCompletionsClient`, `LoggedModelClient`) and ChatGPT OAuth PKCE (`PlanAuth`, `LoopbackServer`).
 - **`log/`:** Verbose diagnostic logger (`Log`, `AppLog`, `LogStore`, `LogPage`, `LogSetup`, `LogRedact`, `HttpLog`, `TapLog`, `LogActivity`). Writes `log.txt`, `log.html`, and `shots/` under `/sdcard/Android/data/com.vd.agent/files/logs/`.
-- **`ui/`:** Jetpack Compose UI (`MainActivity`, `ui/theme/`, `ui/chat/`, `ui/live/LiveVoiceScreen.kt`, `ui/settings/SettingsScreen.kt`).
+- **`ui/`:** Jetpack Compose UI (`MainActivity`, `ui/theme/`, `ui/live/LiveVoiceScreen.kt` as the home screen, `ui/settings/`, `ui/memory/`, `ui/usage/`).
 
 ## LLM Providers & Gemini Live Rules
 
@@ -62,7 +63,11 @@ All sources live under `app/src/main/java/com/phoneuse/` (tests under `app/src/t
   - Respect the Free Tier **65K TPM** ceiling on `gemini-3.8-live` / `gemini-4-live`: keep `contextWindowCompression` enabled, tool schemas concise, screen trees capped, and screenshots event-driven (not continuous video).
 - **Live execution modes (`LiveTaskMode`):**
   - `DIRECT`: Gemini Live calls compact screen tools directly (`LiveDirectExecutor`), using full settle (`speculate = false`), command revalidation, and bounded late-screen refreshes.
-  - `DELEGATE`: Gemini Live talks and delegates tasks to `AgentRunner` via `Source.LIVE` (`run_phone_task`, `steer_phone_task`, `check_phone_task`, `answer_task_approval`, `stop_phone_task`). `Source.LIVE` stays in the target app (`ReturnPolicy.shouldReturn == false`), observes the current screen first when over another app, skips TTS/result notifications while the call is active, and passes recent Live transcript context.
+  - `DELEGATE`: Gemini Live talks and delegates tasks to `AgentRunner` (`run_phone_task`, `steer_phone_task`, `check_phone_task`, `answer_task_approval`, `stop_phone_task`). Every run comes from Live: it stays in the target app, observes the current screen first when over another app, skips result notifications while the call is active, and passes recent Live transcript context.
+
+## Removed on purpose
+
+Routines and reminders, home-screen widgets, nudges, notification analysis, Today and the daily summary, Google and MCP connectors, the side-button assistant, dictation, the chat UI and its result cards (`show_card`), foldable layouts and Arabic. Do not bring them back by merging upstream. Their stored data is cleaned up on upgrade (`SettingsStore.RETIRED_*`, `AppGraph.dropRetiredFiles`, schema v10).
 
 ## Screen Control, Vision & Overlays
 

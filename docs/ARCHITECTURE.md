@@ -1,14 +1,16 @@
-# OpenPhoneUse architecture
+# VD architecture
 
 This note explains how a request becomes taps on the phone. Paths below are relative to
 `app/src/main/java/com/phoneuse/`.
 
-![Architecture](media/architecture.svg)
+The app has two screens that matter: the Live call (`ui/live/LiveVoiceScreen`) and Settings. `live/` runs the call. In
+**Direct** mode Gemini calls the screen tools itself (`LiveDirectExecutor`); in **Delegate** mode it hands tasks to
+`app/AgentRunner` through `LiveDelegateBridge`. The rest of this note is about that backend agent; both modes share the
+executor and the device code.
 
 ## One run, step by step
 
-1. **Entry.** `app/AgentRunner` starts a run for a chat message, the overlay, the side-button assistant, or a
-   routine.
+1. **Entry.** `app/AgentRunner` starts a run for each task a Live call hands over.
    - It resolves the model provider (`resolveBackend`) into a `ModelBackend` (`app/ModelBackend`); see
      [Model providers](#model-providers).
    - It picks the model options: model, reasoning effort, fast tier.
@@ -27,16 +29,13 @@ This note explains how a request becomes taps on the phone. Paths below are rela
    - `FileModule`: files;
    - `UserModule`: ask_user, hand_to_user;
    - `MemoryModule`: memory and conversations;
-   - `PhoneModule`: location, directions, reminders, calendar, contacts, alarms, photos;
-   - `RoutineModule`: make_routine;
-   - `ReplyModule`: show_card, finish;
+   - `PhoneModule`: location, directions, calendar, contacts, alarms, photos;
+   - `ReplyModule`: finish;
    - `MessagingModule`: notifications, and SMS in a build that declares the SMS permissions (the release does not;
      see `phone.Declared`);
-   - `PlanModule`: update_plan, the agent's own checklist for long tasks;
-   - `ConnectorModule`: the connector and MCP tools.
+   - `PlanModule`: update_plan, the agent's own checklist for long tasks.
 
-   A new module is one file plus one line in `ToolRegistry`; see `DeviceInfoModule` and
-   [CONTRIBUTING.md](../CONTRIBUTING.md#add-a-tool-module-in-5-steps).
+   A new module is one file plus one line in `ToolRegistry`; see `DeviceInfoModule`.
 4. **Device.** `service/AccessibilityDeviceController` does the work on the phone:
    - It carries out gestures with `dispatchGesture`. Pinch, rotation and two-finger swipe use two simultaneous
      strokes. `service/EdgeGuard` keeps their starting points out of the system gesture strips. Rotation
@@ -94,8 +93,7 @@ attempt. `screenshot` remains a tool for a fresh look.
   settled, before the full settle window has passed. While the model thinks, the loop polls the live screen
   (every 120 ms) and compares it with the one the model was sent; if it changes within the remaining window, the
   call is cancelled and sent again with the new screen (at most twice per step, after which the step waits as
-  before). The model never acts on a screen older than a full settle would have given it. The benchmark runner's
-  `--spec off` switches this off for comparison.
+  before). The model never acts on a screen older than a full settle would have given it.
 
 ## Model providers
 
@@ -105,12 +103,10 @@ attempt. `screenshot` remains a tool for a fresh look.
 | Provider | Sign-in | Client | Default model | Helper model |
 |---|---|---|---|---|
 | ChatGPT plan | `auth/PlanAuth`: OpenAI's "Sign in with ChatGPT" plan usage on `api.openai.com`. | `OpenAiResponsesClient` | `gpt-6.2-sol`, fast mode on | `gpt-6-luna` |
-| OpenAI API key | `auth/ApiKeyAuth` | `OpenAiResponsesClient` | same | same |
-| Claude | API key | `model/ClaudeClient`, on Anthropic's Java SDK | `claude-opus-5-5` | `claude-haiku-5-5` |
-| Grok, Gemini | API key | `model/ChatCompletionsClient` (their Chat Completions endpoints) | `grok-4`, `gemini-flash-latest` until you pick one | none |
+| Gemini | API key | `model/ChatCompletionsClient` | `gemini-flash-latest` until you pick one | none |
 
-- Fast mode is OpenAI's priority tier (`service_tier`), so only the two OpenAI modes use it. The plan route can refuse it (`subscription_sharing_unsupported_capability` naming the field); the client then retries without it and does not send it to that model again this session.
-- Hosted web search is offered for OpenAI and Claude, not for Grok or Gemini.
+- Fast mode is OpenAI's priority tier (`service_tier`), so only ChatGPT uses it. The plan route can refuse it (`subscription_sharing_unsupported_capability` naming the field); the client then retries without it and does not send it to that model again this session.
+- Hosted web search is offered for ChatGPT, not for Gemini.
 - Keys are stored in `SecretBox`. Each provider keeps its own chosen model.
 
 ## Sol + Luna helper
@@ -118,8 +114,8 @@ attempt. `screenshot` remains a tool for a fresh look.
 `agent/Helper` runs the `delegate` tool. It works like this:
 
 - The main model gives a concrete task, for example "scroll the results to the end and collect name and price".
-- A lighter model (the provider's helper model, low effort: GPT-6 Luna or Claude Haiku) does the task on its own
-  small loop. A provider without a light model (Grok, Gemini) has no helper.
+- A lighter model (the provider's helper model, low effort: GPT-6 Luna) does the task on its own
+  small loop. Gemini has no light model, so no helper.
 - The helper may use only in-app screen tools: no `open_app`, no data tools, no `finish`.
 - Its calls go through the same `ToolExecutor`, so every risk check, confirmation and taint rule still applies.
 - It stops in any of these cases:
@@ -135,7 +131,7 @@ The main model gets the report and the final screen, and makes every decision it
 
 OpenAI requests are not stored on the server (`store: false`). Each model call is therefore stateless unless the app sends the context back itself. The app sends back three things:
 
-- **Reasoning.** The OpenAI client asks for `reasoning.encrypted_content` and keeps each turn's reasoning items without their ids. `AgentLoop` puts them back in the input before that turn's calls, so the next step continues the model's own plan. `ClaudeClient` does the same with the signed thinking blocks of a turn, sent back unchanged. The Chat Completions clients (Grok, Gemini) have no reasoning to carry.
+- **Reasoning.** The OpenAI client asks for `reasoning.encrypted_content` and keeps each turn's reasoning items without their ids. `AgentLoop` puts them back in the input before that turn's calls, so the next step continues the model's own plan. The Chat Completions client (Gemini) has no reasoning to carry.
   - A backend that rejects this is remembered, and the session runs without it.
 - **Journal.** `agent/ScreenJournal` keeps older screens as one-line digests, for example `[earlier screen: <app> · label | label …]`, instead of dropping them.
 - **Revisits.** A screen that matches an earlier one is marked `Seen before: … after step 2 (탭: 자산) (3 visits)`. Screens are compared with digits ignored, so live prices do not count as a change.
@@ -165,31 +161,21 @@ shop therefore does not raise money confirmations, but buying buttons still do.
 
 ## Answers
 
-- The reply is Markdown. `ui/chat/Markdown` renders a small subset: headings, lists, pipe tables, code, rules,
-  `>` key lines (shown as a highlighted box), bold, italic and code spans.
-- The prompt asks for the result first with key values in bold, tables for comparisons of three or more items, and
-  no filler: no process narration, no generic advice, no repeated caveats.
-- `model/WebSearch.stripMarks` removes the hosted search's inline citation marks from the streamed text and the
-  final reply. The OpenAI client reads the cited pages from a message's annotations and, for an answer passed to
-  `finish`, from the stream's annotation events. The saved reply's search summary counts each cited address once.
-  Searches with the same ordered list of queries share a heading. Pages listed in a results card's footer
-  stay on the card. The sheet lists each remaining citation once under each heading whose searches found it.
-  When the cards cover every citation, the sheet shows just the queries. The search count includes repeated calls.
-  The queries and citations are stored with the reply's extras.
+- The voice model gets the reply without Markdown, code or links, cut to about 1,200 characters
+  (`speakable` in `live/LiveDelegateBridge`), and tells the user the outcome.
+- `model/WebSearch.stripMarks` removes the hosted search's inline citation marks. The queries and citations are stored
+  with the reply.
+- Every run and its reply are kept in `chat.db`, so a later task in the same call has the history.
 
 ## Notifications
 
-`notify/Notifier` posts every notification: one set of channels (results, needs your OK, running task, routines,
-daily summary, nudges, reminders), the app's mark as the status-bar icon and its accent colour. Each one
-opens a place (`Taps` in `notify/NotifyRoutes`), through a signed intent (`LaunchToken`):
+`notify/Notifier` posts every notification: results, "needs your OK" and the running task. Tapping one opens the Live
+screen.
 
-- A result opens its conversation at the start of the answer. It shows the conversation's title and the answer
-  without Markdown marks (`notify/NotifyText`), and offers Open, Follow up (an inline reply sent to the same
-  conversation) and Copy.
-- A card waiting in the chat while the app is not in front becomes a "needs your OK" notification. Approve and
-  Deny answer it through the chat card's own path. Money, security and delete cards get "Review" instead of Approve,
-  which opens the card in the app (`NeedsOk` in `notify/NotifyRoutes`).
-- A run shows an ongoing notification with its latest progress line and Stop, throttled by `UpdateThrottle` in `notify/NotifyRoutes`.
+- While a call follows a task, the call tells its result. If the call ended first, a notification does, with Copy.
+- A question waiting while the app is not in front becomes a "needs your OK" notification. Money, security and delete
+  get "Review" instead of Approve (`NeedsOk` in `notify/NotifyRoutes`).
+- A run shows an ongoing notification with its latest progress line and Stop, throttled by `UpdateThrottle`.
 - Inside the quiet hours, notifications that would make a sound go to a silent channel (`QuietChannel`).
 
 ## Safety
@@ -206,7 +192,9 @@ opens a place (`Taps` in `notify/NotifyRoutes`), through a signed intent (`Launc
 - `agent/PointRisk` checks coordinate taps and swipes against the live element. Rotation and two-finger swipe
   check both fitted starting points before either touches the screen. A delete gesture requires one confirmation
   covering both contacts, even when the request names a single item.
-- The confirm gate (`agent/ConfirmPolicyGate`) shows a card for every risky action.
+- **Confirmations are currently approved without asking** (`AutoApproveConfirmGate` in `AgentRunner`). The rules below
+  apply once that gate is removed.
+- The confirm gate (`agent/ConfirmPolicyGate`) asks for every risky action.
   - Money and security actions are always confirmed.
   - A delete is confirmed unless the model declares `delete_scope=requested_one` (exactly the single, recoverable
     item the user's own message names) and the request and screen carry no bulk or permanent wording
@@ -216,25 +204,8 @@ opens a place (`Taps` in `notify/NotifyRoutes`), through a signed intent (`Launc
 - **Taint.** A run becomes *tainted* once it has seen text from outside the user (web, notifications, other
   apps, attachments). In a tainted run:
   - sends are always confirmed;
-  - saves to calendars and albums go through card buttons;
   - new memories are stored only as guesses.
 - **Secrets.** `security/SecretBox` encrypts tokens with an Android Keystore key.
-
-## Home-screen widgets
-
-`widget/` holds six Jetpack Glance widgets: an ask bar, the live task, a Today brief, quick-action tiles,
-routines, and a "remember this" memory capture.
-
-- **Same path as typing.** A widget never runs a task itself. A tap opens the chat with a prompt signed by
-  `LaunchToken` (`WidgetLinks`). What the user typed in the quick-ask sheet starts like composer text; chips and
-  tiles start like a card button. All the usual confirmations therefore still apply.
-- **In-place buttons.** Stop, refresh brief and run routine are Glance callbacks. Each one carries a signed action
-  and checks it before it does anything. Run routine is the routines screen's "지금 실행".
-- **Live state.** `WidgetSync` follows the runner, throttled to one redraw a second, and also follows the
-  routine, tile and memory stores.
-- **Brief.** `BriefWorker` (WorkManager) writes the brief with one light model call that has no tools, over the
-  phone's own data, which is passed in as quoted data. It falls back to local text and caches the result. It only
-  reads.
 
 ## Tests
 
@@ -245,4 +216,4 @@ routines, and a "remember this" memory capture.
 - a scripted model client;
 - `InMemoryChatRepository` and `InMemoryMemoryStore`.
 
-With these, the agent loop, executor, risk gates, routines and parsers run without a device.
+With these, the agent loop, executor, risk gates, and parsers run without a device.

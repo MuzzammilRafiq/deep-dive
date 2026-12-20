@@ -12,17 +12,6 @@ import org.junit.Test
 
 class NotifyRoutesTest {
     @Test
-    fun everyNotificationHasATarget() {
-        assertEquals(Tap.Conversation(7, reveal = true), Taps.result(7))
-        assertEquals(Tap.Screen(AppScreen.HOME), Taps.result(null))
-        assertEquals(Tap.Conversation(3, reveal = true), Taps.routine(3))
-        assertEquals(Tap.Screen(AppScreen.ROUTINES), Taps.routine(null))
-        assertEquals(Tap.Conversation(5), Taps.needsOk(5))
-        assertEquals(Tap.Screen(AppScreen.HOME), Taps.dailySummary)
-        assertEquals(Tap.Screen(AppScreen.DIGEST), Taps.digest)
-    }
-
-    @Test
     fun approveFromTheShadeOnlyForSendAndChange() {
         assertTrue(NeedsOk.inlineApprove(RiskCategory.SEND))
         assertTrue(NeedsOk.inlineApprove(RiskCategory.CHANGE))

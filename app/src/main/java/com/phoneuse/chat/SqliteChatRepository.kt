@@ -3,7 +3,6 @@ package com.phoneuse.chat
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
-import com.phoneuse.cards.CardSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,7 +37,7 @@ class SqliteChatRepository(private val helper: ChatDb, private val attachmentsDi
         ).use { c ->
             buildList {
                 while (c.moveToNext()) {
-                    val (cards, extras) = CardsColumn.decode(c.getString(6))
+                    val extras = CardsColumn.decode(c.getString(6))
                     add(
                         ChatMessage(
                             id = c.getLong(0),
@@ -47,7 +46,6 @@ class SqliteChatRepository(private val helper: ChatDb, private val attachmentsDi
                             text = c.getString(3),
                             steps = StepsCodec.decode(c.getString(4)),
                             createdAt = c.getLong(5),
-                            cards = cards,
                             extras = extras,
                             attachments = AttachmentsColumn.decode(c.getString(7)),
                         ),
@@ -69,7 +67,6 @@ class SqliteChatRepository(private val helper: ChatDb, private val attachmentsDi
         role: MessageRole,
         text: String,
         steps: List<StepLog>,
-        cards: List<CardSpec>,
         extras: ReplyExtras,
         attachments: List<Attachment>,
         thirdParty: Boolean,
@@ -90,7 +87,7 @@ class SqliteChatRepository(private val helper: ChatDb, private val attachmentsDi
                 put("text", text)
                 put("steps_json", StepsCodec.encode(steps))
                 put("created_at", now)
-                CardsColumn.encode(cards, extras)?.let { put("cards_json", it) }
+                CardsColumn.encode(extras)?.let { put("cards_json", it) }
                 AttachmentsColumn.encode(attachments)?.let { put("attachments_json", it) }
             })
             touch(db, conversationId, now)

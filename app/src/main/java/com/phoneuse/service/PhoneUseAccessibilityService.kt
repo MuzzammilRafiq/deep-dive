@@ -21,7 +21,6 @@ import com.phoneuse.overlay.LiveBubbleOverlay
 import com.phoneuse.overlay.OverlayManager
 import com.phoneuse.overlay.OverlayUserGate
 import com.phoneuse.risk.RiskCategory
-import com.phoneuse.routine.RoutineDeviceWatcher
 import com.phoneuse.screen.TreeCompressor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,8 +43,6 @@ class PhoneUseAccessibilityService : AccessibilityService() {
     private var packageReceiver: BroadcastReceiver? = null
     private val probes by lazy { DebugProbes(this) }
 
-    /** Routine device triggers live here: this service stays alive, so its receivers keep arriving. */
-    private var routineWatcher: RoutineDeviceWatcher? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     /** Created on connect; null while the service is not connected. */
@@ -68,8 +65,6 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         if (BuildConfig.DEBUG) registerDebugReceiver()
         registerPackageReceiver()
         controller.prewarmInstalledApps()
-        routineWatcher?.stop()
-        routineWatcher = RoutineDeviceWatcher(this).also { it.start() }
         refreshIgnoredWindows()
         connections.incrementAndGet()
         AppLog.i(LOG) { "the accessibility service connected (time ${connections.get()} in this process)" }
@@ -255,8 +250,6 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         packageReceiver?.let { runCatching { unregisterReceiver(it) } }
         packageReceiver = null
         controller.invalidateInstalledApps()
-        routineWatcher?.stop()
-        routineWatcher = null
         // A service switched off and on quickly: the old instance may only now unbind, after the new one connected.
         if (instance === this) {
             instance = null
@@ -353,7 +346,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
             }
             ACTION_RUN -> {
                 // Starts a task as if typed in a new conversation, for scripted benchmarks.
-                val ok = text != null && com.phoneuse.app.AppGraph.runner.send(null, text, com.phoneuse.app.Source.APP)
+                val ok = text != null && com.phoneuse.app.AppGraph.runner.send(null, text)
                 Log.d(TAG, "DEBUG_RUN: started=$ok")
                 return
             }

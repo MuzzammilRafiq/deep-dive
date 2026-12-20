@@ -15,7 +15,7 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Keeps a 7-day history of posted notifications for the digest ([NotificationStore]): only key, app, title,
+ * Keeps a 7-day history of posted notifications for notifications_recent ([NotificationStore]): only key, app, title,
  * text and time. Skips this app's own, group summaries, ongoing and foreground-service notifications, and
  * those marked secret. Runs only while the user has given notification access in Settings.
  */
@@ -46,7 +46,7 @@ class PhoneUseNotificationListener : NotificationListenerService() {
 
     /**
      * Read, answered or swiped away by the user (or cleared by its app): no longer a message to answer. The row is
-     * kept (marked), so payments and parcels stay in the digest until the 7-day retention ends.
+     * kept (marked), so it can still be found until the 7-day retention ends.
      */
     override fun onNotificationRemoved(sbn: StatusBarNotification?, rankingMap: RankingMap?, reason: Int) {
         val key = sbn?.key ?: return
@@ -68,12 +68,9 @@ class PhoneUseNotificationListener : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val n = sbn?.let { stored(it) } ?: return
-        com.phoneuse.routine.RoutineEngine.onNotification(n.packageName, n.title, n.text, n.postedAt)
-        com.phoneuse.proactive.ProactiveSystem.onPhoneEvent(applicationContext)
         scope.launch {
             try {
                 NotificationStore.get(applicationContext).add(n)
-                com.phoneuse.understand.UnderstandScheduler.kick(applicationContext)
             } catch (e: Exception) {
                 Log.w(TAG, "storing a notification failed", e)
             }
@@ -121,7 +118,7 @@ class PhoneUseNotificationListener : NotificationListenerService() {
 
         @Volatile private var instance: PhoneUseNotificationListener? = null
 
-        /** True while the user has given OpenPhoneUse notification access. */
+        /** True while the user has given VD notification access. */
         fun enabled(context: Context): Boolean =
             NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
 

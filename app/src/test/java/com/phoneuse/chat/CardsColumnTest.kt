@@ -1,28 +1,16 @@
 package com.phoneuse.chat
 
-import com.phoneuse.cards.CardJson
-import com.phoneuse.cards.ResultItem
-import com.phoneuse.cards.ResultsCard
-import com.phoneuse.cards.SourceLink
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CardsColumnTest {
-    private val card = ResultsCard("전시", listOf(ResultItem("시립 미술관")))
     private val extras = ReplyExtras(3, listOf(SourceLink("A", "https://a.example")), "빠른 모드를 껐어요")
 
-    @Test fun roundTripsCardsAndExtras() {
-        val raw = CardsColumn.encode(listOf(card), extras)!!
-        assertEquals(listOf(card) to extras, CardsColumn.decode(raw))
-        // Older readers that only know cards still see just the cards.
-        assertEquals(listOf(card), CardJson.decodeList(raw))
-    }
-
-    @Test fun extrasWithoutCards() {
-        val raw = CardsColumn.encode(emptyList(), extras)!!
-        assertEquals(emptyList<Any>() to extras, CardsColumn.decode(raw))
+    @Test fun roundTripsExtras() {
+        val raw = CardsColumn.encode(extras)!!
+        assertEquals(extras, CardsColumn.decode(raw))
     }
 
     @Test fun savedSearchesKeepTheirQueriesAndOnlyTheirOwnCitations() {
@@ -36,23 +24,24 @@ class CardsColumnTest {
                 SearchDetail(listOf("city holidays", "holiday dates")),
             ),
         )
-        val raw = CardsColumn.encode(listOf(card), searched)
-        assertEquals(listOf(card) to searched, CardsColumn.decode(raw))
-        assertEquals(listOf(card), CardJson.decodeList(raw))
+        val raw = CardsColumn.encode(searched)
+        assertEquals(searched, CardsColumn.decode(raw))
     }
 
     @Test fun olderSavedSearchesKeepTheirCountAndAnswerLevelSources() {
         val raw = """[{"kind":"reply_extras","searches":2,"sources":[{"title":"Guide","url":"https://city.example"}]}]"""
-        val (_, reply) = CardsColumn.decode(raw)
+        val reply = CardsColumn.decode(raw)
         assertEquals(ReplyExtras(2, listOf(SourceLink("Guide", "https://city.example"))), reply)
         assertTrue(reply.searchDetails.isEmpty())
     }
 
     @Test fun nothingStoresNullAndOldValuesReadWithoutExtras() {
-        assertNull(CardsColumn.encode(emptyList(), ReplyExtras.NONE))
-        val old = CardJson.encodeList(listOf(card))
-        assertEquals(listOf(card) to ReplyExtras.NONE, CardsColumn.decode(old))
-        assertTrue(CardsColumn.decode("garbage reply_extras").second.isEmpty)
+        assertNull(CardsColumn.encode(ReplyExtras.NONE))
+        // Results cards of an older version are skipped, with or without extras next to them.
+        val old = """[{"kind":"results","title":"전시","items":[{"title":"시립 미술관"}]}]"""
+        assertEquals(ReplyExtras.NONE, CardsColumn.decode(old))
+        assertEquals(extras, CardsColumn.decode(old.dropLast(1) + "," + CardsColumn.encode(extras)!!.drop(1)))
+        assertTrue(CardsColumn.decode("garbage reply_extras").isEmpty)
     }
 
     @Test fun roundTripsUsedAndRememberedMemories() {
@@ -61,24 +50,23 @@ class CardsColumnTest {
             remembered = listOf(MemoryRef(12, "엄마 생신 11.20")),
         )
         assertTrue(!withMemory.isEmpty)
-        assertEquals(listOf(4L, 9L), withMemory.usedMemoryIds)
-        val raw = CardsColumn.encode(listOf(card), withMemory)!!
-        assertEquals(listOf(card) to withMemory, CardsColumn.decode(raw))
+        val raw = CardsColumn.encode(withMemory)!!
+        assertEquals(withMemory, CardsColumn.decode(raw))
         // Search counts and sources still come back next to them.
         val all = extras.copy(usedMemories = withMemory.usedMemories, remembered = withMemory.remembered)
-        assertEquals(emptyList<Any>() to all, CardsColumn.decode(CardsColumn.encode(emptyList(), all)))
+        assertEquals(all, CardsColumn.decode(CardsColumn.encode(all)))
     }
 
     @Test fun roundTripsThePlanUsageLimitOnAReplyWithNothingElse() {
         val limit = ReplyExtras(planUsageLimit = true)
         assertTrue(!limit.isEmpty)
-        assertEquals(emptyList<Any>() to limit, CardsColumn.decode(CardsColumn.encode(emptyList(), limit)!!))
+        assertEquals(limit, CardsColumn.decode(CardsColumn.encode(limit)!!))
     }
 
     @Test fun roundTripsForgottenMemories() {
         val f = ForgottenMemory(12, "엄마 생신 11.20", kind = "PERSON", confidence = "SURE", date = "11월 20일", conversationId = 3, origin = "선물")
         val withForgot = ReplyExtras(forgotten = listOf(f))
         assertTrue(!withForgot.isEmpty)
-        assertEquals(emptyList<Any>() to withForgot, CardsColumn.decode(CardsColumn.encode(emptyList(), withForgot)!!))
+        assertEquals(withForgot, CardsColumn.decode(CardsColumn.encode(withForgot)!!))
     }
 }

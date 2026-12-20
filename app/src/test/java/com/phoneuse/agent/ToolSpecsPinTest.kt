@@ -27,9 +27,7 @@ import com.phoneuse.phone.PlaceSearch
 import com.phoneuse.phone.RecipientResolver
 import com.phoneuse.phone.SmsSource
 import com.phoneuse.phone.SmsTool
-import com.phoneuse.routine.ReminderScheduler
 import com.phoneuse.screen.ScreenSnapshot
-import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
@@ -48,30 +46,22 @@ class ToolSpecsPinTest {
 
     private fun device() = FakeDeviceController(listOf(ScreenSnapshot("com.app", 1080, 2400, emptyList())))
 
-    private val connector = object : ConnectorTools {
-        override val specs = listOf(ToolSpec("mcp__notion__search", "Search", JsonObject(emptyMap())))
-        override fun handles(name: String) = name == "mcp__notion__search"
-        override suspend fun call(name: String, args: JsonObject, gate: UserGate) = ToolResult("", null, null, null)
-    }
-
     /** Every optional part present: the longest tool list a run can have. */
     private fun full() = ToolExecutor(
         device(), FakeUserGate(),
         memory = MemoryAccess(InMemoryMemoryStore(), ConversationSearch { _, _, _ -> emptyList() }),
         phone = PhoneAccess(
-            LocationTool(stub<LocationSource>()), stub<PlaceSearch>(), stub<ReminderScheduler>(),
+            LocationTool(stub<LocationSource>()), stub<PlaceSearch>(),
             contacts = ContactsTool(stub<ContactsSource>()),
-            calendar = CalendarTool(stub<CalendarSource>()) { emptyList() },
+            calendar = CalendarTool(stub<CalendarSource>()),
             alarms = AlarmTool(stub<AlarmSource>()),
-            photos = PhotosTool(stub<PhotoSource>(), null, { emptyList() }),
+            photos = PhotosTool(stub<PhotoSource>(), null),
             calls = CallTool(stub<CallSource>(), RecipientResolver(stub<ContactsSource>())),
             controls = ControlsTool(stub<ControlsSource>()),
             callLog = CallLogTool(stub<CallLogSource>()),
             contactAdder = ContactAdder(stub<ContactWriter>()),
         ),
-        connectors = connector,
         messaging = MessagingAccess(NotificationTool(stub<NotificationSource>()), SmsTool(stub<SmsSource>())),
-        routines = RoutineAccess(null, null),
     )
 
     private fun hash(specs: List<ToolSpec>): String {
@@ -100,7 +90,7 @@ class ToolSpecsPinTest {
             "tap", "long_press", "type_text", "scroll", "swipe", "drag", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "list_apps",
             "screenshot", "wait", "batch", "delegate", "get_screen",
             "list_dir", "search_files", "file_info", "mkdir", "move_file", "move_files", "copy_file", "rename_file", "trash_files",
-            "ask_user", "hand_to_user", "open_route", "show_card", "finish", "update_plan", "note_outcome",
+            "ask_user", "hand_to_user", "open_route", "finish", "update_plan", "note_outcome",
         )
         val FULL_NAMES = listOf(
             "tap", "long_press", "type_text", "scroll", "swipe", "drag", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "list_apps",
@@ -108,16 +98,15 @@ class ToolSpecsPinTest {
             "list_dir", "search_files", "file_info", "mkdir", "move_file", "move_files", "copy_file", "rename_file", "trash_files",
             "ask_user", "hand_to_user",
             "remember", "forget", "recall", "search_conversations",
-            "get_location", "geocode", "open_route", "remind_at", "find_contact", "call", "calendar_list", "calendar_add",
+            "get_location", "geocode", "open_route", "find_contact", "call", "calendar_list", "calendar_add",
             "next_alarm", "set_alarm", "set_timer", "photos_find", "photos_look", "photos_album", "set_wallpaper",
-            "make_routine", "show_card", "finish",
+            "finish",
             "notifications_recent", "dismiss_notifications", "sms_search", "send_sms",
             "update_plan",
             "flashlight", "set_volume", "media_control", "device_status", "recent_calls", "add_contact",
             "note_outcome",
-            "mcp__notion__search",
         )
-        const val BARE_HASH = "0ca930db04b70ab32dff52299538d3665e6bf892dd90caa55e262369ad1a02a8"
-        const val FULL_HASH = "d725170ceeae9eebde0d8b4636d7ab2ba0c38533738d497976c85e2d270c7adf"
+        const val BARE_HASH = "a16861adbf5be620c37002f5666dbadbea05f6439cdb08df6ab4c222a0a73c49"
+        const val FULL_HASH = "fba3dcb09833a3793534a9d88b53d1a17493debbc6542fd7282d28d0eadad947"
     }
 }

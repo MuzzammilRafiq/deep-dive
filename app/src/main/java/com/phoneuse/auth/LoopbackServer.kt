@@ -120,13 +120,13 @@ class LoopbackServer(
             respond(client, 400, page(tr("No sign-in code received. Please try again in the app", "로그인 코드가 없어요. 앱에서 다시 시도해 주세요")))
             throw AuthException(tr("Didn't receive a sign-in code", "로그인 코드를 받지 못했어요"))
         }
-        respond(client, 200, page(tr("Code received. Return to OpenPhoneUse to finish signing in and check the result.", "로그인 코드를 받았어요. OpenPhoneUse로 돌아가 로그인을 마치고 결과를 확인해 주세요.")))
+        respond(client, 200, page(tr("Code received. Return to VD to finish signing in and check the result.", "로그인 코드를 받았어요. VD로 돌아가 로그인을 마치고 결과를 확인해 주세요.")))
         return url.queryParameterNames.associateWith { url.queryParameter(it).orEmpty() }
     }
 
     private fun page(message: String) =
         "<!doctype html><html lang=\"${Lang.tag}\"><head><meta charset=\"utf-8\">" +
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>OpenPhoneUse</title></head>" +
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>VD</title></head>" +
             "<body style=\"font-family:sans-serif;text-align:center;padding:48px 16px\"><h2>$message</h2></body></html>"
 
     private fun respond(client: Socket, status: Int, html: String) {

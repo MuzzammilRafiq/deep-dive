@@ -1,10 +1,7 @@
 package com.phoneuse.chat
 
-import com.phoneuse.cards.CardJson
-import com.phoneuse.cards.CardSpec
-import com.phoneuse.cards.SourceLink
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -13,9 +10,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 
 /**
- * `messages.cards_json`: the card array, plus at most one trailing `{"kind":"reply_extras",…}` element that
- * holds [ReplyExtras]. [CardJson.decodeList] skips the unknown kind, so cards read the same either way and
- * no schema change is needed.
+ * `messages.cards_json`: an array with at most one `{"kind":"reply_extras",…}` element that holds [ReplyExtras]. Older
+ * replies also have result cards in it, which are skipped.
  */
 object CardsColumn {
     const val EXTRAS_KIND = "reply_extras"
@@ -34,13 +30,15 @@ object CardsColumn {
         val searchDetails: List<SearchDetail> = emptyList(),
     )
 
+    private val json = Json {
+        ignoreUnknownKeys = true
+        explicitNulls = false
+    }
+
     /** Null when there is nothing to store, so the column stays NULL. */
-    fun encode(cards: List<CardSpec>, extras: ReplyExtras): String? {
-        if (extras.isEmpty) return CardJson.encodeList(cards)
-        val json = CardJson.json
+    fun encode(extras: ReplyExtras): String? {
+        if (extras.isEmpty) return null
         return buildJsonArray {
-            val list = json.encodeToJsonElement(ListSerializer(CardSpec.serializer()), cards) as JsonArray
-            list.forEach { add(it) }
             add(
                 json.encodeToJsonElement(
                     Stored.serializer(),
@@ -60,22 +58,21 @@ object CardsColumn {
         }.toString()
     }
 
-    fun decode(raw: String?): Pair<List<CardSpec>, ReplyExtras> {
-        val cards = CardJson.decodeList(raw)
-        if (raw.isNullOrEmpty() || !raw.contains(EXTRAS_KIND)) return cards to ReplyExtras.NONE
+    fun decode(raw: String?): ReplyExtras {
+        if (raw.isNullOrEmpty() || !raw.contains(EXTRAS_KIND)) return ReplyExtras.NONE
         val array = try {
-            CardJson.json.parseToJsonElement(raw) as? JsonArray
+            json.parseToJsonElement(raw) as? JsonArray
         } catch (e: Exception) {
             null
-        } ?: return cards to ReplyExtras.NONE
+        } ?: return ReplyExtras.NONE
         val element = array.lastOrNull { ((it as? JsonObject)?.get("kind") as? JsonPrimitive)?.contentOrNull == EXTRAS_KIND }
-            ?: return cards to ReplyExtras.NONE
+            ?: return ReplyExtras.NONE
         val stored = try {
-            CardJson.json.decodeFromJsonElement(Stored.serializer(), element.jsonObject)
+            json.decodeFromJsonElement(Stored.serializer(), element.jsonObject)
         } catch (e: Exception) {
-            return cards to ReplyExtras.NONE
+            return ReplyExtras.NONE
         }
-        return cards to ReplyExtras(
+        return ReplyExtras(
             webSearches = stored.searches,
             sources = stored.sources,
             notice = stored.notice,

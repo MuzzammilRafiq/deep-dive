@@ -1,8 +1,5 @@
 package com.phoneuse.phone
 
-import com.phoneuse.cards.CardSpec
-import com.phoneuse.cards.LatLng
-import com.phoneuse.cards.PhotosCard
 import com.phoneuse.i18n.Lang
 import com.phoneuse.model.InputItem
 import com.phoneuse.model.ModelClient
@@ -60,13 +57,12 @@ class PhotosToolTest {
 
     private val source = Source()
     private val vision = Vision()
-    private var prior: List<CardSpec> = emptyList()
     private val boxes = mutableListOf<String>()
     private val bounds = PlaceBounds { place ->
         boxes += place
         if (place == "제주도") BBox(33.1, 33.6, 126.1, 127.0) else null
     }
-    private val tool = PhotosTool(source, vision, { prior }, ZoneId.of("Asia/Seoul"), bounds)
+    private val tool = PhotosTool(source, vision, ZoneId.of("Asia/Seoul"), bounds)
     private val all = PhotoQuery.parse(null, null, null, null, null, ZoneId.of("Asia/Seoul")).getOrThrow()
     private val nearJeju = PhotoQuery.parse(null, null, Near(33.5, 126.53, 2.0), null, null, ZoneId.of("Asia/Seoul")).getOrThrow()
 
@@ -77,7 +73,7 @@ class PhotosToolTest {
         assertTrue(find.text, find.text.startsWith("권한 필요: 사진"))
         assertEquals(source.readPermissions, (find as PhoneReply.PermissionNeeded).permissions)
         assertTrue(tool.look(listOf(uri(1)), "바다?") is PhoneReply.PermissionNeeded)
-        assertTrue(tool.album("제주", listOf(uri(1)), confirmed = true) is PhoneReply.PermissionNeeded)
+        assertTrue(tool.album("제주", listOf(uri(1))) { true } is PhoneReply.PermissionNeeded)
         assertTrue(source.copied.isEmpty() && source.thumbs.isEmpty())
         // Photos allowed, their locations not: only a radius search asks.
         source.read = true
@@ -130,7 +126,7 @@ class PhotosToolTest {
         val r = tool.find(all, "없는나라")
         assertTrue(r.text, r is PhoneReply.Failed && r.text.contains("없는나라"))
         assertEquals(listOf("없는나라"), boxes)
-        assertTrue(PhotosTool(source, vision, { prior }).find(all, "제주도") is PhoneReply.Failed)
+        assertTrue(PhotosTool(source, vision).find(all, "제주도") is PhoneReply.Failed)
     }
 
     @Test
@@ -159,56 +155,42 @@ class PhotosToolTest {
         assertEquals(listOf(uri(1) to 384, uri(2) to 384), source.thumbs)
         assertTrue(tool.look((1..25).map { uri(it) }, "?") is PhoneReply.Failed)
         assertTrue(tool.look(listOf("file:///sdcard/a.jpg"), "?") is PhoneReply.Failed)
-        assertTrue(PhotosTool(source, null, { prior }).look(listOf(uri(1)), "?") is PhoneReply.Failed)
+        assertTrue(PhotosTool(source, null).look(listOf(uri(1)), "?") is PhoneReply.Failed)
     }
 
     @Test
-    fun albumIsMadeOnlyFromAShownPhotoCard() = runBlocking {
-        // Without confirmed: a preview card whose [앨범 만들기] is the confirmation.
-        val preview = tool.album("제주 노을 2025", listOf(uri(1), uri(2)), confirmed = false) as PhoneReply.Ok
-        assertEquals(PhotosCard("제주 노을 2025", listOf(uri(1), uri(2))), preview.card)
-        // Confirmed but never shown: refused.
-        assertTrue(tool.album("제주", listOf(uri(1)), confirmed = true) is PhoneReply.Failed)
+    fun albumAsksFirst() = runBlocking {
+        val asked = mutableListOf<String>()
+        assertTrue(tool.album("제주", listOf(uri(1), uri(1))) { asked += it; false } is PhoneReply.Cancelled)
+        assertEquals(listOf("앨범 만들기: '제주', 사진 1장"), asked)
         assertTrue(source.copied.isEmpty())
-        prior = listOf(PhotosCard("제주", listOf(uri(1), uri(2), uri(3))))
-        assertTrue(tool.album("제주", listOf(uri(1)), confirmed = false).text.startsWith("앨범 미리보기"))
-        val made = tool.album(" 제주/노을: 2025 ", listOf(uri(3), uri(1)), confirmed = true)
+        val made = tool.album(" 제주/노을: 2025 ", listOf(uri(3), uri(1))) { true }
         assertTrue(made.text, made.text.startsWith("OK") && made.text.contains("Pictures/제주 노을 2025"))
         assertEquals(PhoneOutcome.photosCopied(2, 2).text, made.outcome?.text)
         assertEquals(listOf("제주 노을 2025" to listOf(uri(3), uri(1))), source.copied)
-        assertTrue(tool.album(" .. ", listOf(uri(1)), true) is PhoneReply.Failed)
-        assertTrue(tool.album("x", listOf("content://contacts/1"), true) is PhoneReply.Failed)
-        assertTrue(tool.album("x", listOf("content://media/external/file/1"), true) is PhoneReply.Failed)
+        assertTrue(tool.album(" .. ", listOf(uri(1))) { true } is PhoneReply.Failed)
+        assertTrue(tool.album("x", listOf("content://contacts/1")) { true } is PhoneReply.Failed)
+        assertTrue(tool.album("x", listOf("content://media/external/file/1")) { true } is PhoneReply.Failed)
     }
 
     @Test
     fun confirmedPartialAndEmptyAlbumCopiesReportDistinctPhotoCounts() = runBlocking {
-        prior = listOf(PhotosCard("private title", listOf(uri(1), uri(2))))
         val photos = listOf(uri(1), uri(2), uri(1))
         source.copyCount = 1
-        val partial = tool.album("private title", photos, confirmed = true)
+        val partial = tool.album("private title", photos) { true }
         assertTrue(partial is PhoneReply.Ok)
         assertEquals(PhoneOutcome.photosCopied(1, 2).text, partial.outcome?.text)
         source.copyCount = 0
-        val none = tool.album("private title", photos, confirmed = true)
+        val none = tool.album("private title", photos) { true }
         assertTrue(none is PhoneReply.Failed)
         assertEquals(PhoneOutcome.photosCopied(0, 2).text, none.outcome?.text)
     }
 
     @Test
-    fun albumNamesFromOtherAppsAreOneShortLine() {
-        assertEquals("a b", PhotosTool.albumLabel(" a\n\u0007b "))
-        assertEquals(40, PhotosTool.albumLabel("x".repeat(300))!!.length)
-        assertEquals(null, PhotosTool.albumLabel(" \n "))
-    }
-
-    @Test
     fun wallpaperAsksFirst() = runBlocking {
         val asked = mutableListOf<String>()
-        prior = listOf(PhotosCard("바다", listOf(uri(1), uri(2))))
         assertTrue(tool.wallpaper(uri(2)) { asked += it; false } is PhoneReply.Cancelled)
-        // The confirmation names the photo as the card shows it.
-        assertEquals(listOf("홈 화면 배경화면 바꾸기: '바다' 카드의 사진 2번"), asked)
+        assertEquals(listOf("홈 화면 배경화면 바꾸기"), asked)
         assertTrue(source.wallpapers.isEmpty())
         assertTrue(tool.wallpaper(uri(2)) { true }.text.startsWith("OK"))
         assertEquals(listOf(uri(2)), source.wallpapers)

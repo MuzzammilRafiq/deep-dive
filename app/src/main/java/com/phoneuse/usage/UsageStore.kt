@@ -20,7 +20,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 
 /** What a model request was for (board Usage's breakdown). */
-enum class RequestKind { CHAT, DEVICE, SEARCH, ROUTINE, UNDERSTAND }
+enum class RequestKind { CHAT, DEVICE, SEARCH }
 
 /** One stored row: requests of one kind on one day, and the tokens they used (0 when the backend did not say). */
 data class UsageRow(val date: LocalDate, val kind: RequestKind, val count: Int, val inputTokens: Int = 0, val outputTokens: Int = 0)

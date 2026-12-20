@@ -2,7 +2,7 @@ package com.phoneuse.phone
 
 /**
  * One-time codes in notification and SMS text: [maskCodes] hides them on the phone before anything is stored or
- * reaches the model. Reading what a notification means is the model's job (com.phoneuse.understand).
+ * reaches the model.
  */
 object SmsParsers {
     // ---- verification codes ----------------------------------------------------------------------

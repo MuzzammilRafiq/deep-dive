@@ -41,9 +41,9 @@ object ModelProviders {
     fun defaultModel(prefs: Preferences, mode: AuthMode): String =
         prefs[autoPref(mode)]?.takeIf { upgradesFrom(defaultModel(mode), it) } ?: defaultModel(mode)
 
-    /** The quick model for the helper, routines and side calls; null = the chosen model (no reliable light id). */
+    /** The quick model for the helper; null = the chosen model (no reliable light id). */
     fun lightModel(mode: AuthMode): String? = when (mode) {
-        AuthMode.CHATGPT -> SettingsStore.ROUTINE_LIGHT_MODEL
+        AuthMode.CHATGPT -> SettingsStore.HELPER_MODEL
         AuthMode.GEMINI -> null
     }
 
@@ -76,9 +76,6 @@ object ModelProviders {
 
     fun chosenModel(prefs: Preferences, mode: AuthMode): String =
         prefs[modelPref(mode)]?.takeIf { it.isNotBlank() } ?: defaultModel(prefs, mode)
-
-    fun routineModel(prefs: Preferences, mode: AuthMode, light: Boolean): String =
-        if (light) lightModel(prefs, mode) ?: chosenModel(prefs, mode) else chosenModel(prefs, mode)
 
     /** What the Gemini key field shows while empty: the start every key has. */
     const val GEMINI_KEY_HINT = "AIza…"

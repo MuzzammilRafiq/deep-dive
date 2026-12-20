@@ -1,10 +1,6 @@
 package com.phoneuse.phone
 
 import com.phoneuse.i18n.tr
-import com.phoneuse.cards.CardSpec
-import com.phoneuse.cards.EventCard
-import com.phoneuse.cards.EventConflict
-import com.phoneuse.cards.parseIso
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -35,7 +31,7 @@ interface CalendarSource {
 
 /**
  * calendar_add's arguments as the model gave them; times are ISO-8601 (date for all-day, else date-time). An
- * all-day event's [end] is its last day (inclusive), as on the event card.
+ * all-day event's [end] is its last day (inclusive).
  */
 data class EventDraft(
     val title: String,
@@ -45,7 +41,7 @@ data class EventDraft(
     val reminderMin: Int? = null,
 )
 
-/** A draft with its times read: what is saved, previewed and compared. */
+/** A draft with its times read: what is asked about and saved. */
 internal data class NormalEvent(
     val title: String,
     val start: LocalDateTime,
@@ -55,8 +51,8 @@ internal data class NormalEvent(
     val reminderMin: Int?,
 )
 
-/** calendar_add(confirmed=true) saves only what the user saw: the conversation's latest event card. */
-object EventPreview {
+/** Checks and reads calendar_add's arguments. */
+object EventDrafts {
     /** The draft read, or a reason it cannot be. A date-only event runs to the end of its (inclusive) last day. */
     internal fun normalize(d: EventDraft): Result<NormalEvent> {
         val title = d.title.replace(Regex("\\s+"), " ").trim()
@@ -71,14 +67,6 @@ object EventPreview {
         if (d.reminderMin != null && d.reminderMin !in 0..MAX_REMINDER_MIN) return fail("reminder_min은 0–$MAX_REMINDER_MIN 이어야 해요")
         val location = d.location?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotEmpty() }?.take(MAX_LOCATION)
         return Result.success(NormalEvent(title, start, end, allDay, location, d.reminderMin))
-    }
-
-    /** True when [card] shows exactly [draft] (same title, times, place and reminder). */
-    fun matches(card: EventCard?, draft: EventDraft): Boolean {
-        card ?: return false
-        val shown = normalize(EventDraft(card.title, card.start, card.end, card.location, card.reminderMin)).getOrNull() ?: return false
-        val asked = normalize(draft).getOrNull() ?: return false
-        return shown == asked
     }
 
     private fun fail(reason: String): Result<NormalEvent> = Result.failure(IllegalArgumentException(reason))
@@ -109,12 +97,8 @@ object Overlaps {
         ev.start to if (ev.end.isAfter(ev.start)) ev.end else ev.start.plusMinutes(1)
 }
 
-/**
- * calendar_list and calendar_add. Adding never writes at once: it shows an event card (with conflicts), whose
- * [그대로 저장] asks the model to call again with confirmed=true; that call saves only when the conversation's
- * latest event card ([priorCards], from earlier replies) shows the same event.
- */
-class CalendarTool(private val source: CalendarSource, private val priorCards: suspend () -> List<CardSpec>) {
+/** calendar_list and calendar_add, which asks (with any overlapping events) and then saves. */
+class CalendarTool(private val source: CalendarSource) {
     fun list(from: String, to: String): PhoneReply {
         val start = parseIso(from) ?: return PhoneReply.Failed("from은 ISO 날짜·시간이어야 해요 ($from)")
         val endRaw = parseIso(to) ?: return PhoneReply.Failed("to는 ISO 날짜·시간이어야 해요 ($to)")
@@ -148,54 +132,25 @@ class CalendarTool(private val source: CalendarSource, private val priorCards: s
         )
     }
 
-    suspend fun add(draft: EventDraft, confirmed: Boolean): PhoneReply {
-        val ev = EventPreview.normalize(draft).getOrElse { return PhoneReply.Failed(it.message ?: "invalid event") }
-        if (confirmed) return save(draft, ev)
-        if (!source.canRead()) return permission()
-        val conflicts = try {
-            Overlaps.find(CalendarEvent(-1, ev.title, ev.start, ev.end, ev.location, ev.allDay), source.events(ev.start, end(ev)))
-        } catch (e: SecurityException) {
-            return permission()
-        }
-        val card = EventCard(
-            title = ev.title,
-            start = iso(ev.start, ev.allDay),
-            // The card shows an all-day event's last day, not the exclusive end.
-            end = if (ev.allDay) iso(ev.end.minusDays(1), true) else iso(ev.end, false),
-            location = ev.location,
-            reminderMin = ev.reminderMin,
-            conflicts = conflicts.map { EventConflict(it.title, it.start.toString(), it.end.toString()) },
-        )
-        val clash = if (conflicts.isEmpty()) {
-            tr("No overlapping events.", "겹치는 일정 없음.")
-        } else {
-            tr("Overlapping events: ", "겹치는 일정: ") + conflicts.joinToString("; ") { "${it.title} ${it.start.toLocalTime()}–${it.end.toLocalTime()}" } + "."
-        }
-        return PhoneReply.Ok(
-            tr(
-                "A preview card is showing. Nothing is saved yet. $clash When the user taps [Save as is] on the card, call calendar_add(confirmed=true) with the same values. Only ask briefly for confirmation.",
-                "미리보기 카드를 띄웠어요. 아직 저장하지 않았어요. $clash 사용자가 카드의 [그대로 저장]을 누르면 같은 값으로 " +
-                    "calendar_add(confirmed=true)를 부르세요. 짧게 확인을 부탁하는 말만 쓰세요.",
-            ),
-            card,
-        )
-    }
-
-    private suspend fun save(draft: EventDraft, ev: NormalEvent): PhoneReply {
-        val latest = priorCards().lastOrNull { it is EventCard } as EventCard?
-        if (!EventPreview.matches(latest, draft)) {
-            return PhoneReply.Failed(
-                "저장 전 확인이 없어요. confirmed 없이 calendar_add를 불러 미리보기 카드를 먼저 보여주세요 " +
-                    "(confirmed=true는 대화의 마지막 일정 카드와 내용이 같을 때만 저장해요).",
-            )
-        }
+    /** [confirm] gets what will be saved, with the events it overlaps. An event already there is not added twice. */
+    suspend fun add(draft: EventDraft, confirm: suspend (String) -> Boolean): PhoneReply {
+        val ev = EventDrafts.normalize(draft).getOrElse { return PhoneReply.Failed(it.message ?: "invalid event") }
         if (!source.canRead() || !source.canWrite()) return permission()
         return try {
-            val same = source.events(ev.start, end(ev)).any { it.title == ev.title && it.start == ev.start && it.end == ev.end }
-            if (same) return PhoneReply.Ok("이미 저장된 일정이에요. 다시 저장하지 않았어요.")
+            val near = source.events(ev.start, end(ev))
+            if (near.any { it.title == ev.title && it.start == ev.start && it.end == ev.end }) {
+                return PhoneReply.Ok(tr("This event is already in the calendar; nothing was added.", "이미 저장된 일정이에요. 다시 저장하지 않았어요."))
+            }
+            val conflicts = Overlaps.find(CalendarEvent(-1, ev.title, ev.start, ev.end, ev.location, ev.allDay), near)
+            // An all-day event's last day, not the exclusive end.
+            val last = if (ev.allDay) iso(ev.end.minusDays(1), true) else iso(ev.end, false)
+            val shown = "'${ev.title}' ${iso(ev.start, ev.allDay)} – $last"
+            val clash = if (conflicts.isEmpty()) "" else "\n" + tr("Overlaps: ", "겹치는 일정: ") +
+                conflicts.joinToString("; ") { "${it.title} ${it.start.toLocalTime()}–${it.end.toLocalTime()}" }
+            if (!confirm(tr("Add to calendar: $shown$clash", "캘린더에 추가: $shown$clash"))) return PhoneReply.Cancelled
             source.insert(ev.title, ev.start, ev.end, ev.location, ev.reminderMin, ev.allDay)
                 ?: return PhoneReply.Failed("일정을 저장할 캘린더가 없어요. 사용자에게 캘린더 앱에서 계정을 추가해 달라고 하세요.")
-            PhoneReply.Ok("OK: 캘린더에 '${ev.title}' 일정을 저장했어요 (${iso(ev.start, ev.allDay)}).")
+            PhoneReply.Ok(tr("OK: saved $shown to the calendar.$clash", "OK: 캘린더에 $shown 일정을 저장했어요.$clash"))
         } catch (e: SecurityException) {
             permission()
         }

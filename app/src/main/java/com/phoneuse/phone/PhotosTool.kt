@@ -2,11 +2,6 @@ package com.phoneuse.phone
 
 import com.phoneuse.i18n.Lang
 import com.phoneuse.i18n.tr
-import com.phoneuse.cards.CardSpec
-import com.phoneuse.cards.LatLng
-import com.phoneuse.cards.PhotosCard
-import com.phoneuse.cards.isPhotoUri
-import com.phoneuse.cards.parseIso
 import com.phoneuse.model.InputItem
 import com.phoneuse.model.ModelClient
 import kotlinx.serialization.json.buildJsonArray
@@ -166,16 +161,10 @@ class ModelPhotoVision(private val client: ModelClient) : PhotoVision {
     }
 }
 
-/**
- * photos_find, photos_look, photos_album and set_wallpaper. photos_album without confirmed only shows a photo card;
- * with confirmed it copies, but only photos the user saw on a photo card of this conversation's earlier replies
- * ([priorCards]) — the card's [앨범 만들기] is the confirmation (who started the run is checked by [ConfirmGate]).
- * The wallpaper asks on a confirmation card.
- */
+/** photos_find, photos_look, photos_album and set_wallpaper; the last two ask before they change anything. */
 class PhotosTool(
     private val source: PhotoSource,
     private val vision: PhotoVision?,
-    private val priorCards: suspend () -> List<CardSpec>,
     private val zone: ZoneId = ZoneId.systemDefault(),
     /** Resolves photos_find's place; null leaves place searches failing. */
     private val bounds: PlaceBounds? = null,
@@ -217,7 +206,7 @@ class PhotosTool(
             ""
         }
         val hint = if (!located) {
-            "\n위치(lat/lng)는 '사진 위치' 권한이 있어야 보여요. 여행지처럼 장소로 골라야 하면 place로 찾으세요 (권한 카드가 떠요)."
+            "\n위치(lat/lng)는 '사진 위치' 권한이 있어야 보여요. 여행지처럼 장소로 골라야 하면 place로 찾으세요."
         } else {
             ""
         }
@@ -234,7 +223,7 @@ class PhotosTool(
                         },
                     )
                 }
-            }.toString() + "\n($count 보여줄 때는 show_card(kind=photos)에 이 uri를 넣으세요.)" + span + hint,
+            }.toString() + "\n($count)" + span + hint,
         )
     }
 
@@ -259,26 +248,13 @@ class PhotosTool(
         return PhoneReply.Ok("사진 번호:\n$numbered\n\n본 결과: $answer")
     }
 
-    suspend fun album(name: String, uris: List<String>, confirmed: Boolean): PhoneReply {
+    suspend fun album(name: String, uris: List<String>, confirm: suspend (String) -> Boolean): PhoneReply {
         val clean = albumName(name) ?: return PhoneReply.Failed("앨범 이름이 잘못됐어요 ($name)")
-        if (uris.isEmpty() || uris.size > PhotosCard.MAX_PHOTOS) return PhoneReply.Failed("uris는 1–${PhotosCard.MAX_PHOTOS}개여야 해요")
+        if (uris.isEmpty() || uris.size > MAX_PHOTOS) return PhoneReply.Failed("uris는 1–${MAX_PHOTOS}개여야 해요")
         uris.firstOrNull { !isPhotoUri(it) }?.let { return PhoneReply.Failed("사진 보관함(content://media/…) 주소가 아니에요: $it") }
         if (!source.canRead()) return readPermission()
         val wanted = uris.distinct()
-        val shown = priorCards().filterIsInstance<PhotosCard>().flatMapTo(HashSet()) { it.uris }
-        if (!confirmed) {
-            return PhoneReply.Ok(
-                tr(
-                    "An album preview card is showing. The album is not made yet. When the user taps [Make album] on the card, call photos_album(confirmed=true) with the same name.",
-                    "앨범 미리보기 카드를 띄웠어요. 아직 만들지 않았어요. 사용자가 카드에서 [앨범 만들기]를 누르면 " +
-                        "같은 이름으로 photos_album(confirmed=true)를 부르세요.",
-                ),
-                PhotosCard(clean, wanted),
-            )
-        }
-        if (!shown.containsAll(wanted)) {
-            return PhoneReply.Failed("사용자가 카드에서 본 사진이 아니에요. confirmed 없이 불러 카드를 먼저 보여주세요.")
-        }
+        if (!confirm(tr("Make album '$clean' with ${wanted.size} photos", "앨범 만들기: '$clean', 사진 ${wanted.size}장"))) return PhoneReply.Cancelled
         val copied = try {
             source.copyToAlbum(clean, wanted)
         } catch (e: SecurityException) {
@@ -293,10 +269,7 @@ class PhotosTool(
     suspend fun wallpaper(uri: String, confirm: suspend (String) -> Boolean): PhoneReply {
         if (!isPhotoUri(uri)) return PhoneReply.Failed("사진 보관함(content://media/…) 주소가 아니에요: $uri")
         if (!source.canRead()) return readPermission()
-        // Name the photo as the user sees it: its number on the latest photo card that has it.
-        val card = priorCards().filterIsInstance<PhotosCard>().lastOrNull { uri in it.uris }
-        val which = card?.let { tr("photo ${it.uris.indexOf(uri) + 1} on the '${albumLabel(it.title) ?: "Photos"}' card", tr("photo ${it.uris.indexOf(uri) + 1} on the '${albumLabel(it.title) ?: "Photos"}' card", "'${albumLabel(it.title) ?: "사진"}' 카드의 사진 ${it.uris.indexOf(uri) + 1}번")) } ?: tr("a photo not on a card", "카드에 없는 사진")
-        if (!confirm(tr("Change home screen wallpaper: $which", "홈 화면 배경화면 바꾸기: $which"))) return PhoneReply.Cancelled
+        if (!confirm(tr("Change home screen wallpaper", "홈 화면 배경화면 바꾸기"))) return PhoneReply.Cancelled
         return if (source.setWallpaper(uri)) PhoneReply.Ok("OK: 홈 화면 배경화면을 바꿨어요.") else PhoneReply.Failed("배경화면을 바꾸지 못했어요")
     }
 
@@ -307,18 +280,13 @@ class PhotosTool(
         val LOCATION_LABEL get() = tr("Photo locations", "사진 위치")
         val LOCATION_PERMISSIONS = listOf("android.permission.ACCESS_MEDIA_LOCATION")
         const val MAX_LOOK = 24
+        const val MAX_PHOTOS = 60
         const val THUMB_EDGE = 384
 
         /** Photos scanned per search, newest first (locations are read only for radius and place searches). */
         const val SCAN_MAX = 2000
         private const val MAX_NAME = 40
         private val ILLEGAL = Regex("""[\\/:*?"<>|\p{Cntrl}]""")
-
-        private const val MAX_LABEL = 40
-
-        /** A one-line label of at most [MAX_LABEL] characters (folder names come from any app); null when blank. */
-        fun albumLabel(s: String): String? =
-            s.replace(Regex("""[\p{Cntrl}\s]+"""), " ").trim().take(MAX_LABEL).trim().takeIf { it.isNotEmpty() }
 
         /** A folder name: path and reserved characters become spaces; null when nothing usable is left. */
         fun albumName(name: String): String? {

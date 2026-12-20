@@ -1,9 +1,5 @@
 package com.phoneuse.chat
 
-import com.phoneuse.cards.DraftCard
-import com.phoneuse.cards.LatLng
-import com.phoneuse.cards.Place
-import com.phoneuse.cards.PlacesCard
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -37,20 +33,6 @@ class InMemoryChatRepositoryTest {
         assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), messages.map { it.role })
         assertEquals(listOf(StepLog("탭: 설정")), messages[1].steps)
         assertTrue(messages.all { it.conversationId == id })
-    }
-
-    @Test
-    fun roundTripsCards() = runTest {
-        val id = repo.createConversation("t")
-        val cards = listOf(
-            PlacesCard("약국", LatLng(37.5, 127.0), listOf(Place("사거리 약국", 37.501, 127.002, distanceM = 280.0))),
-            DraftCard(channel = "sms", to = "집주인", body = "안녕하세요"),
-        )
-        repo.addMessage(id, MessageRole.USER, "q")
-        repo.addMessage(id, MessageRole.ASSISTANT, "a", listOf(StepLog("s")), cards)
-        val stored = repo.messages(id).first()
-        assertEquals(emptyList<Any>(), stored[0].cards)
-        assertEquals(cards, stored[1].cards)
     }
 
     @Test

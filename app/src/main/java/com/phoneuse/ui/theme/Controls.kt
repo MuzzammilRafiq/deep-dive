@@ -187,22 +187,6 @@ fun <T> Segmented(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> 
     }
 }
 
-/** The orange "빠름" tag next to the model name. */
-@Composable
-fun FastTag(modifier: Modifier = Modifier) {
-    Text(
-        tr("Fast", "빠름"),
-        modifier = modifier
-            .clip(CircleShape)
-            .background(pu.accentSoft)
-            .padding(horizontal = 7.dp, vertical = 2.dp),
-        fontSize = 11.sp,
-        lineHeight = 14.sp,
-        fontWeight = FontWeight.SemiBold,
-        color = pu.accentText,
-    )
-}
-
 enum class ButtonKind { PRIMARY, OUTLINE, DANGER }
 
 /** The boards' 48dp card buttons (`.bp` filled with the text colour, `.bo` outlined). */

@@ -100,9 +100,8 @@ class ControlsModuleTest {
 
         val status = run("device_status")
         assertEquals(82, Json.parseToJsonElement(status.output).jsonObject.getValue("battery").jsonObject.getValue("percent").jsonPrimitive.int)
-        // Plain text results: no screen, no card.
+        // Plain text results: no screen.
         assertNull(status.screen)
-        assertNull(status.card)
     }
 
     @Test

@@ -28,7 +28,7 @@ class ModelProvidersTest {
         prefs[ModelProviders.autoPref(AuthMode.CHATGPT)] = default!!
         prefs[ModelProviders.autoLightPref(AuthMode.CHATGPT)] = light!!
         assertEquals("gpt-6.3-sol", ModelProviders.chosenModel(prefs, AuthMode.CHATGPT))
-        assertEquals("gpt-7-luna", ModelProviders.routineModel(prefs, AuthMode.CHATGPT, light = true))
+        assertEquals("gpt-7-luna", ModelProviders.lightModel(prefs, AuthMode.CHATGPT))
         prefs[ModelProviders.modelPref(AuthMode.CHATGPT)] = "gpt-6-astra"
         assertEquals("gpt-6-astra", ModelProviders.chosenModel(prefs, AuthMode.CHATGPT))
     }
@@ -41,7 +41,7 @@ class ModelProvidersTest {
         prefs[ModelProviders.autoPref(AuthMode.CHATGPT)] = "gpt-6.1-sol"
         assertEquals("gpt-6.2-sol", ModelProviders.chosenModel(prefs, AuthMode.CHATGPT))
         prefs[ModelProviders.autoLightPref(AuthMode.CHATGPT)] = "gpt-7-terra"
-        assertEquals(SettingsStore.ROUTINE_LIGHT_MODEL, ModelProviders.routineModel(prefs, AuthMode.CHATGPT, light = true))
+        assertEquals(SettingsStore.HELPER_MODEL, ModelProviders.lightModel(prefs, AuthMode.CHATGPT))
     }
 
     @Test fun aModelPickedByHandStaysEvenIfItIsTerra() {

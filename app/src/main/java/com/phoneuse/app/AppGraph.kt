@@ -12,8 +12,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import com.phoneuse.chat.SqliteChatRepository
 import com.phoneuse.chat.SqliteConversationSearch
-import com.phoneuse.connectors.ConnectorStore
-import com.phoneuse.connectors.Connectors
 import com.phoneuse.files.AttachmentStore
 import com.phoneuse.live.AndroidMediaSound
 import com.phoneuse.live.AndroidLiveForegroundHost
@@ -28,17 +26,13 @@ import com.phoneuse.log.HttpLog
 import com.phoneuse.log.Log
 import com.phoneuse.memory.SqliteMemoryStore
 import com.phoneuse.usage.UsageStore
-import com.phoneuse.ui.chat.ConversationDrafts
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -55,10 +49,6 @@ object AppGraph {
     var live: LiveSessionController = NoOpLiveSessionController
         private set
     lateinit var usage: UsageStore
-        private set
-
-    /** MCP servers and the Google connector; settings sealed in SettingsStore's encrypted secrets. */
-    lateinit var connectors: Connectors
         private set
 
     /** User memories and app tips, in chat.db. */
@@ -91,6 +81,7 @@ object AppGraph {
         // Runs at every start and does nothing once they are gone; a failure just tries again next start.
         scope.launch { runCatching { settings.dropRetiredSecrets() } }
         scope.launch { runCatching { settings.dropRetiredPrefs() } }
+        scope.launch { runCatching { dropRetiredFiles(app) } }
         // A failed read falls back to the system theme, and so does a read that takes too long: the activity holds
         // its first frame until this is known, so it must never stay null.
         val theme = MutableStateFlow<ThemeMode?>(null)
@@ -113,8 +104,6 @@ object AppGraph {
             theme.compareAndSet(null, ThemeMode.SYSTEM)
             size.compareAndSet(null, FontSize.DEFAULT)
         }
-        voiceLanguage = settings.voiceLanguage.catch { emit(SettingsStore.DEFAULT_VOICE_LANGUAGE) }
-            .stateIn(scope, SharingStarted.Eagerly, null)
         // Settings "조작 속도": every settle of the agent reads it.
         scope.launch {
             settings.controlSpeed.catch { emit(ControlSpeed.NORMAL) }.collect { SettleSpeed.scale = it.waitScale }
@@ -147,12 +136,7 @@ object AppGraph {
         }
         usage = UsageStore(app)
         memories = SqliteMemoryStore(app)
-        connectors = Connectors(
-            http,
-            ConnectorStore(read = { settings.readSecret(it) }, write = { k, v -> settings.writeSecret(k, v) }),
-            log = { Log.w("Connectors", it) },
-        )
-        runner = AgentRunner(app, settings, http, chats, uiVisible, usage, memories, memories, SqliteConversationSearch(app), connectors, routes = memories)
+        runner = AgentRunner(app, settings, http, chats, uiVisible, usage, memories, memories, SqliteConversationSearch(app), routes = memories)
         live = GeminiLiveController(
             context = app,
             settings = settings,
@@ -166,10 +150,6 @@ object AppGraph {
         // Offload non-UI-critical subsystem initialization from Application.onCreate() so first frame is immediate.
         scope.launch {
             try { MediaMute(AndroidMediaSound(app)).giveBack() } catch (e: Exception) { Log.w("AppGraph", "media mute restore failed", e) }
-            try { com.phoneuse.routine.RoutineSystem.get(app) } catch (e: Exception) { Log.w("AppGraph", "routine init failed", e) }
-            try { com.phoneuse.widget.WidgetSync.start(app) } catch (e: Exception) { Log.w("AppGraph", "widget sync failed", e) }
-            try { com.phoneuse.proactive.ProactiveSystem.get(app) } catch (e: Exception) { Log.w("AppGraph", "proactive init failed", e) }
-            try { com.phoneuse.understand.UnderstandScheduler.ensureSweep(app) } catch (e: Exception) { Log.w("AppGraph", "understand sweep failed", e) }
         }
         // A run the previous process died in left its question unanswered: say so in that conversation.
         val startedAt = System.currentTimeMillis()
@@ -197,16 +177,13 @@ object AppGraph {
                 }
             }
         }
-        // Settings "오늘 요약 받기": (re)set the daily alarm at every start and on every change.
-        scope.launch {
-            settings.summaryMinute.catch { emit(-1) }.distinctUntilChanged().collect { minute ->
-                try {
-                    DailySummary.schedule(app, minute)
-                } catch (e: Exception) {
-                    Log.w("AppGraph", "scheduling the daily summary failed", e)
-                }
-            }
-        }
+    }
+
+    /** What routines, nudges, widgets and the map kept on disk before those features were removed. */
+    private fun dropRetiredFiles(app: Context) {
+        for (name in listOf("routines.json", "nudges.json", "asks.json")) java.io.File(app.filesDir, name).delete()
+        for (name in listOf("osmdroid", "camera")) java.io.File(app.cacheDir, name).deleteRecursively()
+        for (name in listOf("nudges", "widget_brief", "widget_tiles", "alarm_voice")) app.deleteSharedPreferences(name)
     }
 
     /** The settings in the verbose log: all of them once, then each change. Never the secrets or what the user wrote about themselves. */
@@ -223,21 +200,15 @@ object AppGraph {
         }
     }
 
-    /** Settings "음성으로 말하기", read at once by the voice input buttons; null until the settings first load. */
-    lateinit var voiceLanguage: StateFlow<VoiceLanguage?>
-        private set
-
     private const val THEME_WAIT_MS = 1_500L
     private const val DAY_MS = 24 * 60 * 60 * 1000L
 
-    /** The conversation the chat screen shows (null: none); retention never deletes it from under the user. */
-    @Volatile var shownConversation: Long? = null
-
+    /** The running task's conversation; retention never deletes it from under the run. */
     private fun keptConversations(): Set<Long> =
-        setOfNotNull(runner.activeConversation.value.takeIf { runner.running.value }, shownConversation)
+        setOfNotNull(runner.activeConversation.value.takeIf { runner.running.value })
 
     /**
-     * Settings "모든 데이터 지우기": stops any run and waits for it to end (so it cannot write memories, routines or
+     * Settings "모든 데이터 지우기": stops any run and waits for it to end (so it cannot write memories or
      * usage after the wipe), then wipes. Runs in this process scope, so leaving the screen never cuts it short.
      */
     suspend fun wipeAll(context: Context): List<String> {
@@ -245,7 +216,6 @@ object AppGraph {
         return scope.async {
             live.stop()
             runner.stopAndWait()
-            withContext(Dispatchers.Main.immediate) { ConversationDrafts.clear() }
             FullWipe.run(app)
         }.await()
     }
@@ -257,11 +227,7 @@ object AppGraph {
     /** Deletes conversations past the retention, never the one a run is using. */
     private suspend fun pruneConversations(app: Context, days: Int) {
         try {
-            val pruned = Retention.prune(chats, days, System.currentTimeMillis(), keptConversations())
-            if (pruned.isNotEmpty()) {
-                withContext(Dispatchers.Main.immediate) { ConversationDrafts.forget(pruned) }
-                com.phoneuse.proactive.ProactiveSystem.get(app).conversationsGone(pruned)
-            }
+            Retention.prune(chats, days, System.currentTimeMillis(), keptConversations())
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -269,11 +235,3 @@ object AppGraph {
         }
     }
 }
-
-/** The dictation language right now: the loaded choice, else the saved one read, else the device language. */
-suspend fun AppGraph.voiceLanguageNow(): VoiceLanguage =
-    com.phoneuse.voice.voiceLanguageNow(voiceLanguage.value, read = { settings.voiceLanguage.first() })
-
-/** The dictation wait right now, in seconds: the saved choice, else the default when it cannot be read in time. */
-suspend fun AppGraph.dictationWaitNow(): Int =
-    com.phoneuse.voice.dictationWaitNow(read = { settings.dictationWaitSeconds.first() })

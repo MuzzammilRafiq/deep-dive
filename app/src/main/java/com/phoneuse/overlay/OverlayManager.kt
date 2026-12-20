@@ -1,7 +1,6 @@
 package com.phoneuse.overlay
 
 import android.content.Context
-import android.content.Intent
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
@@ -27,16 +26,12 @@ import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.phoneuse.app.AppGraph
 import com.phoneuse.app.ThemeMode
-import com.phoneuse.assist.AssistVoiceActivity
-import com.phoneuse.assist.VoiceBridge
 import com.phoneuse.screen.Bounds
 import com.phoneuse.service.OverlayHooks
 import com.phoneuse.service.PhoneUseAccessibilityService
-import com.phoneuse.ui.chat.PanelDraft
 import com.phoneuse.ui.theme.PhoneUseTheme
 import com.phoneuse.ui.theme.isDark
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -105,14 +100,10 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
     private var passCommitted = false
     private var captureCommitted = false
 
-    /** While the voice sheet is up for the dock's 🎤: the dock hides and touches pass to it. */
-    private var voiceRequest: Int? = null
-    private val listening: Boolean get() = voiceRequest != null
     private var closing = false
 
     /** The conversation [show] was called for. */
     private var shownFor: Long? = null
-    private var panelDraft: PanelDraft? = null
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
@@ -229,8 +220,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             title = "PhoneUse dock"
         }
-        val draft = PanelDraft(conversationId)
-        panelDraft = draft
+        val draft = PanelDraft()
         val dockView = composeView {
             val s by state.collectAsState()
             val clears by focusClears.collectAsState()
@@ -252,7 +242,6 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
                 },
                 onCardResult = { id, result -> onCardResult(id, result) },
                 onInputFocus = { setInputFocusable(it) },
-                onVoice = { startVoice(draft::appendSpeech) },
                 onMoveHandoff = {
                     if (handoff != null && state.value.card == handoff) moveHandoff()
                 },
@@ -293,46 +282,10 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         borderParams = null
         dockParams = null
         inputFocusable = false
-        voiceRequest?.let(VoiceBridge::interrupt)
-        voiceRequest = null
-        panelDraft?.close()
-        panelDraft = null
         handoffId = null
         handoffWindows = HandoffWindows()
         handoffSize = null
         owner.pause()
-    }
-
-    /** On a normal return to chat let the current phrase finish before taking its microphone away. */
-    suspend fun finishInput(runJob: Job) {
-        closing = true
-        voiceRequest?.let { VoiceBridge.finishForRun(it, runJob) }
-    }
-
-    private fun startVoice(append: (String) -> Unit) = onMain {
-        if (!shown || closing || listening) return@onMain
-        dropInputFocus()
-        val id = VoiceBridge.request { text ->
-            onMain {
-                if (voiceRequest != VoiceBridge.activeSession.value) {
-                    voiceRequest = null
-                    applyState()
-                }
-                if (!text.isNullOrBlank()) append(text)
-            }
-        }
-        voiceRequest = id
-        applyState()
-        try {
-            service.startActivity(
-                Intent(service, AssistVoiceActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-                    .putExtra(AssistVoiceActivity.EXTRA_BRIDGE_SESSION, id),
-            )
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "voice input could not start", e)
-            VoiceBridge.deliver(id, null)
-        }
     }
 
     /** Final teardown: fails any open card request, hides the windows and ends the lifecycle for good. */
@@ -646,7 +599,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         if (!shown) return changed
         blocker?.let { v ->
             val p = blockerParams ?: return@let
-            val touchable = !standby && blocking && passDepth == 0 && !listening
+            val touchable = !standby && blocking && passDepth == 0
             val nextFlags = withFlag(p.flags, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, !touchable)
             if (nextFlags != p.flags) {
                 p.flags = nextFlags
@@ -666,7 +619,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         dock?.let { v ->
             val p = dockParams ?: return@let
             var nextFlags = withFlag(p.flags, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, !inputFocusable)
-            val dockUntouchable = dockHideDepth > 0 || listening || liveActive
+            val dockUntouchable = dockHideDepth > 0 || liveActive
             val dockInvisible = captureDepth > 0 || dockUntouchable
             nextFlags = withFlag(nextFlags, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, dockUntouchable)
             val nextAlpha = if (dockInvisible) 0f else 1f

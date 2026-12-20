@@ -8,14 +8,12 @@ import com.phoneuse.agent.GlobalAction
 import com.phoneuse.agent.QuickSettle
 import com.phoneuse.agent.ScreenEventWaiter
 import com.phoneuse.agent.ScreenImage
-import com.phoneuse.agent.ScreenInterruptedException
 import com.phoneuse.agent.ScreenMark
 import com.phoneuse.agent.ServiceUnavailableException
 import com.phoneuse.agent.SettleKind
 import com.phoneuse.agent.TwoFingerGesture
 import com.phoneuse.agent.UserGate
 import com.phoneuse.agent.VisualOnlyCapture
-import com.phoneuse.assist.VoiceBridge
 import com.phoneuse.overlay.AgentPhase
 import com.phoneuse.overlay.AgentUiState
 import com.phoneuse.overlay.OverlayManager
@@ -25,7 +23,6 @@ import com.phoneuse.screen.ScreenSnapshot
 import com.phoneuse.screen.UiNode
 import com.phoneuse.service.PhoneUseAccessibilityService
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
@@ -124,18 +121,12 @@ internal class OverlaySession(private val onStop: () -> Unit, private val onStee
      * Releases touches right away, leaves the last line up for [lingerMs], then hides the overlay.
      * Returns the last line shown, or null when the overlay was never engaged. Never throws.
      */
-    suspend fun release(lingerMs: Long, runJob: Job): String? {
+    suspend fun release(lingerMs: Long): String? {
         val manager = overlay ?: return null
         val last = manager.state.value.lines.lastOrNull()
         releaseTouches()
         if (lingerMs > 0) delay(lingerMs)
-        withContext(Dispatchers.Main.immediate) {
-            try {
-                manager.finishInput(runJob)
-            } finally {
-                releaseNow()
-            }
-        }
+        releaseNow()
         return last
     }
 
@@ -190,29 +181,15 @@ internal class OverlaySession(private val onStop: () -> Unit, private val onStee
 
 /**
  * Forwards to the live accessibility service's controller, which may connect after the run started.
- * Screen reads and actions wait while the dock's voice input has the speech screen in front.
  */
 internal object LiveDeviceController : DeviceController, VisualOnlyCapture, ScreenEventWaiter {
     private fun device(): DeviceController =
         PhoneUseAccessibilityService.instance?.controller ?: throw ServiceUnavailableException()
 
-    /** For reads: waits out voice input, then reads the screen as it is now. */
-    private suspend fun ready(): DeviceController {
-        VoiceBridge.awaitIdle()
-        return device()
-    }
-
-    /** For actions: one that had to wait for voice input is aimed at a screen that may be gone, so it fails. */
-    private suspend fun readyToAct(): DeviceController {
-        if (VoiceBridge.awaitIdle()) throw ScreenInterruptedException()
-        return device()
-    }
-
-    override fun interruptions(): Int = VoiceBridge.sessions
-    override suspend fun snapshot(): ScreenSnapshot = ready().snapshot()
-    override suspend fun screenshot(): ByteArray? = ready().screenshot()
-    override suspend fun canCaptureScreen(): Boolean = ready().canCaptureScreen()
-    override suspend fun markedScreenshot(marks: List<ScreenMark>): ByteArray? = ready().markedScreenshot(marks)
+    override suspend fun snapshot(): ScreenSnapshot = device().snapshot()
+    override suspend fun screenshot(): ByteArray? = device().screenshot()
+    override suspend fun canCaptureScreen(): Boolean = device().canCaptureScreen()
+    override suspend fun markedScreenshot(marks: List<ScreenMark>): ByteArray? = device().markedScreenshot(marks)
     override fun screenRevision() = device().screenRevision()
     override suspend fun awaitScreenChange(afterRevision: Long, timeoutMs: Long): Boolean {
         val d = device()
@@ -221,42 +198,40 @@ internal object LiveDeviceController : DeviceController, VisualOnlyCapture, Scre
         return true
     }
     override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int) =
-        ready().screenImage(marks, width, height)
+        device().screenImage(marks, width, height)
     override suspend fun screenVisual(width: Int, height: Int): ScreenImage? {
-        val d = ready()
+        val d = device()
         return if (d is VisualOnlyCapture) d.screenVisual(width, height) else d.screenImage(null, width, height)
     }
     override fun beginCapture(): DeviceController.PendingCapture? =
-        if (VoiceBridge.activeSession.value != null) null else PhoneUseAccessibilityService.instance?.controller?.beginCapture()
-    override suspend fun click(node: UiNode, long: Boolean) = readyToAct().click(node, long)
-    override suspend fun tap(x: Int, y: Int): Boolean = readyToAct().tap(x, y)
-    override suspend fun longPress(x: Int, y: Int): Boolean = readyToAct().longPress(x, y)
+        PhoneUseAccessibilityService.instance?.controller?.beginCapture()
+    override suspend fun click(node: UiNode, long: Boolean) = device().click(node, long)
+    override suspend fun tap(x: Int, y: Int): Boolean = device().tap(x, y)
+    override suspend fun longPress(x: Int, y: Int): Boolean = device().longPress(x, y)
     override fun planSwipe(x1: Int, y1: Int, x2: Int, y2: Int) = device().planSwipe(x1, y1, x2, y2)
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean =
-        readyToAct().swipe(x1, y1, x2, y2, durationMs)
+        device().swipe(x1, y1, x2, y2, durationMs)
     override fun planDrag(x1: Int, y1: Int, x2: Int, y2: Int) = device().planDrag(x1, y1, x2, y2)
     override suspend fun drag(x1: Int, y1: Int, x2: Int, y2: Int, holdMs: Long, durationMs: Long): Boolean =
-        readyToAct().drag(x1, y1, x2, y2, holdMs, durationMs)
+        device().drag(x1, y1, x2, y2, holdMs, durationMs)
     override suspend fun pinch(x: Int, y: Int, zoomIn: Boolean, durationMs: Long): Boolean =
-        readyToAct().pinch(x, y, zoomIn, durationMs)
+        device().pinch(x, y, zoomIn, durationMs)
     override fun planRotate(x: Int, y: Int, degrees: Int, spreadPx: Int?) = device().planRotate(x, y, degrees, spreadPx)
     override fun planTwoFingerSwipe(x1: Int, y1: Int, x2: Int, y2: Int) = device().planTwoFingerSwipe(x1, y1, x2, y2)
     override suspend fun executeTwoFinger(plan: TwoFingerGesture, durationMs: Long) =
-        readyToAct().executeTwoFinger(plan, durationMs)
-    override suspend fun setText(node: UiNode, text: String): Boolean = readyToAct().setText(node, text)
-    override suspend fun imeEnter(node: UiNode): Boolean = readyToAct().imeEnter(node)
-    override suspend fun scroll(node: UiNode?, direction: String): Boolean = readyToAct().scroll(node, direction)
-    override suspend fun globalAction(action: GlobalAction): Boolean = ready().globalAction(action)
-    override suspend fun launchApp(packageName: String, fresh: Boolean): Boolean = ready().launchApp(packageName, fresh)
-    override suspend fun openUri(uri: String): Boolean = ready().openUri(uri)
+        device().executeTwoFinger(plan, durationMs)
+    override suspend fun setText(node: UiNode, text: String): Boolean = device().setText(node, text)
+    override suspend fun imeEnter(node: UiNode): Boolean = device().imeEnter(node)
+    override suspend fun scroll(node: UiNode?, direction: String): Boolean = device().scroll(node, direction)
+    override suspend fun globalAction(action: GlobalAction): Boolean = device().globalAction(action)
+    override suspend fun launchApp(packageName: String, fresh: Boolean): Boolean = device().launchApp(packageName, fresh)
+    override suspend fun openUri(uri: String): Boolean = device().openUri(uri)
     override suspend fun installedApps(): List<AppInfo> = device().installedApps()
-    override suspend fun waitForIdle(timeoutMs: Long) = ready().waitForIdle(timeoutMs)
-    override fun playingOrInCall(): Boolean = PhoneUseAccessibilityService.instance?.controller?.playingOrInCall() == true
+    override suspend fun waitForIdle(timeoutMs: Long) = device().waitForIdle(timeoutMs)
     override suspend fun settleAfterAction(baseline: String?, kind: SettleKind): String =
-        ready().settleAfterAction(baseline, kind)
+        device().settleAfterAction(baseline, kind)
     override suspend fun settleQuick(baseline: String?, kind: SettleKind): QuickSettle =
-        ready().settleQuick(baseline, kind)
+        device().settleQuick(baseline, kind)
 
-    /** Read without waiting for voice input: the speculation watch must not hold up while the user speaks. */
     override suspend fun screenHash(): Int? = device().screenHash()
 }

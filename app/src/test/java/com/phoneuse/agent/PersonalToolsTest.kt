@@ -1,11 +1,6 @@
 package com.phoneuse.agent
 
-import com.phoneuse.cards.CardActions
-import com.phoneuse.cards.CardSpec
-import com.phoneuse.cards.EventCard
-import com.phoneuse.cards.PermissionCard
-import com.phoneuse.cards.PhotosCard
-import com.phoneuse.cards.LatLng
+import com.phoneuse.phone.LatLng
 import com.phoneuse.model.InputItem
 import com.phoneuse.phone.AlarmSource
 import com.phoneuse.phone.AlarmTool
@@ -24,7 +19,6 @@ import com.phoneuse.phone.PhoneOutcome
 import com.phoneuse.phone.PhotosTool
 import com.phoneuse.phone.Recipient
 import com.phoneuse.phone.RecipientResolver
-import com.phoneuse.phone.RunTrigger
 import com.phoneuse.risk.RiskCategory
 import com.phoneuse.screen.ScreenSnapshot
 import kotlinx.coroutines.flow.first
@@ -114,23 +108,21 @@ class PersonalToolsTest {
             return true
         }
     }
-    private var prior: List<CardSpec> = emptyList()
     private val gate = FakeUserGate()
 
     private fun uri(n: Int) = "content://media/external/images/media/$n"
 
-    /** A new run, as the app makes for each message; [trigger] says who sent it. */
-    private fun executor(trigger: RunTrigger = RunTrigger.Typed, historyTainted: Boolean = false) = ToolExecutor(
+    /** A new run, as the app makes for each message. */
+    private fun executor(historyTainted: Boolean = false) = ToolExecutor(
         FakeDeviceController(listOf(ScreenSnapshot("com.app", 1080, 2400, emptyList()))),
         gate,
         phone = PhoneAccess(
-            null, null, null,
+            null, null,
             contacts = ContactsTool(contacts),
-            calendar = CalendarTool(calendar) { prior },
+            calendar = CalendarTool(calendar),
             alarms = AlarmTool(alarm, {}, { clock }),
-            photos = PhotosTool(photos, { _, _ -> "1번" }, { prior }, bounds = { if (it == "영국") BBox(49.674, 61.061, -14.015, 2.091) else null }),
+            photos = PhotosTool(photos, { _, _ -> "1번" }, bounds = { if (it == "영국") BBox(49.674, 61.061, -14.015, 2.091) else null }),
             calls = CallTool(phoneCalls, RecipientResolver(contacts), {}),
-            trigger = trigger,
         ),
         historyTainted = historyTainted,
     )
@@ -140,7 +132,6 @@ class PersonalToolsTest {
     private fun run(name: String, args: String) = runBlocking { ex.execute(InputItem.FunctionCall("c", name, args), null) }
 
     private val event = """{"title":"치과","start":"2026-11-03T14:30","end":"2026-11-03T15:30"}"""
-    private val confirmedEvent = event.replace("}", ",\"confirmed\":true}")
 
     @Test
     fun toolsOnlyWithTheirAccess() {
@@ -154,57 +145,30 @@ class PersonalToolsTest {
     fun returnsPermissionNeededWhenDenied() {
         val r = run("find_contact", """{"name":"민수"}""")
         assertTrue(r.output, r.output.startsWith("권한 필요: 연락처"))
-        assertEquals(listOf("android.permission.READ_CONTACTS"), (r.card as PermissionCard).permissions)
-        // One card per run.
-        assertNull(run("find_contact", """{"name":"민수"}""").card)
+
         contactsAllowed = true
         assertTrue(run("find_contact", """{"name":"민수"}""").output.contains("김민수"))
         photosAllowed = false
         val p = run("photos_find", "{}")
         assertTrue(p.output, p.output.startsWith("권한 필요: 사진"))
-        assertEquals(listOf("android.permission.READ_MEDIA_IMAGES"), (p.card as PermissionCard).permissions)
+
     }
 
     @Test
-    fun calendarAddPreviewsThenSavesWhenTheUserConfirms() {
-        val card = run("calendar_add", event).card as EventCard
-        assertTrue(saved.isEmpty())
-        // The preview's own run cannot save it: the card is not in history yet (and the run read calendar text).
-        assertTrue(run("calendar_add", confirmedEvent).output.startsWith("ERROR"))
-        prior = listOf(card)
-        // The user taps [그대로 저장]: a new run started by that button.
-        ex = executor(RunTrigger.CardButton(CardActions.saveEvent().text))
-        assertTrue(run("calendar_add", confirmedEvent).output.startsWith("OK"))
+    fun calendarAddAndAlbumSaveOnlyOnceApproved() {
+        val album = """{"name":"여름","uris":["${uri(1)}"]}"""
+        gate.confirmResult = false
+        assertTrue(run("calendar_add", event).output.startsWith("CANCELLED"))
+        assertTrue(run("photos_album", album).output.startsWith("CANCELLED"))
+        assertTrue(saved.isEmpty() && copied.isEmpty())
+        assertEquals(listOf(RiskCategory.CHANGE, RiskCategory.CHANGE), gate.confirms.map { it.first })
+        assertTrue(gate.confirms[0].second, "치과" in gate.confirms[0].second && "여름" in gate.confirms[1].second)
+        // Also in a conversation that read other people's text: the user approved what they were told.
+        gate.confirmResult = true
+        ex = executor(historyTainted = true)
+        assertTrue(run("calendar_add", event).output.startsWith("OK"))
+        assertTrue(run("photos_album", album).output.startsWith("OK"))
         assertEquals(listOf("치과"), saved)
-    }
-
-    @Test
-    fun confirmedSaveNeedsTheUserAndAnUntaintedRun() {
-        prior = listOf(EventCard("치과", "2026-11-03T14:30", "2026-11-03T15:30"))
-        // Another card's button, or a run the user did not start: refused.
-        ex = executor(RunTrigger.CardButton(CardActions.findFreeTime().text))
-        assertTrue(run("calendar_add", confirmedEvent).output.startsWith("ERROR"))
-        ex = executor(RunTrigger.Other)
-        assertTrue(run("calendar_add", confirmedEvent).output.startsWith("ERROR"))
-        // Typed by the user, but calendar text was read first in this run: refused.
-        ex = executor(RunTrigger.Typed)
-        run("calendar_list", """{"from":"2026-11-03","to":"2026-11-03"}""")
-        assertTrue(run("calendar_add", confirmedEvent).output.startsWith("ERROR"))
-        // A stale card that no longer is the latest event card: refused.
-        prior = listOf(EventCard("치과", "2026-11-03T14:30", "2026-11-03T15:30"), EventCard("다른 일정", "2026-11-04T09:00", "2026-11-04T10:00"))
-        ex = executor(RunTrigger.Typed)
-        assertTrue(run("calendar_add", confirmedEvent).output.startsWith("ERROR"))
-        assertTrue(saved.isEmpty())
-    }
-
-    @Test
-    fun albumNeedsTheUsersButtonOnAShownCard() {
-        val args = """{"name":"여름","uris":["${uri(1)}"],"confirmed":true}"""
-        prior = listOf(PhotosCard("여름", listOf(uri(1))))
-        ex = executor(RunTrigger.CardButton(CardActions.saveEvent().text))
-        assertTrue(run("photos_album", args).output.startsWith("ERROR"))
-        ex = executor(RunTrigger.CardButton(CardActions.makeAlbum(prior[0] as PhotosCard, emptySet()).text))
-        assertTrue(run("photos_album", args).output.startsWith("OK"))
         assertEquals(listOf(listOf(uri(1))), copied)
     }
 
@@ -287,34 +251,12 @@ class PersonalToolsTest {
 
     @Test
     fun setWallpaperGoesThroughConfirmationCard() {
-        prior = listOf(PhotosCard("바다", listOf(uri(1))))
         gate.confirmResult = false
         assertTrue(run("set_wallpaper", """{"uri":"${uri(1)}"}""").output.startsWith("CANCELLED"))
         gate.confirmResult = true
         assertTrue(run("set_wallpaper", """{"uri":"${uri(1)}"}""").output.startsWith("OK"))
         assertEquals(listOf(uri(1)), wallpapers)
         assertEquals(RiskCategory.CHANGE, gate.confirms.last().first)
-    }
-
-    @Test
-    fun historyTaintedConversationRefusesTypedSavesButNotTheCardsOwnButton() {
-        prior = listOf(EventCard("치과", "2026-11-03T14:30", "2026-11-03T15:30"))
-        // An earlier run here read notifications: a typed "저장해" with confirmed=true is refused.
-        ex = executor(RunTrigger.Typed, historyTainted = true)
-        val typed = run("calendar_add", confirmedEvent)
-        assertTrue(typed.output, typed.output.startsWith("ERROR") && "이 대화에서" in typed.output)
-        assertTrue(saved.isEmpty())
-        // The user taps [그대로 저장] on that card: still saved.
-        ex = executor(RunTrigger.CardButton(CardActions.saveEvent().text), historyTainted = true)
-        assertTrue(run("calendar_add", confirmedEvent).output.startsWith("OK"))
-        assertEquals(listOf("치과"), saved)
-        // Album too.
-        prior = listOf(PhotosCard("여름", listOf(uri(1))))
-        val album = """{"name":"여름","uris":["${uri(1)}"],"confirmed":true}"""
-        ex = executor(RunTrigger.Typed, historyTainted = true)
-        assertTrue(run("photos_album", album).output.startsWith("ERROR"))
-        ex = executor(RunTrigger.CardButton(CardActions.makeAlbum(prior[0] as PhotosCard, emptySet()).text), historyTainted = true)
-        assertTrue(run("photos_album", album).output.startsWith("OK"))
     }
 
     @Test
@@ -378,7 +320,7 @@ class PersonalToolsTest {
         callAllowed = false
         val r = run("call", """{"to":"01012345678"}""")
         assertTrue(r.output, r.output.startsWith("권한 필요: 전화 걸기"))
-        assertEquals(listOf("android.permission.CALL_PHONE"), (r.card as PermissionCard).permissions)
+
         // A name needs the contacts first.
         assertTrue(run("call", """{"to":"김민수"}""").output.startsWith("권한 필요: 연락처"))
         assertTrue(run("call", """{}""").output.startsWith("ERROR: invalid arguments"))

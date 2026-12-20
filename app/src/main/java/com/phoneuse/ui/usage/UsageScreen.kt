@@ -86,10 +86,8 @@ object UsageText {
 
     val KIND_NAMES get() = mapOf(
         RequestKind.DEVICE to tr("Phone control", "폰 조작"),
-        RequestKind.CHAT to tr("Chat", "대화"),
+        RequestKind.CHAT to tr("Answers", "답변"),
         RequestKind.SEARCH to tr("Search", "검색"),
-        RequestKind.ROUTINE to tr("Routines", "루틴"),
-        RequestKind.UNDERSTAND to tr("Notification analysis", "알림 분석"),
     )
 
     /** "입력 5,000 · 출력 900 토큰" for the week, or null when nothing reported tokens. */
@@ -113,7 +111,6 @@ fun UsageScreen(
     val scope = rememberCoroutineScope()
     val version by usage.version.collectAsState()
     val days by produceState(emptyList<DayUsage>(), version) { value = usage.daily(7) }
-    val routineLight by settings.routineLightModel.collectAsState(false)
     val helper by settings.helperModel.collectAsState(true)
     val authMode by settings.authMode.collectAsState(null)
 
@@ -142,8 +139,7 @@ fun UsageScreen(
             if (authMode == AuthMode.CHATGPT) PlanUsageCard()
             RequestsCard(days)
             SwitchGroup {
-                UsageSwitch(tr("Use a light model for routines", "루틴은 가벼운 모델로"), routineLight, first = true) { v -> scope.launch { settings.setRoutineLightModel(v) } }
-                UsageSwitch(tr("Quick helper (light model for simple repeats)", "빠른 도우미 (단순 반복은 가벼운 모델)"), helper) { v -> scope.launch { settings.setHelperModel(v) } }
+                UsageSwitch(tr("Quick helper (light model for simple repeats)", "빠른 도우미 (단순 반복은 가벼운 모델)"), helper, first = true) { v -> scope.launch { settings.setHelperModel(v) } }
             }
         }
     }
@@ -194,8 +190,6 @@ private fun RequestsCard(days: List<DayUsage>) {
         RequestKind.DEVICE to c.primary,
         RequestKind.CHAT to c.radioOff,
         RequestKind.SEARCH to c.accent,
-        RequestKind.ROUTINE to c.inputBorder,
-        RequestKind.UNDERSTAND to c.textSub,
     )
     CardColumn(tr("Last 7 days", "최근 7일")) {
         Row(verticalAlignment = Alignment.Bottom) {

@@ -327,34 +327,6 @@ class AgentLoopTest {
         assertTrue(dev.calls.none { it.startsWith("tap(") || it.startsWith("setText") })
     }
 
-    private fun finishStaying() = turn(call("finish", """{"summary":"완료","stay_in_app":true}"""))
-
-    @Test fun stayIsDroppedAfterWorkingInsideAnAppWithNothingPlaying() = runTest {
-        val model = FakeModelClient(listOf(tap(), finishStaying()))
-        val events = rig(model).loop.run(emptyList(), "t", observeFirst = true).toList()
-        assertEquals(AgentEvent.Finished("완료", stayInApp = false), events.last())
-    }
-
-    @Test fun stayIsKeptAfterWorkingInsideAnAppWhileSomethingPlays() = runTest {
-        val model = FakeModelClient(listOf(tap(), finishStaying()))
-        val dev = FakeDeviceController(listOf(snap)).apply { playing = true }
-        val events = rig(model, dev = dev).loop.run(emptyList(), "t", observeFirst = true).toList()
-        assertEquals(AgentEvent.Finished("완료", stayInApp = true), events.last())
-    }
-
-    @Test fun stayIsKeptWhenTheRunOnlyOpenedSomething() = runTest {
-        val open = turn(call("open_uri", """{"uri":"https://example.com"}"""))
-        val model = FakeModelClient(listOf(open, finishStaying()))
-        val events = rig(model).loop.run(emptyList(), "t", observeFirst = true).toList()
-        assertEquals(AgentEvent.Finished("완료", stayInApp = true), events.last())
-    }
-
-    @Test fun finishWithoutStayNeverStaysEvenWhileSomethingPlays() = runTest {
-        val dev = FakeDeviceController(listOf(snap)).apply { playing = true }
-        val events = rig(FakeModelClient(listOf(tap(), finish())), dev = dev).loop.run(emptyList(), "t", observeFirst = true).toList()
-        assertEquals(AgentEvent.Finished("완료", stayInApp = false), events.last())
-    }
-
     @Test fun finishCallIsReportedOnceAsFinished() = runTest {
         val model = FakeModelClient(listOf(finish()))
         val events = rig(model).loop.run(emptyList(), "t", observeFirst = true).toList()

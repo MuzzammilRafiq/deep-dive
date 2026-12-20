@@ -72,14 +72,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.phoneuse.ui.chat.CardHeader
-import com.phoneuse.ui.chat.ConfirmDetails
-import com.phoneuse.ui.chat.OptionButtons
-import com.phoneuse.ui.chat.confirmCopy
-import com.phoneuse.ui.chat.look
 import com.phoneuse.ui.theme.ButtonKind
 import com.phoneuse.ui.theme.ButtonPair
-import com.phoneuse.ui.theme.IconBtn
 import com.phoneuse.ui.theme.PlexSans
 import com.phoneuse.ui.theme.PuButton
 import com.phoneuse.ui.theme.PuIcons
@@ -162,7 +156,6 @@ fun DockContent(
     onSubmit: (DockCard?) -> Boolean,
     onCardResult: (id: Long, result: String) -> Unit,
     onInputFocus: (Boolean) -> Unit,
-    onVoice: () -> Unit = {},
     onMoveHandoff: () -> Unit = {},
     handoffSize: IntSize? = null,
     collapsed: Boolean = false,
@@ -260,7 +253,6 @@ fun DockContent(
                     stopInPill = stopInPill,
                     onSend = { send() },
                     onStop = onStop,
-                    onVoice = onVoice,
                     onFocus = { focused ->
                         onInputFocus(focused)
                         if (focused) wantKeyboard = true
@@ -442,7 +434,6 @@ private fun InputPill(
     onSend: () -> Unit,
     onStop: () -> Unit,
     onFocus: (Boolean) -> Unit,
-    onVoice: () -> Unit,
 ) {
     val c = pu
     val text = draft.text
@@ -471,7 +462,6 @@ private fun InputPill(
                 keyboardActions = KeyboardActions(onSend = { onSend() }),
             )
         }
-        IconBtn(PuIcons.Mic, tr("Voice input", "음성 입력"), onClick = onVoice, tint = c.textSub, modifier = Modifier.size(48.dp))
         if (stopInPill && text.isBlank()) {
             Box(
                 Modifier
@@ -498,11 +488,6 @@ private fun ColumnScope.CardBody(card: DockCard, onResult: (String) -> Unit) {
         is DockCard.Confirm -> {
             val look = card.category.look(c)
             val copy = confirmCopy(card.category, card.summary)
-            card.alarm?.let { ticket ->
-                com.phoneuse.voice.AlarmVoiceEffect(ticket, copy, overlay = true) { yes ->
-                    onResult(if (yes) OverlayUserGate.CONFIRM_YES else OverlayUserGate.CONFIRM_NO)
-                }
-            }
             CardHeader(look.icon, look.fg, look.soft, copy.kicker, copy.question)
             ConfirmDetails(copy)
             copy.note?.let { Text(it, fontSize = 12.5.sp, lineHeight = 18.sp, color = c.textSub) }

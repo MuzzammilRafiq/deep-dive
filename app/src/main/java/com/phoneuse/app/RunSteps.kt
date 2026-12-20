@@ -49,7 +49,7 @@ internal class RunSteps(private val publish: (List<StepLog>) -> Unit) {
         for (action in actions.values) {
             if (action.direct == null) {
                 rows[action.row] = rows[action.row].copy(detail = tr(
-                    "The run ended before OpenPhoneUse could confirm the outcome.",
+                    "The run ended before VD could confirm the outcome.",
                     "작업이 끝나 이 단계의 결과를 확인할 수 없었어요.",
                 ))
             }

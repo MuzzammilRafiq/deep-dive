@@ -1,6 +1,5 @@
 package com.phoneuse.chat
 
-import com.phoneuse.cards.CardSpec
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -27,7 +26,6 @@ interface ChatRepository {
         role: MessageRole,
         text: String,
         steps: List<StepLog> = emptyList(),
-        cards: List<CardSpec> = emptyList(),
         extras: ReplyExtras = ReplyExtras.NONE,
         attachments: List<Attachment> = emptyList(),
         thirdParty: Boolean = false,
@@ -55,11 +53,10 @@ interface ChatRepository {
 object StepsCodec {
     fun encode(steps: List<StepLog>): String = buildJsonArray {
         for (step in steps) {
-            if (step.detail == null && step.diagnostic == null) add(step.text)
+            if (step.detail == null) add(step.text)
             else addJsonObject {
                 put("text", step.text)
                 step.detail?.let { put("detail", it) }
-                step.diagnostic?.let { put("diagnostic", it) }
                 step.observation?.let { put("observation", it) }
             }
         }
@@ -72,7 +69,7 @@ object StepsCodec {
             if (entry is JsonObject) {
                 val detail = entry["detail"].stringValue()?.takeIf(String::isNotBlank)
                 val observation = if (detail != null) entry["observation"].stringValue()?.takeIf(String::isNotBlank) else null
-                entry["text"].stringValue()?.let { StepLog(it, detail, observation, entry["diagnostic"].stringValue()) }
+                entry["text"].stringValue()?.let { StepLog(it, detail, observation) }
             } else {
                 entry.stringValue()?.let { StepLog(it) }
             }

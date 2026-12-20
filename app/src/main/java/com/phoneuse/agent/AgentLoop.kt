@@ -5,7 +5,6 @@ import com.phoneuse.chat.HistoryBuilder
 import com.phoneuse.i18n.tr
 import com.phoneuse.i18n.Lang
 import com.phoneuse.log.AppLog
-import com.phoneuse.cards.CardSpec
 import com.phoneuse.chat.ForgottenMemory
 import com.phoneuse.chat.MemoryRef
 import com.phoneuse.chat.PlanRevision
@@ -40,7 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface AgentEvent {
     data object Thinking : AgentEvent
-    data class Acting(val description: String, val stepId: Int? = null, val diagnostic: String? = null) : AgentEvent
+    data class Acting(val description: String, val stepId: Int? = null) : AgentEvent
     data class PlanUpdated(val plan: PlanRevision) : AgentEvent
     data class StepDetail(val stepId: Int, val direct: String, val uncertain: String? = null) : AgentEvent
     data class StepObserved(val stepId: Int, val observation: String) : AgentEvent
@@ -64,8 +63,6 @@ sealed interface AgentEvent {
 
     /** Sent once per run, just before the first tool that acts on or reads the phone screen. */
     data object DeviceUse : AgentEvent
-    /** A result card from show_card; it belongs to this run's reply. */
-    data class Card(val card: CardSpec) : AgentEvent
 
     /** A streamed hosted web tool call (search, open page, or find in page), with its provider ID when available. */
     data class Searching(val call: WebSearchCall) : AgentEvent
@@ -95,8 +92,7 @@ sealed interface AgentEvent {
         val route: RouteRecorder.Recorded? = null,
     ) : AgentEvent
     data class Usage(val step: Int, val inputTokens: Int, val outputTokens: Int, val millis: Long, val cachedTokens: Int = 0) : AgentEvent
-    /** [stayInApp]: the model's finish said the result is the other app on screen (see ReturnPolicy). */
-    data class Finished(val summary: String, val stayInApp: Boolean = false) : AgentEvent
+    data class Finished(val summary: String) : AgentEvent
     /** [code]: the model error's code, when a model call is what failed. */
     data class Failed(val message: String, val code: String? = null) : AgentEvent
     data object Cancelled : AgentEvent
@@ -489,7 +485,7 @@ class AgentLoop(
                     }
                 }
                 // A refused call did nothing, so it gets no row.
-                val actionId = if (call.name !in QUIET_TOOLS) progress.start(description, call) else null
+                val actionId = if (call.name !in QUIET_TOOLS) progress.start(description) else null
 
                 val screenBefore = current
                 val before = current?.packageName
@@ -528,7 +524,6 @@ class AgentLoop(
                 addOutput(InputItem.FunctionOutput(call.callId, annotate(output, step, journalAction, result.screen, from)), result.screen)
                 result.screenshot?.let { addImage(input, it) }
                 result.screen?.let { current = it }
-                result.card?.let { emit(AgentEvent.Card(it)) }
                 result.remembered?.let { emit(AgentEvent.Remembered(it)) }
                 result.forgotten?.let { emit(AgentEvent.Forgot(it)) }
                 if (appTips != null && call.name in TIP_ACTIONS &&
@@ -553,10 +548,7 @@ class AgentLoop(
                         continue
                     }
                     reportTimings()
-                    // The model's stay_in_app is not taken on its word: a game it finished or a form it filled is
-                    // not something the user stays to watch, so after working in an app only live media or a call keeps it.
-                    val stayHonoured = result.stayInApp && (!worked || executor.playingOrInCall())
-                    emit(AgentEvent.Finished(result.finishedSummary, stayHonoured))
+                    emit(AgentEvent.Finished(result.finishedSummary))
                     return
                 }
             }
@@ -604,7 +596,7 @@ class AgentLoop(
         val helperObservations = StepObservations(describePreviousStep, fromHelper = true)
         val result = helper.run(
             task, doneWhen, steps,
-            onAction = { c, screen -> progress.start("⚡ " + describe(c, screen), c) },
+            onAction = { c, screen -> progress.start("⚡ " + describe(c, screen)) },
             progress = progress, observations = helperObservations,
             onUsage = { u -> emit(AgentEvent.Usage(step, u.inputTokens, u.outputTokens, 0)) },
             interrupted = { steering.pending() },
@@ -940,7 +932,7 @@ class AgentLoop(
         /** Starts the note sent when the screen changed while the model was deciding (see [Speculation]). */
         const val SCREEN_CHANGED = "# Screen changed while you were deciding (act on this one)\n"
 
-        val QUIET_TOOLS = setOf("finish", "show_card", "remember", "forget", "delegate", PlanModule.NAME, StepNoteModule.NAME)
+        val QUIET_TOOLS = setOf("finish", "remember", "forget", "delegate", PlanModule.NAME, StepNoteModule.NAME)
 
         /** Actions that make up an app tip: the ones that change the screen. */
         val TIP_ACTIONS = setOf("tap", "long_press", "type_text", "scroll", "swipe", "drag", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "batch")
@@ -981,8 +973,7 @@ class AgentLoop(
             "remember" to ("Remember" to "기억"), "forget" to ("Forget" to "기억 지우기"), "recall" to ("Recall" to "기억 찾기"),
             "search_conversations" to ("Search past chats" to "지난 대화 찾기"),
             "get_location" to ("Check my location" to "내 위치 확인"), "geocode" to ("Find place" to "장소 찾기"),
-            "open_route" to ("Open directions" to "길찾기 열기"), "remind_at" to ("Schedule reminder" to "알림 예약"),
-            "make_routine" to ("Create routine" to "루틴 만들기"),
+            "open_route" to ("Open directions" to "길찾기 열기"),
             "list_dir" to ("Look in folder" to "폴더 보기"), "search_files" to ("Find files" to "파일 찾기"),
             "file_info" to ("File details" to "파일 정보"), "mkdir" to ("Make folder" to "폴더 만들기"),
             "move_file" to ("Move file" to "파일 옮기기"), "move_files" to ("Move files" to "파일 여러 개 옮기기"),

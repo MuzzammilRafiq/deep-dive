@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Camera shots land here (TakePicture needs a content URI) before they are downscaled into files/attachments. -->
+<!-- The zip of a verbose log the user shares (log/LogSetup). -->
 <paths>
-    <cache-path name="camera" path="camera/" />
-    <!-- The zip of a verbose log the user shares (log/LogSetup). -->
     <cache-path name="logs" path="logs/" />
 </paths>

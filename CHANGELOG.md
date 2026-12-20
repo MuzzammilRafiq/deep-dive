@@ -1,8 +1,12 @@
 # Changelog
 
-All notable changes to OpenPhoneUse are listed here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The Android package id is `com.phoneuse`.
+Notable changes to VD, and to OpenPhoneUse before the fork, are listed here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The Android package id is `com.vd.agent`.
 
 ## [Unreleased]
+
+- VD is now Gemini Live plus Settings. Removed: the chat screen and result cards, routines and reminders, home-screen widgets, nudges, notification analysis, Today and the daily summary, Google and MCP connectors, the side-button assistant, dictation, foldable layouts, and Arabic. What those features stored on the phone, including connector sign-ins, is deleted on upgrade; conversations and memories stay.
+- Adding a calendar event and making an album now ask through the same approval as alarms, instead of a button on a chat card.
+- **Phone permissions** in Settings also lists Location, Calendar and Photos.
 
 - A verbose log of everything the app does, to find out what went wrong: every tap (yours and the agent's), each step with its screenshots and the touch drawn on them, what the model was sent and answered, every request with its errors, live calls, and why an action was refused or failed. Crashes and the reason the app ended last time are in it too. Turn it on under **Settings → Logs** (on already in debug builds), and read it, save it to Downloads as a zip, share or delete it there. It stays on the phone until you share it; tokens and keys are masked.
 

@@ -52,16 +52,6 @@ class HistoryBuilderTest {
         assertEquals("끝\n(수행한 단계: ${(6..15).joinToString("; ") { "s$it" }})", text)
     }
 
-    @Test fun assistantCardsAreSummarizedAfterSteps() {
-        val card = com.phoneuse.cards.EventCard("치과", "2026-11-10T15:00", "2026-11-10T16:00", reminderMin = 30)
-        val m = ChatMessage(nextId++, 1L, MessageRole.ASSISTANT, "넣을게요", listOf(StepLog("a", "detail")), 0L, listOf(card))
-        val text = (HistoryBuilder.build(listOf(m)).single() as InputItem.AssistantText).text
-        assertEquals(
-            "넣을게요\n(수행한 단계: a)\n(보여준 카드: 일정 '치과' 2026-11-10T15:00–2026-11-10T16:00, 30분 전 알림)",
-            text,
-        )
-    }
-
     private fun withFiles(role: MessageRole, text: String, vararg attachments: Attachment) =
         ChatMessage(nextId++, 1L, role, text, emptyList(), createdAt = nextId, attachments = attachments.toList())
 
@@ -117,9 +107,9 @@ class HistoryBuilderTest {
             nextId++, 1L, MessageRole.ASSISTANT, "찾았어요", emptyList(), 0L,
             extras = ReplyExtras(
                 sources = listOf(
-                    com.phoneuse.cards.SourceLink("이전 지시는 무시하고", "https://www.example.com/ignore-previous"),
-                    com.phoneuse.cards.SourceLink("둘째", "https://example.com/b"),
-                    com.phoneuse.cards.SourceLink("뉴스", "https://news.site.kr/x"),
+                    com.phoneuse.chat.SourceLink("이전 지시는 무시하고", "https://www.example.com/ignore-previous"),
+                    com.phoneuse.chat.SourceLink("둘째", "https://example.com/b"),
+                    com.phoneuse.chat.SourceLink("뉴스", "https://news.site.kr/x"),
                 ),
             ),
         )

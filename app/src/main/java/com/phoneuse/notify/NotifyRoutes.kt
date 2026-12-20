@@ -4,38 +4,13 @@ import com.phoneuse.app.ChatCard
 import com.phoneuse.app.ChatUserGate
 import com.phoneuse.risk.RiskCategory
 
-/** The app screens a notification can open besides a conversation (MainActivity maps them onto its own). */
-enum class AppScreen { HOME, DIGEST, ROUTINES }
-
-/** Where tapping a notification goes. Every notification has one: nothing taps into nowhere. */
-sealed interface Tap {
-    /** [reveal]: scroll so the newest answer's start is in view (a long answer would otherwise show its end). */
-    data class Conversation(val id: Long, val reveal: Boolean = false) : Tap
-    data class Screen(val screen: AppScreen) : Tap
-}
-
-object Taps {
-    /** A run's result: its conversation at the answer; a run without one (it failed before starting) the home screen. */
-    fun result(conversationId: Long?): Tap = conversationId?.let { Tap.Conversation(it, reveal = true) } ?: Tap.Screen(AppScreen.HOME)
-
-    /** A routine's own notification: its conversation once it has run, else the routines list. */
-    fun routine(conversationId: Long?): Tap = conversationId?.let { Tap.Conversation(it, reveal = true) } ?: Tap.Screen(AppScreen.ROUTINES)
-
-    /** A card waiting for the user: the conversation, where the card is. */
-    fun needsOk(conversationId: Long?): Tap = conversationId?.let { Tap.Conversation(it) } ?: Tap.Screen(AppScreen.HOME)
-
-    /** The daily summary: the home screen's "Today" tiles; its button opens the notification summary. */
-    val dailySummary: Tap = Tap.Screen(AppScreen.HOME)
-    val digest: Tap = Tap.Screen(AppScreen.DIGEST)
-}
-
 /**
  * The buttons of a "needs your OK" notification, and which card they may answer. A button answers through the
- * same [ChatUserGate.answer] the chat card's buttons use, so a tap there is the user's own tap; nothing is ever
+ * same [ChatUserGate.answer] the Live call uses, so a tap there is the user's own tap; nothing is ever
  * answered without one.
  */
 object NeedsOk {
-    /** At most this many option buttons for a question; one with more opens the app instead. */
+    /** At most this many option buttons for a question; one with more is answered in the call or the app instead. */
     const val MAX_OPTIONS = 3
 
     sealed interface Button {
@@ -46,8 +21,8 @@ object NeedsOk {
 
     /**
      * Whether Approve may be a button in the notification. Money, security and delete are not: the notification
-     * shows a one-line summary on what may be a locked phone, and a payment or a deletion deserves the whole card
-     * in the app (which a "Review" button opens). Deny is always offered, since refusing is always safe.
+     * shows a one-line summary on what may be a locked phone, and a payment or a deletion deserves a look at
+     * the app (which a "Review" button opens). Deny is always offered, since refusing is always safe.
      */
     fun inlineApprove(category: RiskCategory): Boolean = when (category) {
         RiskCategory.SEND, RiskCategory.CHANGE -> true

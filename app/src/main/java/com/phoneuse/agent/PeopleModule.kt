@@ -1,6 +1,5 @@
 package com.phoneuse.agent
 
-import com.phoneuse.cards.PermissionCard
 import com.phoneuse.model.ToolSpec
 import com.phoneuse.phone.CallLogTool
 import com.phoneuse.phone.ContactAdder
@@ -31,9 +30,6 @@ internal class PeopleModule(
 
     override val userText: Set<String> get() = OWN_DATA
 
-    /** Labels whose permission card this run already showed; a second call does not add another. */
-    private val asked = HashSet<String>()
-
     override suspend fun run(name: String, args: JsonObject, context: ToolContext): ToolResult {
         if (name !in offered) return fail("$name is not available")
         val reply = try {
@@ -60,11 +56,10 @@ internal class PeopleModule(
             return fail("invalid arguments: ${e.message}")
         }
         return when (reply) {
-            is PhoneReply.Ok -> ToolResult(reply.text, null, null, null, card = reply.card, fact = reply.actionFact())
+            is PhoneReply.Ok -> ToolResult(reply.text, null, null, null, fact = reply.actionFact())
             is PhoneReply.PermissionNeeded -> ToolResult(
-                PermissionNote.text(reply.text),
+                PermissionNote.text(reply.text, reply.label),
                 null, null, null,
-                card = if (asked.add(reply.label)) PermissionCard(reply.label, reply.permissions) else null,
                 fact = ActionFact.Permission,
             )
             is PhoneReply.Failed, PhoneReply.Cancelled -> ToolResult(reply.text, null, null, null, fact = reply.actionFact())

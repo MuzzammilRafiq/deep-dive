@@ -1,6 +1,6 @@
 package com.phoneuse.app
 
-import com.phoneuse.cards.SourceLink
+import com.phoneuse.chat.SourceLink
 import com.phoneuse.chat.ReplyExtras
 import com.phoneuse.chat.SearchDetail
 import com.phoneuse.model.Citation

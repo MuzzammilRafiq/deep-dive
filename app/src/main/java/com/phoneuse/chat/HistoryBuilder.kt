@@ -1,6 +1,5 @@
 package com.phoneuse.chat
 
-import com.phoneuse.cards.CardJson
 import com.phoneuse.model.InputItem
 
 /**
@@ -82,10 +81,8 @@ object HistoryBuilder {
             val summary = message.steps.takeLast(MAX_STEPS).joinToString("; ") { it.text }
             sb.append("\n(수행한 단계: ").append(summary).append(')')
         }
-        // The cards' content is not in the text; without it later turns could not refer to "this event".
-        for (card in message.cards) sb.append("\n(보여준 카드: ").append(CardJson.summary(card)).append(')')
         // Domains only: a page's title and path are text the user did not write.
-        val domains = message.sources.mapNotNull { CardJson.domain(it.url) }.distinct()
+        val domains = message.sources.mapNotNull { it.domain }.distinct()
         if (domains.isNotEmpty()) sb.append("\n(출처: ").append(domains.joinToString("; ")).append(')')
         return sb.toString()
     }

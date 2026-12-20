@@ -52,7 +52,7 @@ sealed interface LocationReply {
 
 /**
  * The get_location tool. Never asks for the permission itself (tools run without an Activity): without it the
- * answer is [LocationReply.PermissionNeeded] and the chat shows a [권한 허용] card. [reverse] adds an address
+ * answer is [LocationReply.PermissionNeeded] and the user allows it in Settings. [reverse] adds an address
  * when it can; failing that, the fix is returned without one.
  */
 class LocationTool(

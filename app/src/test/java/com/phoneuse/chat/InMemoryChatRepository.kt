@@ -1,14 +1,10 @@
 package com.phoneuse.chat
 
-import com.phoneuse.cards.CardSpec
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
-import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.builtins.serializer
-import kotlinx.serialization.json.Json
 import java.util.concurrent.atomic.AtomicLong
 
 /** Keeps everything in memory; for tests. */
@@ -39,7 +35,6 @@ class InMemoryChatRepository(private val now: () -> Long = { System.currentTimeM
         role: MessageRole,
         text: String,
         steps: List<StepLog>,
-        cards: List<CardSpec>,
         extras: ReplyExtras,
         attachments: List<Attachment>,
         thirdParty: Boolean,
@@ -53,7 +48,7 @@ class InMemoryChatRepository(private val now: () -> Long = { System.currentTimeM
             if (!stored) return@update d
             d.copy(
                 conversations = d.touch(conversationId, at),
-                messages = d.messages + ChatMessage(id, conversationId, role, text, steps, at, cards, extras, attachments),
+                messages = d.messages + ChatMessage(id, conversationId, role, text, steps, at, extras, attachments),
             )
         }
         return if (stored) id else ChatRepository.NO_MESSAGE

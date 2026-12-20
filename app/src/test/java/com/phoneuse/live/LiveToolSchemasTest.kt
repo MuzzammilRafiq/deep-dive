@@ -115,7 +115,7 @@ class LiveToolSchemasTest {
         val spoken = speakable("This is a sentence. ".repeat(200))
         assertTrue(spoken.length < 1_300)
         assertTrue(spoken.contains("sentence. … ("))
-        assertTrue(spoken.endsWith("the rest is in the chat)"))
+        assertTrue(spoken.endsWith("more characters left out)"))
     }
 
     @Test

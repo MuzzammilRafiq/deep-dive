@@ -1,6 +1,5 @@
 package com.phoneuse.phone
 
-import com.phoneuse.cards.LatLng
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue

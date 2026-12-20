@@ -4,8 +4,6 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import com.phoneuse.chat.ChatDb
-import com.phoneuse.understand.ChatDbSqlPort
-import com.phoneuse.understand.UnderstandingStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -80,16 +78,10 @@ class NotificationStore(private val db: ChatDb, private val clock: () -> Long = 
 
     @Volatile private var lastPrune = 0L
 
-    /** What the model understood of each notification; kept in step with this history. */
-    val understanding: UnderstandingStore by lazy { UnderstandingStore(ChatDbSqlPort(db), clock) }
-
     suspend fun add(n: StoredNotification) = withContext(Dispatchers.IO) {
         val w = db.writable
         val title = n.title.take(MAX_TITLE)
         val text = n.text.take(MAX_TEXT)
-        val before = w.rawQuery("SELECT title, text FROM notifications WHERE key = ?", arrayOf(n.key)).use { c ->
-            if (c.moveToFirst()) c.getString(0) to c.getString(1) else null
-        }
         w.insertWithOnConflict(
             "notifications", null,
             ContentValues().apply {
@@ -103,12 +95,10 @@ class NotificationStore(private val db: ChatDb, private val clock: () -> Long = 
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
-        understanding.noteArrival(n.key, n.postedAt, changed = before != null && before != (title to text))
         val now = clock()
         if (now - lastPrune > PRUNE_EVERY_MS) {
             lastPrune = now
             w.execSQL(NotificationSql.PRUNE, arrayOf<Any>(cutoff(now)))
-            understanding.prune(now)
         }
         _changes.update { it + 1 }
     }
@@ -140,11 +130,10 @@ class NotificationStore(private val db: ChatDb, private val clock: () -> Long = 
     suspend fun remove(keys: Collection<String>) = withContext(Dispatchers.IO) {
         if (keys.isEmpty()) return@withContext
         for (chunk in keys.distinct().chunked(MAX_ARGS)) db.writable.execSQL(NotificationSql.deleteKeys(chunk.size), chunk.toTypedArray())
-        understanding.dropOrphans()
         _changes.update { it + 1 }
     }
 
-    /** Marks [keys] as gone from the shade; the rows stay for the digest's other groups until the retention ends. */
+    /** Marks [keys] as gone from the shade; the rows stay until the retention ends. */
     suspend fun markRemoved(keys: Collection<String>) = withContext(Dispatchers.IO) {
         if (keys.isEmpty()) return@withContext
         val at = clock()
@@ -160,21 +149,19 @@ class NotificationStore(private val db: ChatDb, private val clock: () -> Long = 
      */
     suspend fun prune() = withContext(Dispatchers.IO) {
         db.writable.execSQL(NotificationSql.PRUNE, arrayOf<Any>(cutoff(clock())))
-        understanding.prune(clock())
         _changes.update { it + 1 }
     }
 
     /** Deletes the whole history. */
     suspend fun clear() = withContext(Dispatchers.IO) {
         db.writable.execSQL(NotificationSql.CLEAR)
-        understanding.clear()
         _changes.update { it + 1 }
     }
 
     companion object {
         @Volatile private var instance: NotificationStore? = null
 
-        /** The one store of the process, shared by the listener, the agent's tools and the digest screen. */
+        /** The one store of the process, shared by the listener and the agent's tools. */
         fun get(context: Context): NotificationStore =
             instance ?: synchronized(this) { instance ?: NotificationStore(ChatDb.get(context)).also { instance = it } }
 

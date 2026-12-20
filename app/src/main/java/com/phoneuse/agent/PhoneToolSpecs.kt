@@ -37,17 +37,6 @@ internal object PhoneToolSpecs {
             ),
         ),
         ToolSpec(
-            "remind_at",
-            "Schedule a one-time app notification (not an alarm clock alarm) with the given text.",
-            schema(
-                required = listOf("time", "text"),
-                props = mapOf(
-                    "time" to prop("string", "HH:mm (next occurrence) or ISO 8601 local date-time, e.g. 2026-11-02T08:30."),
-                    "text" to prop("string", "What the notification says, ${AgentPrompt.IN_USER_LANGUAGE}."),
-                ),
-            ),
-        ),
-        ToolSpec(
             "find_contact",
             "Find contacts on the phone by name. Returns up to 10 [{name, phones[], emails[]}].",
             schema(required = listOf("name"), props = mapOf("name" to prop("string", "Name or part of it, e.g. \"민수\"."))),
@@ -55,7 +44,7 @@ internal object PhoneToolSpecs {
         ToolSpec(
             "call",
             "Place a phone call. The user confirms on a card first unless their own message asked to call this person or " +
-                "number. The call screen then takes over: finish with stay_in_app=true.",
+                "number. The call screen then takes over: finish.",
             schema(required = listOf("to"), props = mapOf("to" to prop("string", "Phone number, or the contact's name as the user said it (e.g. \"엄마\")."))),
         ),
         ToolSpec(
@@ -71,9 +60,7 @@ internal object PhoneToolSpecs {
         ),
         ToolSpec(
             "calendar_add",
-            "Add a calendar event. Without confirmed it saves nothing: it shows an event preview card with overlapping events. " +
-                "When the user then confirms (the card's save button), call again with the same values and confirmed=true " +
-                "as the first tool of that turn.",
+            "Add a calendar event. The result lists events it overlaps; mention them to the user.",
             schema(
                 required = listOf("title", "start", "end"),
                 props = mapOf(
@@ -82,7 +69,6 @@ internal object PhoneToolSpecs {
                     "end" to prop("string", "ISO 8601 like start. For an all-day event, the last day."),
                     "location" to prop("string", "Place (optional)."),
                     "reminder_min" to prop("integer", "Notify this many minutes before (optional)."),
-                    "confirmed" to prop("boolean", "true only to save what the user confirmed on the latest event card."),
                 ),
             ),
         ),
@@ -151,20 +137,18 @@ internal object PhoneToolSpecs {
         ),
         ToolSpec(
             "photos_album",
-            "Make an album: copy photos into Pictures/<name>/ (originals stay). Without confirmed it only shows a photos card; " +
-                "when the user confirms (the card's make-album button), call again with confirmed=true.",
+            "Make an album: copy photos into Pictures/<name>/ (originals stay).",
             schema(
                 required = listOf("name", "uris"),
                 props = mapOf(
                     "name" to prop("string", "Album name."),
                     "uris" to arr(str(), "content://media/… uris."),
-                    "confirmed" to prop("boolean", "true only to make the album the user confirmed on the photo card."),
                 ),
             ),
         ),
         ToolSpec(
             "set_wallpaper",
-            "Set a photo as the home screen wallpaper (the user confirms on a card first).",
+            "Set a photo as the home screen wallpaper.",
             schema(required = listOf("uri"), props = mapOf("uri" to prop("string", "content://media/… uri."))),
         ),
     )

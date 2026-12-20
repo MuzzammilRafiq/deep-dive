@@ -1,18 +1,11 @@
 package com.phoneuse.chat
 
-import com.phoneuse.cards.CardSpec
-import com.phoneuse.cards.SourceLink
-import com.phoneuse.i18n.tr
 import kotlinx.serialization.Serializable
 
 enum class MessageRole { USER, ASSISTANT }
 
 /** The app's direct account and the optional observation from the model's next accepted turn. */
-data class StepLog(val text: String, val detail: String? = null, val observation: String? = null, val diagnostic: String? = null) {
-    /** What an expanded row shows: the app's own lines, then the model's sentence on its own line, marked as the model's. */
-    val detailText: String?
-        get() = detail?.let { own -> observation?.let { own + "\n" + tr("The assistant saw: $it", "AI가 본 내용: $it") } ?: own }
-}
+data class StepLog(val text: String, val detail: String? = null, val observation: String? = null)
 
 /** A memory as a reply shows it: its id (to open or undo it) and its text at the time. */
 @Serializable
@@ -43,7 +36,7 @@ data class ForgottenMemory(
 )
 
 /**
- * What an assistant reply carries besides text, steps and cards: how many web searches it ran, the web [sources]
+ * What an assistant reply carries besides text and steps: how many web searches it ran, the web [sources]
  * its text cites, what each search asked ([searchDetails]), a one-line [notice] from the app (e.g. fast mode was turned off), the
  * memories the prompt used for it (purple chips above the answer), the ones it saved ("기억했어요 · … [취소]"),
  * the ones it forgot ("잊었어요 · … [되돌리기]") and whether it is the ChatGPT plan's usage limit ("Manage usage").
@@ -62,7 +55,6 @@ data class ReplyExtras(
         get() = webSearches <= 0 && sources.isEmpty() && searchDetails.isEmpty() && notice.isNullOrBlank() && usedMemories.isEmpty() &&
             remembered.isEmpty() && forgotten.isEmpty() && !planUsageLimit
 
-    val usedMemoryIds: List<Long> get() = usedMemories.map { it.id }
 
     companion object {
         val NONE = ReplyExtras()
@@ -76,8 +68,6 @@ data class ChatMessage(
     val text: String,
     val steps: List<StepLog>,
     val createdAt: Long,
-    /** Result cards shown with an assistant message, in the order they were produced. */
-    val cards: List<CardSpec> = emptyList(),
     val extras: ReplyExtras = ReplyExtras.NONE,
     /** What the user attached to a user message (photos, file text). */
     val attachments: List<Attachment> = emptyList(),

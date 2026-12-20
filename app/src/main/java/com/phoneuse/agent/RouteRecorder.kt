@@ -12,8 +12,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 
 /**
- * Turns a run's actions into a route: a `batch` template the next run can replay in one step (see
- * docs/superpowers/specs/2026-12-08-app-routes-design.md). Elements are named by their visible label (`target`),
+ * Turns a run's actions into a route: a `batch` template the next run can replay in one step.
+ * Elements are named by their visible label (`target`),
  * typed text becomes numbered slots (`{{1}}`), the route opens its app first, and anything that would make a
  * replay unsafe, store the user's words, or land somewhere else makes the whole run unrecordable.
  */

@@ -14,8 +14,6 @@ import android.provider.MediaStore
 import com.phoneuse.log.Log
 import android.util.Size
 import androidx.exifinterface.media.ExifInterface
-import com.phoneuse.cards.LatLng
-import com.phoneuse.cards.isPhotoUri
 import com.phoneuse.files.ImageDownscaler
 import java.io.ByteArrayOutputStream
 import java.io.IOException

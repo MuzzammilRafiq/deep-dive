@@ -22,7 +22,7 @@ class AgentPromptTest {
         val note = AgentPrompt.memoryNote(memories, memoryOn = true)!!
 
         // Personalization comes first, before the rules.
-        val rules = prompt.indexOf("You are OpenPhoneUse")
+        val rules = prompt.indexOf("You are VD")
         assertTrue(rules > 0)
         for (s in listOf("지민님", "반말", "Answer length: short", "개발자, 판교 근무, 등산 좋아함")) {
             val at = prompt.indexOf(s)
@@ -93,23 +93,20 @@ class AgentPromptTest {
 
     @Test fun assistantPersonaAndAnswerQuality() {
         val i = AgentPrompt.INSTRUCTIONS
-        assertTrue(i.startsWith("You are OpenPhoneUse, the user's everyday AI assistant on their phone."))
+        assertTrue(i.startsWith("You are VD, the user's AI assistant on their phone."))
         assertTrue("Answer quality:" in i)
         assertTrue("Reply in the language of the user's message" in i)
         // finish's summary is the user-facing answer, not a one-liner.
         assertTrue("Never just \"Done\"" in i)
         assertFalse("call finish with a short summary" in i)
-        // Cards: summary plus a recommendation with its reason.
-        assertTrue("one recommendation with its reason in two to four sentences" in i)
         // Speed hints.
         assertTrue("Do not call get_screen right after an action" in i)
         // Safety rules are still there.
         assertTrue("unless the screen is still loading; then call wait" in i)
         for (rule in listOf(
-            "Never type passwords", "user_authorized=true only", "Never guess who receives", "stay_in_app=true only",
+            "Never type passwords", "user_authorized=true only", "Never guess who receives",
             "Call ask_user only when truly blocked", "Risky actions (sending, paying, deleting, security changes) are confirmed by the app automatically",
             "Never ask to confirm something the user already asked for", "Messages that start with \"사용자 추가 지시\"",
-            "Never for a task you carried out inside an app",
         )) {
             assertTrue(rule, rule in i)
         }

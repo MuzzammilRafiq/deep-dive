@@ -20,7 +20,6 @@ fun reduce(state: AgentUiState, event: AgentEvent): AgentUiState = when (event) 
     is AgentEvent.StepDetail, is AgentEvent.StepObserved -> state
     is AgentEvent.Log -> withLine(state, event.text)
     is AgentEvent.Usage -> state
-    is AgentEvent.Card -> state
     is AgentEvent.Searching -> withLine(state, searchLine(event.call))
     is AgentEvent.Sources -> state
     is AgentEvent.Remembered -> withLine(state, tr("Remembered: ${event.memory.text}", "기억: ${event.memory.text}"))

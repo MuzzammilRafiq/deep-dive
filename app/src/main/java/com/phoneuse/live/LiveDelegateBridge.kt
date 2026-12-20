@@ -8,7 +8,6 @@ import com.phoneuse.app.ChatCard
 import com.phoneuse.app.ChatUserGate
 import com.phoneuse.app.RunEnd
 import com.phoneuse.app.RunOutcome
-import com.phoneuse.app.Source
 import com.phoneuse.chat.ChatRepository
 import com.phoneuse.chat.MessageRole
 import com.phoneuse.overlay.DockCard
@@ -106,14 +105,12 @@ class AgentRunnerPort(
 
     override fun send(conversationId: Long?, task: String, context: String?): Boolean {
         val next = Sent(now())
-        val started = runner.send(
-            conversationId, task, Source.LIVE, quiet = true, liveContext = context, onEnd = { next.end = it },
-        )
+        val started = runner.send(conversationId, task, liveContext = context, onEnd = { next.end = it })
         if (started) sent = next
         return started
     }
 
-    // Only our own run: a routine that took the slot since is not the call's to steer or stop.
+    // Only our own run: a run that took the slot since is not this port's to steer or stop.
     override fun steer(text: String): Boolean = running && runner.steer(text)
 
     override fun stop() {
@@ -306,7 +303,7 @@ class LiveDelegateBridge(
 
     /**
      * The bridge's part is over: the connection was lost, or the call controls the phone itself now. A task still running
-     * carries on by itself and answers in the chat; hanging up stops it ([AgentRunner.stopFromLive]).
+     * carries on by itself and answers in a notification; hanging up stops it ([AgentRunner.stopFromLive]).
      */
     fun dispose() {
         runner.leave()
@@ -562,7 +559,7 @@ private val WORD = Regex("[\\p{L}\\p{M}\\p{N}]+")
 
 /**
  * A reply as the voice model gets it: no markdown, code or links, and at most about [MAX_SPOKEN_CHARS] characters.
- * Live keeps everything it is sent, and long text tempts it to read it out; the rest is in the chat.
+ * Live keeps everything it is sent, and long text tempts it to read it out, and the rest is left out.
  */
 fun speakable(text: String): String {
     val plain = text
@@ -580,7 +577,7 @@ fun speakable(text: String): String {
     val cut = line.take(MAX_SPOKEN_CHARS)
     val sentence = cut.lastIndexOf(". ")
     val kept = if (sentence > 0) cut.take(sentence + 1) else cut
-    return "$kept … (${line.length - kept.length} more characters; the rest is in the chat)"
+    return "$kept … (${line.length - kept.length} more characters left out)"
 }
 
 private fun oneLine(text: String) = text.replace(SPACES, " ").trim()

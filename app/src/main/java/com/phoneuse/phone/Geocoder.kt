@@ -1,6 +1,5 @@
 package com.phoneuse.phone
 
-import com.phoneuse.cards.LatLng
 import com.phoneuse.i18n.Lang
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine

@@ -8,12 +8,10 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
-import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.Looper
 import android.os.Process
 import android.view.Display
 import android.view.WindowInsets
@@ -1055,11 +1053,6 @@ class AccessibilityDeviceController(
                 s.performGlobalAction(code)
             }
         }
-    }
-
-    override fun playingOrInCall(): Boolean {
-        val audio = PhoneUseAccessibilityService.instance?.getSystemService(AudioManager::class.java) ?: return false
-        return audio.isMusicActive || audio.mode == AudioManager.MODE_IN_CALL || audio.mode == AudioManager.MODE_IN_COMMUNICATION
     }
 
     override suspend fun launchApp(packageName: String, fresh: Boolean): Boolean =
