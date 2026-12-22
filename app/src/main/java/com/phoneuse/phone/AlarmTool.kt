@@ -120,7 +120,7 @@ class AlarmTool(
         )
     }
 
-    private fun clean(label: String) = label.replace(Regex("\\s+"), " ").trim().take(MAX_LABEL)
+    private fun clean(label: String) = label.replace(WHITESPACE, " ").trim().take(MAX_LABEL)
 
     private fun sameMinute(a: ZonedDateTime, b: ZonedDateTime) = a.toEpochSecond() / 60 == b.toEpochSecond() / 60
 
@@ -139,6 +139,7 @@ class AlarmTool(
         private const val VERIFY_INTERVAL_MS = 500L
         private val WEEKDAYS = DayOfWeek.values().take(5)
         private val WEEKEND = listOf(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY)
+        private val WHITESPACE = Regex("\\s+")
 
         /** Starts the card summary of an alarm (see confirmCopy): the time, then the repeat days and the label, one line each. */
         val ALARM_PREFIX get() = "" + tr("Set alarm: ", "알람 설정: ")

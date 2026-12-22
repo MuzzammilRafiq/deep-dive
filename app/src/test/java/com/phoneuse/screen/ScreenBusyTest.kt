@@ -33,4 +33,22 @@ class ScreenBusyTest {
         assertFalse(ScreenBusy.isBusy(screen(node("android.widget.ProgressBar", bounds = Bounds(0, 3000, 100, 3100)))))
         assertFalse(ScreenBusy.isBusy(screen(node("android.widget.ProgressBar", bounds = Bounds(0, 0, 0, 0)))))
     }
+
+    @Test fun coveredContainerDoesNotBlindUncoveredChildren() {
+        val childContent = node("android.widget.TextView", "Results ready", Bounds(10, 1800, 400, 1900))
+        val coveredRoot = node(
+            "android.widget.FrameLayout",
+            bounds = Bounds(0, 0, 1080, 2400),
+            children = listOf(childContent),
+        ).copy(covered = true)
+        assertFalse("uncovered child text must still count as content", ScreenBusy.isBusy(screen(coveredRoot)))
+
+        val childSpinner = node("android.widget.ProgressBar", bounds = Bounds(10, 1800, 100, 1900))
+        val coveredBusyRoot = node(
+            "android.widget.FrameLayout",
+            bounds = Bounds(0, 0, 1080, 2400),
+            children = listOf(childSpinner),
+        ).copy(covered = true)
+        assertTrue("uncovered spinner inside covered container must still be detected", ScreenBusy.isBusy(screen(coveredBusyRoot)))
+    }
 }

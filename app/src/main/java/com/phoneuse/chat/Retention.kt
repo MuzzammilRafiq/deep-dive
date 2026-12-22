@@ -21,7 +21,7 @@ object Retention {
     /** Deletes the expired conversations except those in [keep] (the one a run is using); returns their ids. */
     suspend fun prune(repo: ChatRepository, days: Int, now: Long, keep: Set<Long> = emptySet()): List<Long> {
         val expired = expired(repo, days, now, keep)
-        for (id in expired) repo.delete(id)
+        if (repo is SqliteChatRepository) repo.deleteAll(expired) else for (id in expired) repo.delete(id)
         return expired
     }
 }

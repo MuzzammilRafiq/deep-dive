@@ -3,6 +3,7 @@ package com.phoneuse.live
 import com.phoneuse.agent.DeviceController
 import com.phoneuse.agent.FakeDeviceController
 import com.phoneuse.agent.FakeUserGate
+import com.phoneuse.agent.ScreenEventWaiter
 import com.phoneuse.agent.ScreenImage
 import com.phoneuse.agent.ScreenMark
 import com.phoneuse.agent.ToolExecutor
@@ -81,8 +82,9 @@ class DirectScreenTest {
             override suspend fun connect(apiKey: String, config: LiveSetupConfig) = Unit
             override fun sendAudioPcm16(pcm16kMono: ByteArray) = Unit
             override fun sendImageJpeg(jpeg: ByteArray): Boolean { sent.add("image"); return accepted }
-            override fun sendClientText(text: String, turnComplete: Boolean) = Unit
-            override fun sendToolResponse(response: LiveToolResponse) { sent.add(response.response.keys.single()) }
+            override fun sendAudioStreamEnd() = Unit
+            override fun sendClientText(text: String, turnComplete: Boolean) = true
+            override fun sendToolResponse(response: LiveToolResponse) = sent.add(response.response.keys.single())
             override fun close() = Unit
         }
         val outcome = DirectToolOutcome(buildJsonObject { put("screen", "current") }, byteArrayOf(1))
@@ -346,6 +348,35 @@ class DirectScreenTest {
         }
     }
 
+    @Test fun aPointOnAListedButtonNeedsNoPictureButThatSameButton() = runTest {
+        suspend fun tapAt(y: Int, now: ScreenSnapshot): Pair<String, FakeDeviceController> {
+            val device = FakeDeviceController(listOf(video("a", 1), now))
+            // Every picture is another one, as under a playing video: one that is compared stops the tap.
+            var frame = 0
+            device.snapshotHook = { tree -> device.screenshotResult = byteArrayOf((++frame).toByte()); tree }
+            val executor = ToolExecutor(device, FakeUserGate())
+            val seen = executor.observe().screen
+            return executeDirect(executor, step("tap", """{"x":500,"y":$y}"""), seen).output to device
+        }
+        val (done, device) = tapAt(64, video("a", 1))
+        assertTrue(done, done.startsWith("OK"))
+        assertEquals(1, device.calls.count { it.startsWith("tap(") })
+        val (off, _) = tapAt(900, video("a", 1))
+        assertTrue("nothing listed there: $off", off.startsWith("STOPPED: the picture changed"))
+        val (gone, other) = tapAt(64, video("a", 1).copy(roots = listOf(node("Delete", 100))))
+        assertFalse(gone, gone.startsWith("OK"))
+        assertTrue(other.calls.none { it.startsWith("tap(") })
+    }
+
+    @Test fun tightTokenBudgetTrimsDirectScreenResponse() {
+        val longList = (1..200).joinToString("\n") { "[$it] Button number $it with extra text padding here" }
+        val full = directResponse("OK\n\n# Screen\n$longList")["screen"].toString()
+        val tight = directResponse("OK\n\n# Screen\n$longList", TIGHT_TREE_CHARS)["screen"].toString()
+        assertTrue("tight ($tight) should be shorter than full ($full)", tight.length < full.length)
+        assertTrue(tight.length <= TIGHT_TREE_CHARS + 120)
+        assertTrue("cut here" in tight)
+    }
+
     @Test fun badArgumentsAreNamedAsSuch() = runTest {
         val executor = ToolExecutor(FakeDeviceController(listOf(video("a", 1))), FakeUserGate())
         val seen = executor.observe().screen
@@ -400,5 +431,60 @@ class DirectScreenTest {
         assertTrue("\"Search\"" in text(page, bars = false))
         assertTrue("3:25" in text(page, bars = true))
         assertTrue("3:25" in text(page.copy(activeIsSystem = true), bars = false))
+    }
+
+    @Test fun announcesStepIgnoresFailurePhrases() {
+        assertFalse(announcesStep("I failed to tap that."))
+        assertFalse(announcesStep("Sorry, I couldn't find it."))
+        assertFalse(announcesStep("Unable to open settings."))
+        assertTrue(announcesStep("Opening settings now…"))
+    }
+
+    @Test fun isBusyScreenDetectsSpinnersAndLoadingLabelsWithoutFalsePositives() {
+        val normal = TreeCompressor.compress(video("feed", 1))
+        assertFalse(isBusyScreen(normal))
+
+        val spinner = TreeCompressor.compress(
+            ScreenSnapshot("app", 1080, 2340, listOf(node("", 100, type = "android.widget.ProgressBar"))),
+        )
+        assertTrue(isBusyScreen(spinner))
+
+        val seekBar = TreeCompressor.compress(
+            ScreenSnapshot("app", 1080, 2340, listOf(node("Seek", 100, type = "android.widget.ProgressBar").copy(hasRange = true))),
+        )
+        assertFalse(isBusyScreen(seekBar))
+
+        val loadingLabel = TreeCompressor.compress(
+            ScreenSnapshot("app", 1080, 2340, listOf(node("Loading…", 100, type = "android.widget.TextView"))),
+        )
+        assertTrue(isBusyScreen(loadingLabel))
+    }
+
+    @Test fun awaitScrollSettleDoesNotExitEarlyOnHighFrequencyFlingEvents() = runTest {
+        val fake = FakeDeviceController(listOf(video("feed", 1)))
+        var rev = 0L
+        var clockMs = 0L
+        var checks = 0
+        val timeouts = mutableListOf<Long>()
+        val device = object : DeviceController by fake, ScreenEventWaiter {
+            override fun screenRevision(): Long = rev
+            override suspend fun awaitScreenChange(afterRevision: Long, timeoutMs: Long): Boolean {
+                timeouts += timeoutMs
+                checks++
+                return if (checks <= 20) {
+                    // Simulate 120 Hz fling: 20 rapid scroll events 10 ms apart (200 ms total, well under 1,200 ms cap).
+                    clockMs += 10L
+                    rev++
+                    true
+                } else {
+                    clockMs += timeoutMs
+                    false
+                }
+            }
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), liveDirect = true)
+        awaitScrollSettle(executor, isPending = { true }, nowNs = { clockMs * 1_000_000L })
+        assertEquals("must wait through all 20 rapid fling events plus quiet check", 21, checks)
+        assertTrue(timeouts.all { it <= LiveDirectExecutor.SCROLL_QUIET_MS })
     }
 }

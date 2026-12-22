@@ -7,6 +7,7 @@ data class Bounds(val left: Int, val top: Int, val right: Int, val bottom: Int) 
 
     /** These bounds cut to the (0, 0, width, height) display; unchanged if nothing would remain. */
     fun clippedTo(width: Int, height: Int): Bounds {
+        if (left >= 0 && top >= 0 && right <= width && bottom <= height) return this
         val c = Bounds(maxOf(left, 0), maxOf(top, 0), minOf(right, width), minOf(bottom, height))
         return if (c.isEmpty) this else c
     }
@@ -78,8 +79,17 @@ data class ScreenSnapshot(
     /** The read stopped early (its time ran out or the tree was huge): later parts of the tree are missing. */
     val truncated: Boolean = false,
 ) {
-    /** The roots of application windows (not system UI). */
-    val appRoots: List<UiNode> get() = roots.filter { it.windowId !in systemWindowIds }
+    /** The roots of application windows (not system UI). Cached to avoid repeated allocations across checks. */
+    val appRoots: List<UiNode> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (systemWindowIds.isEmpty()) roots else roots.filter { it.windowId !in systemWindowIds }
+    }
+
+    /** Cached default-size compressions so Read.textHash / ToolExecutor never re-compress the same immutable snapshot. */
+    @Volatile
+    internal var cachedCompressed: CompressedScreen? = null
+
+    @Volatile
+    internal var cachedCompressedApps: CompressedScreen? = null
 
     companion object {
         /** A typical phone (xxhdpi-ish); used only when the real density is not known. */

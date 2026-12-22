@@ -8,8 +8,11 @@ class RoutingUserGate(
     private val overlay: UserGate,
     private val chat: UserGate,
     private val overlayActive: () -> Boolean,
+    private val activeOverlayGate: (() -> UserGate?)?,
 ) : UserGate {
-    private fun target(): UserGate = if (overlayActive()) overlay else chat
+    constructor(overlay: UserGate, chat: UserGate, overlayActive: () -> Boolean) :
+        this(overlay, chat, overlayActive, null)
+    private fun target(): UserGate = activeOverlayGate?.invoke() ?: if (overlayActive()) overlay else chat
 
     override suspend fun confirm(category: RiskCategory, summary: String): Boolean = target().confirm(category, summary)
 

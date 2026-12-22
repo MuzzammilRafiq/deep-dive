@@ -3,6 +3,9 @@ package com.phoneuse.app
 import com.phoneuse.log.Log
 import com.phoneuse.agent.AgentEvent
 import com.phoneuse.agent.AppInfo
+import com.phoneuse.agent.ActiveDisplayProbe
+import com.phoneuse.agent.CaptureFailureDetail
+import com.phoneuse.agent.DisplayInfo
 import com.phoneuse.agent.DeviceController
 import com.phoneuse.agent.GlobalAction
 import com.phoneuse.agent.QuickSettle
@@ -41,6 +44,9 @@ internal class OverlaySession(private val onStop: () -> Unit, private val onStee
     @Volatile
     private var overlayGate: OverlayUserGate? = null
 
+    @Volatile
+    private var sessionToken: Long = 0L
+
     val active: Boolean get() = overlay != null
 
     /** Routes cards here while engaged; [RoutingUserGate] only calls it then. */
@@ -50,6 +56,9 @@ internal class OverlaySession(private val onStop: () -> Unit, private val onStee
         override suspend fun ask(question: String, options: List<String>) = target().ask(question, options)
         override suspend fun handToUser(reason: String) = target().handToUser(reason)
     }
+
+    /** Atomically snapshots the active gate so callers avoid TOCTOU races during overlay teardown. */
+    fun activeGateOrNull(): UserGate? = overlayGate
 
     /**
      * Shows the overlay and blocks touches. Returns false when the accessibility service is not available.
@@ -81,13 +90,15 @@ internal class OverlaySession(private val onStop: () -> Unit, private val onStee
     }
 
     private fun tryShow(manager: OverlayManager, conversationId: Long, firstLine: String, attempt: Int): Boolean {
+        val token = manager.claimSession()
+        sessionToken = token
         overlay = manager // recorded first so release() undoes even a half-finished engage
         standbyOverlay = null
         overlayGate = OverlayUserGate(manager)
         manager.onStop = onStop
         manager.onSteer = onSteer
         manager.state.value = AgentUiState(AgentPhase.THINKING, listOf(firstLine), null)
-        manager.setBlocking(true)
+        manager.setBlocking(true, token)
         return try {
             manager.show(conversationId)
             true
@@ -133,31 +144,30 @@ internal class OverlaySession(private val onStop: () -> Unit, private val onStee
     /** Gives touches back without hiding the overlay; never throws. */
     fun releaseTouches() {
         val manager = overlay ?: return
-        guarded("setBlocking") { manager.setBlocking(false) }
+        val token = sessionToken
+        guarded("setBlocking") { manager.setBlocking(false, token) }
     }
 
     /** Releases touches and puts the overlay in low-latency standby during a Live call; never throws. */
     fun standby() {
         val manager = overlay ?: return
-        guarded("setBlocking") { manager.setBlocking(false) }
-        guarded("standby") { manager.standby() }
-        manager.onStop = {}
-        manager.onSteer = { false }
-        standbyOverlay = manager
+        val token = sessionToken
         overlay = null
         overlayGate = null
+        standbyOverlay = manager
+        guarded("setBlocking") { manager.setBlocking(false, token) }
+        guarded("standby") { manager.standby(token) }
     }
 
     /** Releases without lingering; safe from any thread and safe to call twice. */
     fun releaseNow() {
         val manager = overlay ?: standbyOverlay ?: return
-        guarded("setBlocking") { manager.setBlocking(false) }
-        guarded("hide") { manager.hide() }
-        manager.onStop = {}
-        manager.onSteer = { false }
+        val token = sessionToken
         overlay = null
         standbyOverlay = null
         overlayGate = null
+        guarded("setBlocking") { manager.setBlocking(false, token) }
+        guarded("hide") { manager.hide(token) }
     }
 
     private companion object {
@@ -182,9 +192,18 @@ internal class OverlaySession(private val onStop: () -> Unit, private val onStee
 /**
  * Forwards to the live accessibility service's controller, which may connect after the run started.
  */
-internal object LiveDeviceController : DeviceController, VisualOnlyCapture, ScreenEventWaiter {
+internal object LiveDeviceController : DeviceController, VisualOnlyCapture, ScreenEventWaiter, CaptureFailureDetail, ActiveDisplayProbe {
     private fun device(): DeviceController =
         PhoneUseAccessibilityService.instance?.controller ?: throw ServiceUnavailableException()
+
+    override fun lastCaptureWasSecureWindow(): Boolean =
+        PhoneUseAccessibilityService.instance?.controller?.lastCaptureWasSecureWindow() == true
+
+    override fun captureCooldownRemainingMs(): Long =
+        PhoneUseAccessibilityService.instance?.controller?.captureCooldownRemainingMs() ?: 0L
+
+    override suspend fun activeDisplay(): DisplayInfo =
+        (PhoneUseAccessibilityService.instance?.controller ?: throw ServiceUnavailableException()).activeDisplay()
 
     override suspend fun snapshot(): ScreenSnapshot = device().snapshot()
     override suspend fun screenshot(): ByteArray? = device().screenshot()

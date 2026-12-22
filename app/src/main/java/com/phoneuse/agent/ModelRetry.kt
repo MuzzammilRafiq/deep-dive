@@ -26,7 +26,13 @@ internal object ModelRetry {
     fun usageLimit(e: ModelException): Boolean {
         if (e.code in USAGE_CODES) return true
         val m = e.message.orEmpty()
-        return e.status == 429 && (USAGE_CODES.any { m.contains(it) } || m.contains("usage limit", ignoreCase = true))
+        if (e.code == "RESOURCE_EXHAUSTED" && m.contains("quota", ignoreCase = true)) return true
+        return e.status == 429 && (
+            USAGE_CODES.any { m.contains(it) } ||
+                m.contains("usage limit", ignoreCase = true) ||
+                m.contains("exceeded your current quota", ignoreCase = true) ||
+                m.contains("quota exceeded", ignoreCase = true)
+            )
     }
 
     fun contextOverflow(e: ModelException): Boolean =

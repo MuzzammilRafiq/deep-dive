@@ -5,7 +5,10 @@ import com.phoneuse.i18n.tr
 import com.phoneuse.files.FileTools
 import com.phoneuse.model.ToolSpec
 import com.phoneuse.risk.RiskCategory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
+import java.io.IOException
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -24,31 +27,63 @@ internal class FileModule(private val files: FileTools?, private val gate: UserG
         val tools = files ?: return fail("모든 파일 접근 권한이 필요해요", ActionFact.Permission)
         return try {
             when (name) {
-                "list_dir" -> ok(tools.listDir(args.requireStr("path"), args.int("limit") ?: DEFAULT_LIST_LIMIT, args.int("offset") ?: 0))
-                "search_files" ->
-                    ok(tools.search(args.requireStr("query"), args.str("under") ?: "", args.int("limit") ?: DEFAULT_SEARCH_LIMIT))
-                "file_info" -> ok(tools.info(args.requireStr("path")))
-                "mkdir" -> ok(tools.mkdir(args.requireStr("path")))
-                "move_file" -> ok(tools.move(args.requireStr("from"), args.requireStr("to")))
+                "list_dir" -> {
+                    val path = args.requireStr("path")
+                    val limit = args.int("limit") ?: DEFAULT_LIST_LIMIT
+                    val offset = args.int("offset") ?: 0
+                    ok(withContext(Dispatchers.IO) { tools.listDir(path, limit, offset) })
+                }
+                "search_files" -> {
+                    val query = args.requireStr("query")
+                    val under = args.str("under") ?: ""
+                    val limit = args.int("limit") ?: DEFAULT_SEARCH_LIMIT
+                    ok(withContext(Dispatchers.IO) { tools.search(query, under, limit) })
+                }
+                "file_info" -> {
+                    val path = args.requireStr("path")
+                    ok(withContext(Dispatchers.IO) { tools.info(path) })
+                }
+                "mkdir" -> {
+                    val path = args.requireStr("path")
+                    ok(withContext(Dispatchers.IO) { tools.mkdir(path) })
+                }
+                "move_file" -> {
+                    val from = args.requireStr("from")
+                    val to = args.requireStr("to")
+                    ok(withContext(Dispatchers.IO) { tools.move(from, to) })
+                }
                 "move_files" -> {
-                    val result = tools.moveMatchingResult(args.requireStr("from_dir"), strings(args, "patterns"), args.requireStr("to_dir"))
+                    val fromDir = args.requireStr("from_dir")
+                    val patterns = strings(args, "patterns")
+                    val toDir = args.requireStr("to_dir")
+                    val result = withContext(Dispatchers.IO) { tools.moveMatchingResult(fromDir, patterns, toDir) }
                     ok(result.output, ActionFact.FilesMoved(result.moved, result.matched))
                 }
-                "copy_file" -> ok(tools.copy(args.requireStr("from"), args.requireStr("to")))
-                "rename_file" -> ok(tools.rename(args.requireStr("path"), args.requireStr("new_name")))
+                "copy_file" -> {
+                    val from = args.requireStr("from")
+                    val to = args.requireStr("to")
+                    ok(withContext(Dispatchers.IO) { tools.copy(from, to) })
+                }
+                "rename_file" -> {
+                    val path = args.requireStr("path")
+                    val newName = args.requireStr("new_name")
+                    ok(withContext(Dispatchers.IO) { tools.rename(path, newName) })
+                }
                 "trash_files" -> {
                     val paths = strings(args, "paths")
                     if (paths.isEmpty()) throw IllegalArgumentException("paths is empty")
                     if (!gate.confirm(RiskCategory.DELETE, trashSummary(paths))) {
                         ToolResult("DECLINED by user", null, null, null, fact = ActionFact.Declined)
                     } else {
-                        moveToTrash(tools, paths)
+                        withContext(Dispatchers.IO) { moveToTrash(tools, paths) }
                     }
                 }
                 else -> fail("unknown tool $name")
             }
         } catch (e: FileToolException) {
             fail(e.message ?: "file error")
+        } catch (e: IOException) {
+            fail(e.message ?: "file I/O error")
         } catch (e: IllegalArgumentException) {
             fail("invalid arguments: ${e.message}")
         }

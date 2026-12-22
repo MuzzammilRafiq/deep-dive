@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -30,7 +31,10 @@ import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okio.Buffer
+import okio.BufferedSource
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -132,14 +136,30 @@ class SettingsPlanStore(private val settings: SettingsStore) : PlanStore {
     private val json = Json { ignoreUnknownKeys = true }
 
     override suspend fun load(): PlanTokens? {
+        val sealed = settings.readRawSecret(SettingsStore.KEY_PLAN_TOKENS)
+        if (sealed == null) {
+            if (cachedTokensEntry?.settingsRef?.get() === settings) cachedTokensEntry = null
+            return null
+        }
+        cachedTokensEntry?.let { entry ->
+            if (entry.settingsRef.get() === settings && entry.sealed == sealed) return entry.tokens
+        }
         val raw = settings.readSecret(SettingsStore.KEY_PLAN_TOKENS) ?: return null
-        return runCatching { json.decodeFromString(PlanTokens.serializer(), raw) }.getOrNull()
+        val decoded = runCatching { json.decodeFromString(PlanTokens.serializer(), raw) }.getOrNull() ?: return null
+        cachedTokensEntry = CachedTokens(WeakReference(settings), sealed, decoded)
+        return decoded
     }
 
     override suspend fun save(t: PlanTokens?) {
         // Signed out or another account: the pause after a usage limit was about the one before (PlanPause).
         if (t == null || t.subject != load()?.subject) settings.setPlanPausedUntil(0)
+        if (cachedTokensEntry?.settingsRef?.get() === settings) cachedTokensEntry = null
         settings.writeSecret(SettingsStore.KEY_PLAN_TOKENS, t?.let { json.encodeToString(PlanTokens.serializer(), it) })
+        if (t != null) {
+            settings.readRawSecret(SettingsStore.KEY_PLAN_TOKENS)?.let { sealed ->
+                cachedTokensEntry = CachedTokens(WeakReference(settings), sealed, t)
+            }
+        }
     }
 
     override suspend fun registrations(): List<PlanRegistration> = REGISTRY_MUTEX.withLock { readRegistrations() }
@@ -176,7 +196,10 @@ class SettingsPlanStore(private val settings: SettingsStore) : PlanStore {
             ?: ("urn:uuid:" + UUID.randomUUID()).also { settings.writeSecret(SettingsStore.KEY_PLAN_HOST, it) }
     }
 
+    private class CachedTokens(val settingsRef: WeakReference<SettingsStore>, val sealed: String, val tokens: PlanTokens)
+
     private companion object {
+        @Volatile var cachedTokensEntry: CachedTokens? = null
         val HOST_MUTEX = Mutex()
         val REGISTRY_MUTEX = Mutex()
         val REGISTRATIONS = ListSerializer(PlanRegistration.serializer())
@@ -252,30 +275,42 @@ class PlanTokenClient(
      */
     suspend fun revoke(tokens: PlanTokens): Boolean {
         val quick = http.newBuilder().callTimeout(REVOKE_TIMEOUT_S, TimeUnit.SECONDS).build()
+        var cachedEndpoint: String? = null
         for (wait in listOf(0L) + revokeBackoffMs) {
             delay(wait)
-            val status = revokeOnce(quick, tokens)
+            val endpoint = cachedEndpoint ?: discoverRevocationEndpoint(quick)?.also { cachedEndpoint = it }
+            if (endpoint == null) continue
+            val status = revokeAt(quick, endpoint, tokens)
             if (status == 200) return true
             if (status != null && status !in 500..599) return false
         }
         return false
     }
 
-    /** The revocation's HTTP status, or null when it never got one. */
-    private suspend fun revokeOnce(client: OkHttpClient, tokens: PlanTokens): Int? = withContext(Dispatchers.IO) {
+    private suspend fun discoverRevocationEndpoint(client: OkHttpClient): String? = withContext(Dispatchers.IO) {
         try {
-            val endpoint = fetch(client, get(discoveryUrl)).str("revocation_endpoint") ?: return@withContext null
+            fetch(client, get(discoveryUrl)).str("revocation_endpoint")
+        } catch (_: AuthException) {
+            null
+        } catch (_: IOException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    /** The revocation's HTTP status, or null when it never got one. */
+    private suspend fun revokeAt(client: OkHttpClient, endpoint: String, tokens: PlanTokens): Int? = withContext(Dispatchers.IO) {
+        try {
             val form = FormBody.Builder()
                 .add("token", tokens.refreshToken)
                 .add("token_type_hint", "refresh_token")
                 .add("client_id", tokens.clientId)
                 .build()
             client.newCall(Request.Builder().url(endpoint).post(form).build()).execute().use { it.code }
-        } catch (e: AuthException) {
+        } catch (_: IOException) {
             null
-        } catch (e: IOException) {
-            null
-        } catch (e: IllegalArgumentException) {
+        } catch (_: IllegalArgumentException) {
             null
         }
     }
@@ -317,11 +352,12 @@ class PlanTokenClient(
     private suspend fun fetch(client: OkHttpClient, request: Request): JsonObject = withContext(Dispatchers.IO) {
         try {
             client.newCall(request).execute().use { r ->
-                val text = r.body?.string().orEmpty()
                 if (!r.isSuccessful) {
+                    val text = readBounded(r.body.source(), ERROR_READ_LIMIT)
                     val code = errorCode(text)
                     throw AuthException(tr("Sign-in server error (HTTP ${r.code}${code?.let { ", $it" }.orEmpty()})", "로그인 서버 오류 (HTTP ${r.code}${code?.let { ", $it" }.orEmpty()})"), r.code, code)
                 }
+                val text = readBounded(r.body.source(), RESPONSE_READ_LIMIT)
                 try {
                     json.parseToJsonElement(text).jsonObject
                 } catch (e: Exception) {
@@ -334,6 +370,17 @@ class PlanTokenClient(
             val kind = e.javaClass.simpleName.ifEmpty { "IOException" }
             throw AuthException(tr("Couldn't reach the sign-in server because of a network error ($kind)", "네트워크 오류로 로그인 서버에 연결할 수 없어요 ($kind)"), network = true)
         }
+    }
+
+    private fun readBounded(source: BufferedSource, maxBytes: Int): String {
+        val sink = Buffer()
+        var remaining = maxBytes.toLong()
+        while (remaining > 0L) {
+            val read = source.read(sink, remaining)
+            if (read < 0L) break
+            remaining -= read
+        }
+        return sink.readUtf8()
     }
 
     /** The error code only (`{"error":"x"}`, `{"error":{"code":"x"}}` or `{"code":"x"}`), letters and underscores. */
@@ -350,6 +397,8 @@ class PlanTokenClient(
         const val DEFAULT_LIFETIME_S = 3600L
         const val CLOCK_SKEW_S = 300L
         const val REVOKE_TIMEOUT_S = 8L
+        const val ERROR_READ_LIMIT = 32 * 1024
+        const val RESPONSE_READ_LIMIT = 512 * 1024
         val ID_TOKEN_REFUSED get() = tr("The sign-in token didn't check out. Please try again", "로그인 토큰을 확인하지 못했어요. 다시 시도해 주세요")
     }
 }
@@ -377,6 +426,10 @@ class PlanAuth(
     override val planUsage = true
     override val unauthorizedMessage = tr("Your ChatGPT sign-in expired. Please sign in again", "ChatGPT 로그인이 만료됐어요. 다시 로그인해 주세요")
 
+    /** Guard against an infinite refresh loop if the server issues a token with expires_in <= REFRESH_MARGIN_S. */
+    @Volatile private var lastRotatedToken: String? = null
+    @Volatile private var lastRotatedAtNs: Long = 0L
+
     /** Noted even if the caller was just stopped, and never in place of the failure it comes with. */
     override suspend fun onUsageLimit() {
         withContext(NonCancellable) { runCatching { usageLimitHit() } }
@@ -385,7 +438,11 @@ class PlanAuth(
     override suspend fun headers(): Map<String, String> {
         var tokens = store.load() ?: throw ModelException(401, unauthorizedMessage)
         if (!tokens.canUsePlan) throw ModelException(403, NOT_ENABLED, retryable = false)
-        if (tokens.expiresAt - now() <= REFRESH_MARGIN_S) tokens = refreshed(tokens.accessToken, force = false)
+        val justRotated = tokens.accessToken == lastRotatedToken &&
+            (System.nanoTime() - lastRotatedAtNs) < SHORT_EXPIRY_COOLDOWN_NS
+        if (!justRotated && tokens.expiresAt - now() <= REFRESH_MARGIN_S) {
+            tokens = refreshed(tokens.accessToken, force = false)
+        }
         return mapOf("Authorization" to "Bearer ${tokens.accessToken}")
     }
 
@@ -420,6 +477,7 @@ class PlanAuth(
                 current.refreshToken.isEmpty() || client.revoke(current)
             } finally {
                 store.save(null)
+                com.phoneuse.log.LogRedact.clear()
             }
         }
     }
@@ -449,6 +507,8 @@ class PlanAuth(
             latest ?: throw ModelException(401, unauthorizedMessage)
         } else {
             store.save(next)
+            lastRotatedToken = next.accessToken
+            lastRotatedAtNs = System.nanoTime()
             next
         }
     } catch (e: AuthException) {
@@ -464,6 +524,7 @@ class PlanAuth(
 
     companion object {
         private const val REFRESH_MARGIN_S = 300L
+        private const val SHORT_EXPIRY_COOLDOWN_NS = 60_000_000_000L
 
         /** Refresh answers that mean the sign-in is gone (from the SIWC errors page, which goes by these codes alone). */
         private val TERMINAL = setOf(
@@ -576,13 +637,27 @@ object PlanModels {
         val request = Request.Builder().url(baseUrl + "models").header("Authorization", "Bearer $accessToken").build()
         http.newCall(request).execute().use { r ->
             if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
-            parse(r.body?.string().orEmpty())
+            val sink = Buffer()
+            val source = r.body.source()
+            var remaining = 2L * 1024 * 1024
+            while (remaining > 0L) {
+                val read = source.read(sink, remaining)
+                if (read < 0L) break
+                remaining -= read
+            }
+            parse(sink.readUtf8())
         }
     }
 
     /** `{"models":[{slug, visibility}]}` keeps visibility "list" (or none given); a plain `{"data":[{id}]}` keeps every id. */
     fun parse(body: String): List<String> {
-        val root = json.parseToJsonElement(body).jsonObject
+        val root = try {
+            json.parseToJsonElement(body).jsonObject
+        } catch (e: SerializationException) {
+            throw IOException("Invalid models response: ${e.message}", e)
+        } catch (e: IllegalArgumentException) {
+            throw IOException("Invalid models response: ${e.message}", e)
+        }
         (root["models"] as? JsonArray)?.let { models ->
             return models.mapNotNull { m ->
                 val o = m as? JsonObject ?: return@mapNotNull null

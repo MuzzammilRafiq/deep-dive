@@ -12,8 +12,14 @@ import java.util.concurrent.atomic.AtomicInteger
  * failed. A run sends its whole history each step, so only the items the last call did not have are written out.
  */
 class LoggedModelClient(private val inner: ModelClient, private val options: ModelOptions) : ModelClient {
+    private val stateLock = Any()
     private var seen: Set<InputItem> = emptySet()
+    /** Track heavy image-carrying items by identity hash so old base64 screenshots are never pinned in RAM. */
+    private var seenImageHashes: Set<Int> = emptySet()
     private var instructionsSeen: String? = null
+
+    private fun hasImages(item: InputItem): Boolean =
+        item is InputItem.UserImage || (item is InputItem.UserText && item.images.isNotEmpty())
 
     override suspend fun next(
         instructions: String, input: List<InputItem>, tools: List<ToolSpec>, onTextDelta: (String) -> Unit,
@@ -52,11 +58,28 @@ class LoggedModelClient(private val inner: ModelClient, private val options: Mod
     }
 
     private fun logRequest(id: Int, instructions: String, input: List<InputItem>, tools: List<ToolSpec>) {
-        val before = seen
-        seen = Collections.newSetFromMap(IdentityHashMap<InputItem, Boolean>()).apply { addAll(input) }
-        val fresh = input.filter { it !in before }
-        val newInstructions = instructions.takeIf { it != instructionsSeen }
-        instructionsSeen = instructions
+        val (fresh, newInstructions) = synchronized(stateLock) {
+            val before = seen
+            val beforeImages = seenImageHashes
+            val nextSeen = Collections.newSetFromMap(IdentityHashMap<InputItem, Boolean>())
+            val nextImages = HashSet<Int>()
+            val newlyAdded = ArrayList<InputItem>()
+            for (item in input) {
+                if (hasImages(item)) {
+                    val h = System.identityHashCode(item)
+                    nextImages += h
+                    if (h !in beforeImages) newlyAdded += item
+                } else {
+                    nextSeen += item
+                    if (item !in before) newlyAdded += item
+                }
+            }
+            seen = nextSeen
+            seenImageHashes = nextImages
+            val ins = instructions.takeIf { it != instructionsSeen }
+            instructionsSeen = instructions
+            newlyAdded to ins
+        }
         AppLog.i(TAG) {
             buildString {
                 append("#").append(id).append(" → ").append(options.model).append(": ").append(input.size).append(" items (").append(fresh.size).append(" new), ")

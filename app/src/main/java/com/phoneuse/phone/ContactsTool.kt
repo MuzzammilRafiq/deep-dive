@@ -20,7 +20,7 @@ interface ContactsSource {
 /** find_contact. The user's own address book, so its output is not third-party text. */
 class ContactsTool(private val source: ContactsSource) {
     fun find(name: String): PhoneReply {
-        val query = name.replace(Regex("\\s+"), " ").trim()
+        val query = name.replace(WHITESPACE, " ").trim()
         if (query.isEmpty()) return PhoneReply.Failed("name required")
         if (!source.hasPermission()) return PhoneReply.PermissionNeeded(LABEL, PERMISSIONS)
         val hits = try {
@@ -50,5 +50,6 @@ class ContactsTool(private val source: ContactsSource) {
         val PERMISSIONS = listOf("android.permission.READ_CONTACTS")
         const val MAX = 10
         private const val MAX_EACH = 5
+        private val WHITESPACE = Regex("\\s+")
     }
 }

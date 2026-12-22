@@ -141,3 +141,21 @@ interface ScreenEventWaiter {
     /** Suspends until [DeviceController.screenRevision] differs from [afterRevision], or returns false on timeout. */
     suspend fun awaitScreenChange(afterRevision: Long, timeoutMs: Long): Boolean
 }
+
+/**
+ * Optional detail distinguishing an explicit Android FLAG_SECURE denial from transient screenshot timeouts or
+ * rate-limit failures, so transient errors never poison an app as protected for the rest of the run.
+ */
+interface CaptureFailureDetail {
+    fun lastCaptureWasSecureWindow(): Boolean
+    /** Remaining ms before Android accepts another screenshot without rate-limiting; 0 when ready now. */
+    fun captureCooldownRemainingMs(): Long = 0L
+}
+
+/** Lightweight foreground package + display bounds snapshot without walking the full accessibility tree. */
+data class DisplayInfo(val packageName: String?, val width: Int, val height: Int)
+
+/** Optional fast path for checking whether the same app and display orientation are still in front. */
+interface ActiveDisplayProbe {
+    suspend fun activeDisplay(): DisplayInfo
+}

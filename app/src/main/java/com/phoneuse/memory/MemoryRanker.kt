@@ -14,10 +14,12 @@ object MemoryText {
         "해줘", "알려줘", "어때", "그리고", "근데", "the", "a", "an", "and", "or", "to", "of", "is", "in",
     )
 
+    private val NON_WORD = Regex("[^\\p{L}\\p{N}]+")
+
     /** Distinct lowercase stems of [text], in order; one-letter words (except digits) are dropped. */
     fun terms(text: String): List<String> {
         val out = LinkedHashSet<String>()
-        for (raw in text.lowercase().split(Regex("[^\\p{L}\\p{N}]+"))) {
+        for (raw in text.lowercase().split(NON_WORD)) {
             if (raw.isEmpty() || raw in STOP) continue
             val stem = stem(raw)
             if (stem in STOP) continue

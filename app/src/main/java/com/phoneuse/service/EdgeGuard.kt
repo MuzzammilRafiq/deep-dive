@@ -77,13 +77,17 @@ internal object EdgeGuard {
      * other way otherwise. The center stays off the gesture strips, and moves inward so both fingers stay between the side strips.
      */
     fun pinch(x: Int, y: Int, zoomIn: Boolean, width: Int, height: Int, side: Int, top: Int, bottom: Int): Pair<Stroke, Stroke> {
-        val far = minOf((width * PINCH_FAR).toInt(), maxOf(0, (width - 1 - 2 * side) / 2))
-        val near = minOf((width * PINCH_NEAR).toInt(), far)
+        val availHalf = maxOf(0, (width - 1 - 2 * side) / 2)
+        val far = minOf((width * PINCH_FAR).toInt(), availHalf)
+        val near = minOf((width * PINCH_NEAR).toInt(), maxOf(0, far - 1))
+        val maxX = maxOf(0, width - 1)
+        val maxY = maxOf(0, height - 1)
         // Near an edge the center moves inward, so the fingers still travel their full distance.
-        val cx = x.coerceIn(side + far, maxOf(side + far, width - 1 - side - far))
-        val cy = y.coerceIn(top, maxOf(top, height - 1 - bottom))
+        val cx = x.coerceIn(side + far, maxOf(side + far, width - 1 - side - far)).coerceIn(0, maxX)
+        val cy = y.coerceIn(top, maxOf(top, height - 1 - bottom)).coerceIn(0, maxY)
         val (from, to) = if (zoomIn) near to far else far to near
-        return Stroke(cx - from, cy, cx - to, cy) to Stroke(cx + from, cy, cx + to, cy)
+        return Stroke((cx - from).coerceIn(0, maxX), cy, (cx - to).coerceIn(0, maxX), cy) to
+            Stroke((cx + from).coerceIn(0, maxX), cy, (cx + to).coerceIn(0, maxX), cy)
     }
 
     /** Each finger's distance from the center at the close and far ends of a pinch, as a share of the width. */

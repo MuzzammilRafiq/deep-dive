@@ -3,7 +3,7 @@ package com.phoneuse.ui.live
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -51,6 +51,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -60,6 +61,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
@@ -90,11 +92,17 @@ import com.phoneuse.ui.theme.PuIcons
 import com.phoneuse.ui.theme.Segmented
 import com.phoneuse.ui.theme.SendCircle
 import com.phoneuse.ui.theme.pu
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-internal fun LiveUiState.callDuration() = "${elapsedSeconds / 60}:${(elapsedSeconds % 60).toString().padStart(2, '0')}"
+internal fun LiveUiState.callDuration(nowMs: Long = System.currentTimeMillis()): String {
+    val sec = if (connectedAtMs > 0L) ((nowMs - connectedAtMs) / 1000L).coerceAtLeast(0L).toInt() else elapsedSeconds
+    return "${sec / 60}:${(sec % 60).toString().padStart(2, '0')}"
+}
 
 internal fun LiveUiState.callStatus() = when (status) {
     LiveStatus.IDLE -> tr("Ready to talk", "대화 준비 완료")
@@ -107,6 +115,7 @@ internal fun LiveUiState.callStatus() = when (status) {
 @Composable
 fun LiveVoiceScreen(
     state: LiveUiState,
+    micLevel: StateFlow<Float>,
     hasGeminiKey: Boolean,
     onStart: () -> Unit,
     onStop: () -> Unit,
@@ -135,14 +144,25 @@ fun LiveVoiceScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             if (showHeader) {
-                CallHeader(state, !shortWindow, onMinimize, onOpenSettings, onSelectTaskMode)
+                CallHeader(
+                    active = state.active,
+                    statusText = state.callStatus(),
+                    connectedAtMs = state.connectedAtMs,
+                    elapsedSeconds = state.elapsedSeconds,
+                    taskMode = state.taskMode,
+                    backendLabel = state.backendLabel,
+                    showMode = !shortWindow,
+                    onMinimize = onMinimize,
+                    onOpenSettings = onOpenSettings,
+                    onSelectTaskMode = onSelectTaskMode,
+                )
             }
             if (!hasGeminiKey && !state.active) {
                 MissingKey(onOpenSettings)
                 return@Column
             }
 
-            CallBody(state, onStart, Modifier.weight(1f))
+            CallBody(state, micLevel, onStart, Modifier.weight(1f))
 
             state.error?.let { error ->
                 Row(
@@ -184,7 +204,12 @@ fun LiveVoiceScreen(
 
 @Composable
 private fun CallHeader(
-    state: LiveUiState,
+    active: Boolean,
+    statusText: String,
+    connectedAtMs: Long,
+    elapsedSeconds: Int,
+    taskMode: LiveTaskMode,
+    backendLabel: String,
     showMode: Boolean,
     onMinimize: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -192,7 +217,7 @@ private fun CallHeader(
 ) {
     val c = pu
     Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (state.active) {
+        if (active) {
             IconBtn(PuIcons.ChevronDown, tr("Minimize call", "통화 최소화"), onMinimize)
         } else {
             Spacer(Modifier.width(44.dp))
@@ -201,29 +226,49 @@ private fun CallHeader(
             Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         ) {
-            if (state.active) Box(Modifier.size(7.dp).background(c.agentDot, CircleShape))
+            if (active) Box(Modifier.size(7.dp).background(c.agentDot, CircleShape))
             Text(
-                if (state.active && !showMode) state.callStatus() else "Gemini Live",
+                if (active && !showMode) statusText else "Gemini Live",
                 Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
                 fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.text,
             )
-            Text(state.callDuration(), style = MonoStyle, fontSize = 13.sp, color = c.textSub)
+            CallClock(connectedAtMs, elapsedSeconds, c.textSub)
         }
         IconBtn(PuIcons.Gear, tr("Settings", "설정"), onOpenSettings)
     }
     if (!showMode) return
-    val backend = state.backendLabel.ifBlank { tr("Backend", "선택한 AI") }
-    Segmented(
+    val backend = backendLabel.ifBlank { tr("Backend", "선택한 AI") }
+    val options = remember(backend) {
         listOf(
             LiveTaskMode.DIRECT to tr("Direct · Live", "직접 · Live"),
             LiveTaskMode.DELEGATE to tr("Delegate · $backend", "위임 · $backend"),
-        ),
-        state.taskMode, onSelectTaskMode,
-    )
+        )
+    }
+    Segmented(options, taskMode, onSelectTaskMode)
+}
+
+/** Isolated 1 Hz clock leaf so ticking elapsed time never recomposes the Live screen, orb, or floating bubble. */
+@Composable
+private fun CallClock(connectedAtMs: Long, fallbackSeconds: Int, color: Color) {
+    var sec by remember(connectedAtMs, fallbackSeconds) {
+        mutableStateOf(
+            if (connectedAtMs > 0L) ((System.currentTimeMillis() - connectedAtMs) / 1000L).coerceAtLeast(0L).toInt()
+            else fallbackSeconds,
+        )
+    }
+    LaunchedEffect(connectedAtMs) {
+        if (connectedAtMs <= 0L) return@LaunchedEffect
+        while (true) {
+            val elapsedMs = (System.currentTimeMillis() - connectedAtMs).coerceAtLeast(0L)
+            sec = (elapsedMs / 1000L).toInt()
+            delay((1000L - (elapsedMs % 1000L)).coerceAtLeast(50L))
+        }
+    }
+    Text("${sec / 60}:${(sec % 60).toString().padStart(2, '0')}", style = MonoStyle, fontSize = 13.sp, color = color)
 }
 
 @Composable
-private fun CallBody(state: LiveUiState, onStart: () -> Unit, modifier: Modifier) {
+private fun CallBody(state: LiveUiState, micLevel: StateFlow<Float>, onStart: () -> Unit, modifier: Modifier) {
     val c = pu
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val constrained = maxHeight < 280.dp
@@ -237,7 +282,7 @@ private fun CallBody(state: LiveUiState, onStart: () -> Unit, modifier: Modifier
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    if (showOrb) VoiceOrb(state, compact, onStart)
+                    if (showOrb) VoiceOrb(state.status, state.muted, state.active, micLevel, compact, onStart)
                     Text(
                         state.callStatus(), fontSize = if (compact) 19.sp else 26.sp,
                         lineHeight = if (compact) 24.sp else 34.sp,
@@ -290,17 +335,46 @@ private fun MissingKey(onOpenSettings: () -> Unit) {
 }
 
 @Composable
-private fun VoiceOrb(state: LiveUiState, compact: Boolean, onStart: () -> Unit) {
+private fun VoiceOrb(
+    status: LiveStatus,
+    muted: Boolean,
+    active: Boolean,
+    micLevel: StateFlow<Float>,
+    compact: Boolean,
+    onStart: () -> Unit,
+) {
     val c = pu
-    val replying = state.status == LiveStatus.SPEAKING
-    val connecting = state.status == LiveStatus.CONNECTING
-    val listening = state.status == LiveStatus.LISTENING && !state.muted
-    val warning = state.status == LiveStatus.ERROR
-    val amplitude by animateFloatAsState(
-        if (listening) state.micLevel.coerceIn(0f, 1f) else 0f,
-        spring(dampingRatio = .82f, stiffness = 300f), label = "Voice level",
-    )
-    val phase = if (state.active && (connecting || replying || listening)) {
+    val replying = status == LiveStatus.SPEAKING
+    val connecting = status == LiveStatus.CONNECTING
+    val listening = status == LiveStatus.LISTENING && !muted
+    val warning = status == LiveStatus.ERROR
+    // Read only while drawing, so that a voice does not recompose the screen many times a second.
+    val voice = remember { Animatable(0f) }
+    var voiceActive by remember { mutableStateOf(false) }
+    LaunchedEffect(listening, micLevel) {
+        val soft = spring<Float>(dampingRatio = .82f, stiffness = 300f)
+        if (listening) {
+            micLevel.collectLatest { raw ->
+                val clamped = raw.coerceIn(0f, 1f)
+                if (clamped >= 0.02f) {
+                    voiceActive = true
+                    voice.animateTo(clamped, soft)
+                } else {
+                    voice.animateTo(0f, soft)
+                    // Hold briefly across word gaps, then pause the 120 Hz infinite transition during silence.
+                    if (voiceActive) {
+                        delay(600L)
+                        voiceActive = false
+                    }
+                }
+            }
+        } else {
+            voiceActive = false
+            voice.animateTo(0f, soft)
+        }
+    }
+    val animateWave = active && (connecting || replying || (listening && voiceActive))
+    val phase = if (animateWave) {
         rememberInfiniteTransition(label = "Voice orb").animateFloat(
             0f, 1f, infiniteRepeatable(tween(if (replying) 1500 else 3000, easing = LinearEasing)), label = "Wave",
         )
@@ -310,55 +384,72 @@ private fun VoiceOrb(state: LiveUiState, compact: Boolean, onStart: () -> Unit) 
         replying || connecting -> c.accent
         else -> c.primary
     }
-    val tap = if (!state.active) {
+    val base = if (warning || muted && !replying) c.textSub else tone
+    val shine = lerp(base, if (c.dark && !replying) c.bg else Color.White, .32f)
+    val coreColors = remember(shine, base) { listOf(shine, base) }
+    val glowColors = remember(tone) { listOf(tone.copy(alpha = .18f), Color.Transparent) }
+    val tap = if (!active) {
         Modifier.clip(CircleShape).clickable(role = Role.Button, onClick = onStart)
             .semantics { contentDescription = tr("Start Live Call", "Live 통화 시작") }
     } else Modifier
     Box(Modifier.size(if (compact) 108.dp else 244.dp).then(tap), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.fillMaxSize()) {
-            val cycle = phase?.value ?: 0f
-            val angle = cycle * 2f * PI.toFloat()
-            val radius = size.minDimension / 2
-            val core = radius * (.57f + .12f * amplitude + if (replying) .035f * sin(angle) else 0f)
-            drawCircle(Brush.radialGradient(listOf(tone.copy(alpha = .18f), Color.Transparent), radius = radius))
-            if (replying || listening) {
-                repeat(3) { i ->
-                    val progress = (cycle + i / 3f) % 1f
-                    drawCircle(
-                        tone.copy(alpha = (.22f + .28f * amplitude) * (1f - progress)),
-                        core + (radius - core) * progress, style = Stroke(1.dp.toPx() * (1f + amplitude)),
-                    )
+        Box(
+            Modifier.fillMaxSize().drawWithCache {
+                val radius = size.minDimension / 2
+                val baseCore = radius * .57f
+                val drawCenter = Offset(size.width / 2f, size.height / 2f)
+                val outerGlow = Brush.radialGradient(glowColors, radius = radius)
+                // Pre-build the core gradient once at baseCore and scale in onDrawBehind (0 shader allocations/frame).
+                val coreBrush = Brush.radialGradient(
+                    coreColors, drawCenter + Offset(-.35f, -.55f) * baseCore, baseCore * 1.35f,
+                )
+                val strokeBasePx = 1.dp.toPx()
+                val idleStroke = Stroke(1.5.dp.toPx())
+                val waveStrokes = Array(11) { i -> Stroke(strokeBasePx * (1f + i * 0.1f)) }
+                onDrawBehind {
+                    val cycle = phase?.value ?: 0f
+                    val amplitude = voice.value
+                    val angle = cycle * 2f * PI.toFloat()
+                    val core = radius * (.57f + .12f * amplitude + if (replying) .035f * sin(angle) else 0f)
+                    drawCircle(outerGlow)
+                    if (replying || (listening && voiceActive)) {
+                        val stroke = waveStrokes[(amplitude * 10f).toInt().coerceIn(0, 10)]
+                        repeat(3) { i ->
+                            val progress = (cycle + i / 3f) % 1f
+                            drawCircle(
+                                tone.copy(alpha = (.22f + .28f * amplitude) * (1f - progress)),
+                                core + (radius - core) * progress, style = stroke,
+                            )
+                        }
+                    } else {
+                        drawCircle(tone.copy(alpha = if (warning) .52f else .2f), radius * .78f, style = idleStroke)
+                        if (connecting) drawCircle(tone, radius * .045f, center + Offset(cos(angle), sin(angle)) * (radius * .78f))
+                    }
+                    val coreScale = if (baseCore > 0f) core / baseCore else 1f
+                    scale(coreScale, coreScale, pivot = center) {
+                        drawCircle(coreBrush, baseCore)
+                    }
+                    if (replying) {
+                        repeat(3) { i ->
+                            val pulse = .5f + .5f * sin(angle - i * 1.2f)
+                            drawCircle(
+                                Color.White.copy(alpha = .6f + .4f * pulse), core * (.07f + .03f * pulse),
+                                center + Offset((i - 1) * core * .3f, 0f),
+                            )
+                        }
+                    } else if (listening) {
+                        repeat(5) { i ->
+                            val x = center.x + (i - 2) * core * .19f
+                            val bar = core * (.07f + (.12f + amplitude * .3f) * (.5f + .5f * sin(angle * 2 + i * 1.7f)))
+                            drawLine(
+                                c.onPrimary, Offset(x, center.y - bar), Offset(x, center.y + bar),
+                                strokeWidth = core * .085f, cap = StrokeCap.Round,
+                            )
+                        }
+                    }
                 }
-            } else {
-                drawCircle(tone.copy(alpha = if (warning) .52f else .2f), radius * .78f, style = Stroke(1.5.dp.toPx()))
-                if (connecting) drawCircle(tone, radius * .045f, center + Offset(cos(angle), sin(angle)) * (radius * .78f))
-            }
-            val base = if (warning || state.muted && !replying) c.textSub else tone
-            val shine = lerp(base, if (c.dark && !replying) c.bg else Color.White, .32f)
-            drawCircle(
-                Brush.radialGradient(
-                    listOf(shine, base), center + Offset(-.35f, -.55f) * core, core * 1.35f,
-                ), core,
-            )
-            if (replying) {
-                repeat(3) { i ->
-                    val pulse = .5f + .5f * sin(angle - i * 1.2f)
-                    drawCircle(
-                        Color.White.copy(alpha = .6f + .4f * pulse), core * (.07f + .03f * pulse),
-                        center + Offset((i - 1) * core * .3f, 0f),
-                    )
-                }
-            } else if (listening) {
-                repeat(5) { i ->
-                    val x = center.x + (i - 2) * core * .19f
-                    val bar = core * (.07f + (.12f + amplitude * .3f) * (.5f + .5f * sin(angle * 2 + i * 1.7f)))
-                    drawLine(
-                        c.onPrimary, Offset(x, center.y - bar), Offset(x, center.y + bar),
-                        strokeWidth = core * .085f, cap = StrokeCap.Round,
-                    )
-                }
-            }
-        }
+            },
+        )
         if (!listening && !replying && !connecting) {
             Icon(
                 if (warning) PuIcons.Alert else PuIcons.Mic, null,
@@ -371,13 +462,16 @@ private fun VoiceOrb(state: LiveUiState, compact: Boolean, onStart: () -> Unit) 
 @Composable
 private fun Transcript(lines: List<LiveTranscriptLine>, modifier: Modifier) {
     val listState = rememberLazyListState()
-    // The newest line can grow in place as partial speech arrives.
-    LaunchedEffect(lines.lastOrNull()) { listState.scrollToItem(0) }
+    val reversed = remember(lines) { lines.asReversed() }
+    // Keep pinned to newest speech on line additions without relaunching on every streaming word delta.
+    LaunchedEffect(lines.size, lines.lastOrNull()?.id) {
+        if (listState.firstVisibleItemIndex <= 1) listState.scrollToItem(0)
+    }
     LazyColumn(
         modifier.fillMaxWidth(), state = listState, reverseLayout = true,
         contentPadding = PaddingValues(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
     ) {
-        items(lines.asReversed(), key = { it.id }) { line ->
+        items(reversed, key = { it.id }) { line ->
             when (line.role) {
                 LiveTranscriptLine.Role.USER -> Box(Modifier.fillMaxWidth().padding(start = 36.dp), contentAlignment = Alignment.CenterEnd) {
                     Text(

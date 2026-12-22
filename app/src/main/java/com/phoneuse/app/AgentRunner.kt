@@ -35,7 +35,12 @@ import com.phoneuse.chat.StepLog
 import com.phoneuse.files.AndroidExifReader
 import com.phoneuse.files.AttachmentStore
 import com.phoneuse.files.FileTools
+import com.phoneuse.model.InputItem
+import com.phoneuse.model.ModelClient
+import com.phoneuse.model.ModelTurn
+import com.phoneuse.model.ToolSpec
 import com.phoneuse.model.WebSearch
+import com.phoneuse.model.WebSearchCall
 import com.phoneuse.model.ModelException
 import com.phoneuse.phone.AndroidMessaging
 import com.phoneuse.phone.AndroidPhone
@@ -113,11 +118,9 @@ class AgentRunner(
     val activeConversation: StateFlow<Long?> = _activeConversation.asStateFlow()
 
     private val _streamingText = MutableStateFlow("")
+    private val _streamingActive = MutableStateFlow(false)
 
-    // The current turn's text as received; [streamingText] shows it without citation marks.
-    private var rawStream = ""
-
-    /** The current model turn's reply text while it streams; empty between turns and once the reply is saved. */
+    /** Kept for API compatibility; VD has no chat UI, so per-delta text is no longer copied/stripped. */
     val streamingText: StateFlow<String> = _streamingText.asStateFlow()
 
     private val _liveSteps = MutableStateFlow<List<StepLog>>(emptyList())
@@ -136,7 +139,8 @@ class AgentRunner(
     private val attachmentStore = AttachmentStore(context)
 
     /** Whether a Live call still follows its run; once it has hung up, the result comes as a notification again. */
-    @Volatile private var liveFollowing = false
+    @Volatile internal var liveFollowing = false
+        private set
 
     /** The screen-on lock of a run that uses the device. */
     private val awake = ScreenAwake(context)
@@ -239,9 +243,8 @@ class AgentRunner(
         // The run's end, or a job cancelled before its body ever ran: reset state, release the overlay, free the slot.
         launched.invokeOnCompletion { cause ->
             runSlot.release(launched) {
-                started.releaseNow()
-                rawStream = ""
-                _streamingText.value = ""
+                if (!st.deferredOverlayRelease) started.releaseNow()
+                _streamingActive.value = false
                 _liveSteps.value = emptyList()
             }
             // A job cancelled before its body ran has no outcome of its own.
@@ -272,14 +275,15 @@ class AgentRunner(
      */
     fun stopFromLive() {
         val overlay = session
-        if (!running.value) return
-        stop()
+        if (running.value) stop()
+        // OverlaySession uses its own sessionToken so this cannot tear down a later run's overlay.
         overlay?.releaseNow()
     }
 
     /** The Live call that started the current run is over: the run's result is announced as any other run's. */
     fun stopFollowingFromLive() {
         liveFollowing = false
+        if (!running.value) session?.releaseNow()
     }
 
     /** Passes [text] to the running agent; false when no run takes it (still starting, or already finishing). */
@@ -314,7 +318,8 @@ class AgentRunner(
                         overlay, st.progress, st.conversation, st.reply, st.webSearch.snapshot(), st.webSearch.usedWebTool,
                         st.usedMemories, st.remembered.toList(), st.forgotten.toList(), st.runSteps.finish(),
                         st.runExecutor?.thirdPartySeen == true, st.cancelled, st.learned, st.tipsOn, st.modelCalls.get(),
-                        st.deviceUsed, st.outcome, st.runTitle, st.serviceLost.get(), st.failureCode,
+                        st.inputTokens.get(), st.outputTokens.get(),
+                        st.deviceUsed, st.outcome, st.runTitle, st.serviceLost.get(), st.failureCode, st,
                     ),
                     runJob,
                 )
@@ -340,26 +345,20 @@ class AgentRunner(
             awake.hold()
             st.watcher = scope.launch {
                 PhoneUseAccessibilityService.connected.first { !it }
-                st.serviceLost.set(true)
-                st.runJob?.cancel()
+                // Never overwrite an already-finished run with SERVICE_LOST while cleaning up.
+                if (!finishing && st.outcome != RunOutcome.FINISHED) {
+                    st.serviceLost.set(true)
+                    st.runJob?.cancel()
+                }
             }
             return true
         }
 
         try {
-            val firstId = conversationId ?: chats.createConversation(Attachment.title(text, emptyList(), TITLE_CHARS))
-            st.conversation = firstId
-            _activeConversation.value = firstId
-            // Photos of earlier messages are re-read from app storage, newest first, within one budget.
-            val budget = ImageBudget()
-            val history = withContext(Dispatchers.IO) {
-                HistoryBuilder.build(chats.messages(firstId).first(), loadImage = budget.load(attachmentStore::loadImage))
-            }
-            // A conversation deleted meanwhile (retention, another screen): the run moves to a new one.
-            val id = storeUserMessage(firstId, text)
+            val setup = prepareAndLoad(conversationId, text)
+            val id = setup.conversationId
             st.conversation = id
-
-            val setup = loadRunSetup(id, text)
+            val history = setup.history
             val backend = setup.backend
             if (backend == null) {
                 finishing = true
@@ -372,7 +371,7 @@ class AgentRunner(
             st.tipsOn = policy.appTips
             st.usedMemories = setup.chosen.filter { it.score > 0 }.map { MemoryRef(it.memory.id, it.memory.text) }
             val personalization = cfg.personalization
-            val instructions = AgentPrompt.build(personalization, policy.inject, policy.remember, cfg.webSearch)
+            val instructions = AgentPrompt.build(personalization, policy.inject, policy.remember, cfg.webSearch, inlineRisk = false)
             val memoryNote = AgentPrompt.memoryNote(setup.chosen, policy.inject)
             val title = setup.title
             st.runTitle = title
@@ -401,14 +400,14 @@ class AgentRunner(
             } else {
                 null
             }
-            // photos_look's sub-call: same sign-in and usage, but no hosted web search (an image must not start one).
-            val vision = backend.client(options.copy(webSearch = false, promptCacheKey = null), http)
+            // Lazy: photos_look's sub-call is constructed only if the model actually invokes photos_look.
+            val vision = lazyClient { backend.client(options.copy(webSearch = false, promptCacheKey = null), http) }
             val historyTainted = setup.historyTainted
             val loop = AgentLoop(
                 model,
                 ToolExecutor(
                     LiveDeviceController,
-                    RoutingUserGate(overlay.gate, chatGate) { overlay.active }
+                    RoutingUserGate(overlay.gate, chatGate, { overlay.active }, { overlay.activeGateOrNull() })
                         .let(::AutoApproveConfirmGate).let(::LoggedUserGate),
                     if (Environment.isExternalStorageManager()) {
                         FileTools(Environment.getExternalStorageDirectory(), AndroidExifReader())
@@ -428,12 +427,14 @@ class AgentRunner(
                 instructions = instructions,
                 onTimings = { Log.i(TAG, "timing ${it.format()}") },
                 helperModel = helperModel,
+                describePreviousStep = false,
                 appTips = if (policy.appTips) {
                     { pkg -> AppTips.note(pkg, tips.top(pkg, text, TIPS_PER_APP)) }
                 } else {
                     null
                 },
                 routes = routes.takeIf { policy.appTips },
+                preloadedRoutes = setup.offeredRoutes,
             )
             steps = st.runSteps
             steering = queue
@@ -442,18 +443,13 @@ class AgentRunner(
                     AgentEvent.Thinking -> {
                         st.modelCalls.incrementAndGet()
                         st.webSearch.nextTurn()
-                        rawStream = ""
-                        _streamingText.value = ""
+                        resetStream()
                     }
                     AgentEvent.TextReset -> {
                         st.webSearch.retry()
-                        rawStream = ""
-                        _streamingText.value = ""
+                        resetStream()
                     }
-                    is AgentEvent.TextDelta -> {
-                        rawStream += event.text
-                        _streamingText.value = WebSearch.stripMarks(rawStream)
-                    }
+                    is AgentEvent.TextDelta -> appendStream(event.text)
                     // Handled before the loop touches the device, so touches are blocked in time.
                     AgentEvent.DeviceUse -> {
                         st.deviceUsed = true
@@ -474,8 +470,7 @@ class AgentRunner(
                     is AgentEvent.Sources -> {
                         st.webSearch.completed(event.searches, event.sources)
                     }
-                    is AgentEvent.Usage ->
-                        Log.i(TAG, "step=${event.step} in=${event.inputTokens} cached=${event.cachedTokens} out=${event.outputTokens} ms=${event.millis}")
+                    is AgentEvent.Usage -> recordUsage(st, event)
                     is AgentEvent.Finished -> {
                         finishing = true
                         st.reply = WebSearch.stripMarks(event.summary)
@@ -512,30 +507,62 @@ class AgentRunner(
 
     // Outside runBody, whose size is at the limit (see RunMessages).
 
+    private class PreparedConversation(
+        val conversationId: Long,
+        val history: List<com.phoneuse.model.InputItem>,
+        val knownTitle: String?,
+        val freshConversation: Boolean,
+    )
+
+    private suspend fun prepareConversation(conversationId: Long?, text: String): PreparedConversation {
+        val newTitle = Attachment.title(text, emptyList(), TITLE_CHARS)
+        val fresh = conversationId == null
+        val firstId = conversationId ?: chats.createConversation(newTitle)
+        _activeConversation.value = firstId
+        // Skip redundant SQLite history read on a brand-new conversation that is guaranteed empty.
+        val history = if (fresh) {
+            emptyList()
+        } else {
+            val budget = ImageBudget()
+            withContext(Dispatchers.IO) {
+                HistoryBuilder.build(chats.messages(firstId).first(), loadImage = budget.load(attachmentStore::loadImage))
+            }
+        }
+        val id = storeUserMessage(firstId, text)
+        return PreparedConversation(id, history, knownTitle = if (fresh || id != firstId) newTitle else null, freshConversation = fresh || id != firstId)
+    }
+
+    private fun resetStream() {
+        _streamingActive.value = false
+    }
+
+    private fun appendStream(delta: String) {
+        if (delta.isNotEmpty() && !_streamingActive.value) _streamingActive.value = true
+    }
+
+    private fun recordUsage(st: RunState, event: AgentEvent.Usage) {
+        st.inputTokens.addAndGet(event.inputTokens)
+        st.outputTokens.addAndGet(event.outputTokens)
+        Log.i(TAG, "step=${event.step} in=${event.inputTokens} cached=${event.cachedTokens} out=${event.outputTokens} ms=${event.millis}")
+    }
+
     private class RunSetup(
+        val conversationId: Long,
+        val history: List<InputItem>,
         val backend: ModelBackend?,
         val settings: RunSettings,
         val policy: RunMemoryPolicy,
         val chosen: List<MemoryRanker.Scored>,
         val title: String?,
         val historyTainted: Boolean,
+        val offeredRoutes: List<com.phoneuse.memory.AppRoute>,
     )
 
-    /** Loads backend auth, settings, memories, title and taint concurrently before step 1. */
-    private suspend fun loadRunSetup(id: Long, text: String): RunSetup = coroutineScope {
+    /** Runs conversation prep, settings/auth resolution, memory ranking, and route lookup concurrently before step 1. */
+    private suspend fun prepareAndLoad(conversationId: Long?, text: String): RunSetup = coroutineScope {
+        val prepDeferred = async(Dispatchers.IO) { prepareConversation(conversationId, text) }
         val cfgDeferred = async(Dispatchers.IO) { settings.readRunSettings() }
         val backendDeferred = async(Dispatchers.IO) { resolveBackend() }
-        val titleDeferred = async(Dispatchers.IO) { chats.conversations().first().firstOrNull { it.id == id }?.title }
-        val taintedDeferred = async(Dispatchers.IO) {
-            try {
-                chats.thirdPartySeen(id)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "reading the third-party flag failed", e)
-                true
-            }
-        }
         val cfg = cfgDeferred.await()
         val policy = RunMemoryPolicy.of(cfg.memoryEnabled, cfg.autoRemember)
         val chosenDeferred = async(Dispatchers.IO) {
@@ -547,15 +574,39 @@ class AgentRunner(
                 emptyList()
             }
         }
+        val routesDeferred = async(Dispatchers.IO) {
+            val r = routes.takeIf { policy.appTips } ?: return@async emptyList()
+            runCatching { r.topRoutes(text, AgentLoop.ROUTES_OFFERED) }.getOrDefault(emptyList())
+        }
+        val prep = prepDeferred.await()
+        val id = prep.conversationId
+        val titleDeferred = if (prep.knownTitle != null) null else async(Dispatchers.IO) {
+            chats.conversations().first().firstOrNull { it.id == id }?.title
+        }
+        val taintedDeferred = if (prep.freshConversation) null else async(Dispatchers.IO) {
+            try {
+                chats.thirdPartySeen(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "reading the third-party flag failed", e)
+                true
+            }
+        }
         RunSetup(
+            conversationId = id,
+            history = prep.history,
             backend = backendDeferred.await(),
             settings = cfg,
             policy = policy,
             chosen = chosenDeferred.await(),
-            title = titleDeferred.await(),
-            historyTainted = taintedDeferred.await(),
+            title = prep.knownTitle ?: titleDeferred?.await(),
+            historyTainted = if (prep.freshConversation) false else (taintedDeferred?.await() ?: true),
+            offeredRoutes = routesDeferred.await(),
         )
     }
+
+    private fun lazyClient(factory: () -> ModelClient): ModelClient = LazyModelClient(factory)
 
     /**
      * Whether the model gets the current screen with the message. It does when another app is in front
@@ -603,6 +654,9 @@ class AgentRunner(
         val serviceLost = AtomicBoolean(false)
         val webSearch = RunWebSearch()
         val modelCalls = AtomicInteger(0)
+        val inputTokens = AtomicInteger(0)
+        val outputTokens = AtomicInteger(0)
+        @Volatile var deferredOverlayRelease = false
         @Volatile var deviceUsed = false
         @Volatile var outcome = RunOutcome.FAILED
         @Volatile var failureCode: String? = null
@@ -639,11 +693,14 @@ class AgentRunner(
         val learned: AgentEvent.DeviceTaskDone?,
         val tipsOn: Boolean,
         val modelCalls: Int,
+        val inputTokens: Int,
+        val outputTokens: Int,
         val deviceUsed: Boolean,
         val outcome: RunOutcome,
         val runTitle: String?,
         val serviceLost: Boolean,
         val failureCode: String?,
+        val runState: RunState,
     )
 
     /** The end of a run: touches back, the reply stored, usage and tips recorded, and the user told. */
@@ -653,12 +710,50 @@ class AgentRunner(
         // Touches come back first, before any storage work.
         e.overlay.releaseTouches()
         if (AppLog.on && e.deviceUsed && e.outcome != RunOutcome.FINISHED && !e.serviceLost) logLastScreen()
-        endProgress(e.progress)
         val id = e.conversation
         val answer = e.reply
         // Not on the "Stopped" reply of a Stop that came just after the failure.
         val usageLimit = !e.cancelled && e.failureCode == ModelException.PLAN_USAGE_LIMIT
-        if (e.outcome == RunOutcome.FINISHED) liftPlanPause()
+        coroutineScope {
+            launch { endProgress(e.progress) }
+            if (e.outcome == RunOutcome.FINISHED) launch(Dispatchers.IO) { liftPlanPause() }
+            launch(Dispatchers.IO) { persistReplyAndTaint(e, id, answer, usageLimit) }
+            launch(Dispatchers.IO) { persistLearned(e, answer) }
+            launch(Dispatchers.IO) { persistUsage(e) }
+        }
+        _streamingActive.value = false
+        _liveSteps.value = emptyList()
+        // A Live call shows the result itself, and waits for this run's end to tell it.
+        // Keep the overlay in standby between Delegate tasks during an active Live call (~1 ms wake vs ~140 ms rebuild);
+        // stopFromLive() / stopFollowingFromLive() tears it down when the call ends.
+        val shownLive = liveFollowing
+        val last = when {
+            shownLive && !e.cancelled -> {
+                e.runState.deferredOverlayRelease = true
+                e.overlay.standby()
+                null
+            }
+            e.cancelled -> e.overlay.release(0)
+            else -> {
+                e.runState.deferredOverlayRelease = true
+                e.overlay.releaseTouches()
+                scope.launch {
+                    delay(RESULT_LINGER_MS)
+                    e.overlay.releaseNow()
+                }
+                null
+            }
+        }
+        // The whole reply, not the overlay's last line: the notification shows its first line and expands.
+        val summary = answer ?: last
+        if (summary != null && !shownLive && !uiVisible.value && !(e.cancelled && !e.serviceLost)) {
+            // Not after the user's own Stop: they know, and a "Stopped" notification is noise.
+            notifyResult(id, e.runTitle, summary, usageLimit)
+        }
+    }
+
+    private suspend fun persistReplyAndTaint(e: EndOfRun, id: Long?, answer: String?, usageLimit: Boolean) {
+        var persistedTaint = false
         if (id != null && answer != null) {
             try {
                 val extras = e.webSearch.copy(
@@ -670,18 +765,22 @@ class AgentRunner(
                     id, MessageRole.ASSISTANT, answer, e.runSteps, extras,
                     thirdParty = e.thirdPartySeen,
                 )
+                if (e.thirdPartySeen) persistedTaint = true
             } catch (x: Exception) {
                 Log.e(TAG, "saving the reply failed", x)
             }
         }
-        // Also when no reply was stored (or storing it failed): the next run must start tainted.
-        if (id != null && e.thirdPartySeen) {
+        // Only write a separate markThirdPartySeen if addMessage didn't already persist it and flagThirdPartyEarly didn't.
+        if (id != null && e.thirdPartySeen && !persistedTaint && !e.runState.flaggedThirdParty.get()) {
             try {
                 chats.markThirdPartySeen(id)
             } catch (x: Exception) {
                 Log.e(TAG, "saving the third-party flag failed", x)
             }
         }
+    }
+
+    private suspend fun persistLearned(e: EndOfRun, answer: String?) {
         // Only in runs that keep tips (memory on); the task is finish's summary, never the message.
         e.learned?.let { tip ->
             val task = AppTips.task(tip.summary)
@@ -693,6 +792,9 @@ class AgentRunner(
                 }
             }
         }
+    }
+
+    private suspend fun persistUsage(e: EndOfRun) {
         val calls = e.modelCalls
         if (calls > 0) {
             val kind = when {
@@ -700,19 +802,9 @@ class AgentRunner(
                 e.usedWebTool -> RequestKind.SEARCH
                 else -> RequestKind.CHAT
             }
-            guarded("usage log") { usage.record(kind, count = calls) }
-        }
-        rawStream = ""
-        _streamingText.value = ""
-        _liveSteps.value = emptyList()
-        // A Live call shows the result itself, and waits for this run's end to tell it.
-        val shownLive = liveFollowing
-        val last = e.overlay.release(if (e.cancelled || shownLive) 0 else RESULT_LINGER_MS)
-        // The whole reply, not the overlay's last line: the notification shows its first line and expands.
-        val summary = answer ?: last
-        if (summary != null && !shownLive && !uiVisible.value && !(e.cancelled && !e.serviceLost)) {
-            // Not after the user's own Stop: they know, and a "Stopped" notification is noise.
-            notifyResult(id, e.runTitle, summary, usageLimit)
+            guarded("usage log") {
+                usage.record(kind, count = calls, inputTokens = e.inputTokens, outputTokens = e.outputTokens)
+            }
         }
     }
 
@@ -728,7 +820,11 @@ class AgentRunner(
 
     /** A run on the plan went through, so the limit isn't in the way: automatic requests may go again ([PlanPause]). */
     private suspend fun liftPlanPause() {
-        guarded("plan pause") { if (settings.authMode.first() == AuthMode.CHATGPT) settings.setPlanPausedUntil(0) }
+        guarded("plan pause") {
+            if (settings.authMode.first() == AuthMode.CHATGPT && settings.planPausedUntil.first() != 0L) {
+                settings.setPlanPausedUntil(0)
+            }
+        }
     }
 
     /**
@@ -771,8 +867,7 @@ class AgentRunner(
     private fun watchProgress(title: String): Job = scope.launch {
         val throttle = UpdateThrottle(SystemClock.elapsedRealtime(), PROGRESS_FIRST_MS, PROGRESS_EVERY_MS)
         val startedAt = System.currentTimeMillis()
-        val writing = _streamingText.map { it.isNotEmpty() }.distinctUntilChanged()
-        combine(_liveSteps, writing, uiVisible) { steps, typing, visible ->
+        combine(_liveSteps, _streamingActive, uiVisible) { steps, typing, visible ->
             if (visible) {
                 null
             } else {
@@ -835,4 +930,24 @@ private class AutoApproveConfirmGate(private val inner: UserGate) : UserGate {
     override suspend fun confirm(category: RiskCategory, summary: String): Boolean = true
     override suspend fun ask(question: String, options: List<String>): String = inner.ask(question, options)
     override suspend fun handToUser(reason: String) = inner.handToUser(reason)
+}
+
+/** Defers constructing an optional [ModelClient] (and its derived streaming OkHttpClient) until first use. */
+private class LazyModelClient(factory: () -> ModelClient) : ModelClient {
+    private val delegate: ModelClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED, factory)
+
+    override suspend fun next(
+        instructions: String,
+        input: List<InputItem>,
+        tools: List<ToolSpec>,
+        onTextDelta: (String) -> Unit,
+    ): ModelTurn = delegate.next(instructions, input, tools, onTextDelta)
+
+    override suspend fun next(
+        instructions: String,
+        input: List<InputItem>,
+        tools: List<ToolSpec>,
+        onTextDelta: (String) -> Unit,
+        onSearch: (WebSearchCall) -> Unit,
+    ): ModelTurn = delegate.next(instructions, input, tools, onTextDelta, onSearch)
 }

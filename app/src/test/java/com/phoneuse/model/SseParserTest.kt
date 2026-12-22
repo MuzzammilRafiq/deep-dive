@@ -39,4 +39,9 @@ class SseParserTest {
         p.reset()
         assertNull(p.feed(""))
     }
+
+    @Test fun stripsLeadingBomAndTrailingCarriageReturn() {
+        val events = feedAll(SseParser(), "\uFEFFevent: msg\r", "data: hello\r", "\r")
+        assertEquals(listOf(SseEvent("msg", "hello")), events)
+    }
 }

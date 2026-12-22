@@ -40,40 +40,67 @@ object CipherCodec {
 
 /** AES-256-GCM with a non-exportable AndroidKeyStore key. */
 class KeystoreSecretBox(private val alias: String = "phoneuse_secrets") : SecretBox {
+    private val keyLock = Any()
+    @Volatile private var cachedKey: SecretKey? = null
 
-    private fun key(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(alias, null) as? SecretKey)?.let { return it }
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        gen.init(
-            KeyGenParameterSpec.Builder(
-                alias,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+    private fun key(forceReload: Boolean = false): SecretKey {
+        if (!forceReload) cachedKey?.let { return it }
+        synchronized(keyLock) {
+            if (!forceReload) cachedKey?.let { return it }
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val existing = ks.getKey(alias, null) as? SecretKey
+            if (existing != null) {
+                cachedKey = existing
+                return existing
+            }
+            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            gen.init(
+                KeyGenParameterSpec.Builder(
+                    alias,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build(),
             )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build(),
-        )
-        return gen.generateKey()
+            return gen.generateKey().also { cachedKey = it }
+        }
     }
 
     override fun seal(plain: String): String {
         LogRedact.hide(plain)
-        val cipher = Cipher.getInstance(TRANSFORM)
-        cipher.init(Cipher.ENCRYPT_MODE, key())
-        val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-        return CipherCodec.encode(cipher.iv, ct)
+        fun encrypt(secretKey: SecretKey): String {
+            val cipher = Cipher.getInstance(TRANSFORM)
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+            val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            return CipherCodec.encode(cipher.iv, ct)
+        }
+        return try {
+            encrypt(key())
+        } catch (_: Exception) {
+            // Handle rare keystore reload / invalidation once before propagating.
+            cachedKey = null
+            encrypt(key(forceReload = true))
+        }
     }
 
     override fun open(sealed: String): String? {
         val (iv, ct) = CipherCodec.decode(sealed) ?: return null
-        return try {
+        fun decrypt(secretKey: SecretKey): String {
             val cipher = Cipher.getInstance(TRANSFORM)
-            cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
-            String(cipher.doFinal(ct), Charsets.UTF_8).also(LogRedact::hide)
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+            return String(cipher.doFinal(ct), Charsets.UTF_8).also(LogRedact::hide)
+        }
+        return try {
+            decrypt(key())
         } catch (_: Exception) {
-            null
+            cachedKey = null
+            try {
+                decrypt(key(forceReload = true))
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 

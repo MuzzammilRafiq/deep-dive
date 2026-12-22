@@ -120,7 +120,19 @@ class LiveDelegateBridgeTest {
         assertEquals(listOf(7L to "Text Anna"), rig.runner.sent)
         assertEquals(true, started.willContinue)
         assertEquals(LiveToolScheduling.WHEN_IDLE, started.scheduling)
-        assertEquals("ChatGPT · 0:00", rig.activity)
+        assertEquals("ChatGPT · Starting…", rig.activity)
+
+        // Activity stays static while waiting for the first step (no 1 Hz timer recomposition/notification churn).
+        var activityChanges = 0
+        val rig2 = Rig(asyncTools = true)
+        rig2.run()
+        val initialActivity = rig2.activity
+        repeat(5) {
+            rig2.tickAfter(1_000)
+            if (rig2.activity != initialActivity) activityChanges++
+        }
+        assertEquals("ChatGPT · Starting…", initialActivity)
+        assertEquals(0, activityChanges)
 
         rig.responses.clear()
         rig.runner.steps = listOf("Open Messages", "Tap Anna")

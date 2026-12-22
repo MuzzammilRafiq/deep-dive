@@ -86,10 +86,12 @@ private class TapLogNode(var window: String) : Modifier.Node(), PointerInputModi
 
     /** The innermost control at [at]; of two that overlap, the one drawn last. */
     private fun find(node: SemanticsNode, at: Offset): SemanticsNode? {
+        val bounds = node.boundsInRoot
+        if (bounds.width > 0f && bounds.height > 0f && !bounds.contains(at)) return null
         for (child in node.children.asReversed()) find(child, at)?.let { return it }
         val c = node.config
         val reacts = SemanticsActions.OnClick in c || SemanticsActions.OnLongClick in c || SemanticsActions.SetText in c || SemanticsActions.SetProgress in c
-        return node.takeIf { reacts && it.boundsInRoot.contains(at) }
+        return node.takeIf { reacts && bounds.contains(at) }
     }
 
     /** A field's name, never what is typed in it: that may be an API key. */

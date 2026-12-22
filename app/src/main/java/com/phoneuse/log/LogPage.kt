@@ -1,5 +1,7 @@
 package com.phoneuse.log
 
+import java.io.Writer
+
 /**
  * The HTML side of a log session. A page is a head followed by one row per entry, never closed, so it can be appended
  * to; browsers close it themselves. What is logged comes from screens, web pages and servers: it is always escaped, and
@@ -19,33 +21,127 @@ internal object LogPage {
         }
     }
 
-    fun row(at: String, entry: LogEntry, text: String, trace: String?, image: String?): String = buildString {
-        val body = text.trimEnd()
-        val first = body.lineSequence().first()
-        val headline = first.take(HEADLINE_MAX)
-        val more = if (first.length > HEADLINE_MAX) body else body.drop(first.length).removePrefix("\n")
-        append("<div class=\"e ").append(entry.level)
-        if (entry.section) append(" s")
-        append("\" data-t=\"").append(escape(entry.tag)).append("\"><time title=\"thread ").append(escape(entry.thread)).append("\">")
-        append(at).append("</time><b>").append(escape(entry.tag)).append("</b><div class=m><span>").append(escape(headline)).append("</span>")
-        if (more.isNotBlank()) {
-            append("<details><summary>").append(more.length).append(" more characters</summary><pre>").append(escape(more)).append("</pre></details>")
+    /** Streams HTML-escaped `s[start until end]` directly to [out] without intermediate String allocations. */
+    private fun writeEscaped(out: Writer, s: String, start: Int = 0, end: Int = s.length) {
+        var chunk = start
+        var i = start
+        while (i < end) {
+            val rep = when (s[i]) {
+                '&' -> "&amp;"
+                '<' -> "&lt;"
+                '>' -> "&gt;"
+                '"' -> "&quot;"
+                '\'' -> "&#39;"
+                else -> null
+            }
+            if (rep != null) {
+                if (i > chunk) out.write(s, chunk, i - chunk)
+                out.write(rep)
+                chunk = i + 1
+            }
+            i++
         }
-        if (trace != null) append("<details><summary>").append(escape(trace.lineSequence().first().take(HEADLINE_MAX))).append("</summary><pre>").append(escape(trace.trimEnd())).append("</pre></details>")
+        if (end > chunk) out.write(s, chunk, end - chunk)
+    }
+
+    internal fun trimmedEnd(s: String): Int {
+        var end = s.length
+        while (end > 0 && s[end - 1].isWhitespace()) end--
+        return end
+    }
+
+    internal fun firstLineEnd(s: String, limit: Int = s.length): Int {
+        var i = 0
+        while (i < limit) {
+            val c = s[i]
+            if (c == '\n' || c == '\r') return i
+            i++
+        }
+        return limit
+    }
+
+    private fun hasNonWhitespace(s: String, start: Int, end: Int): Boolean {
+        for (i in start until end) if (!s[i].isWhitespace()) return true
+        return false
+    }
+
+    /** Streams one HTML row directly to [out] without allocating intermediate row or escaped body strings. */
+    fun writeRow(out: Writer, at: String, entry: LogEntry, text: String, trace: String?, image: String?) {
+        val bodyEnd = trimmedEnd(text)
+        val firstEnd = firstLineEnd(text, bodyEnd)
+        val headlineEnd = minOf(firstEnd, HEADLINE_MAX)
+        val moreStart = when {
+            firstEnd > HEADLINE_MAX -> 0
+            firstEnd < bodyEnd && text[firstEnd] == '\r' && firstEnd + 1 < bodyEnd && text[firstEnd + 1] == '\n' -> firstEnd + 2
+            firstEnd < bodyEnd && (text[firstEnd] == '\n' || text[firstEnd] == '\r') -> firstEnd + 1
+            else -> firstEnd
+        }
+        out.write("<div class=\"e ")
+        out.write(entry.level.code)
+        if (entry.section) out.write(" s")
+        out.write("\" data-t=\"")
+        writeEscaped(out, entry.tag)
+        out.write("\"><time title=\"thread ")
+        writeEscaped(out, entry.thread)
+        out.write("\">")
+        out.write(at)
+        out.write("</time><b>")
+        writeEscaped(out, entry.tag)
+        out.write("</b><div class=m><span>")
+        writeEscaped(out, text, 0, headlineEnd)
+        out.write("</span>")
+        if (moreStart < bodyEnd && hasNonWhitespace(text, moreStart, bodyEnd)) {
+            out.write("<details><summary>")
+            out.write((bodyEnd - moreStart).toString())
+            out.write(" more characters</summary><pre>")
+            writeEscaped(out, text, moreStart, bodyEnd)
+            out.write("</pre></details>")
+        }
+        if (trace != null) {
+            val traceEnd = trimmedEnd(trace)
+            val traceFirstEnd = minOf(firstLineEnd(trace, traceEnd), HEADLINE_MAX)
+            out.write("<details><summary>")
+            writeEscaped(out, trace, 0, traceFirstEnd)
+            out.write("</summary><pre>")
+            writeEscaped(out, trace, 0, traceEnd)
+            out.write("</pre></details>")
+        }
         if (image != null) {
-            append("<figure><img loading=lazy alt=\"\" src=\"").append(escape(image)).append("\">")
-            entry.touch?.let { append(mark(it)) }
-            append("</figure>")
+            out.write("<figure><img loading=lazy alt=\"\" src=\"")
+            writeEscaped(out, image)
+            out.write("\">")
+            entry.touch?.let { writeMark(out, it) }
+            out.write("</figure>")
         }
-        append("</div></div>\n")
+        out.write("</div></div>\n")
     }
 
     /** A ring where the finger went down, and a line to where it went up. */
-    private fun mark(t: LogTouch): String = buildString {
+    private fun writeMark(out: Writer, t: LogTouch) {
         val r = maxOf(t.width, t.height) / 40
-        append("<svg viewBox=\"0 0 ").append(t.width).append(' ').append(t.height).append("\">")
-        if (t.x2 != null && t.y2 != null) append("<path d=\"M").append(t.x).append(' ').append(t.y).append('L').append(t.x2).append(' ').append(t.y2).append("\"/>")
-        append("<circle cx=").append(t.x).append(" cy=").append(t.y).append(" r=").append(r).append(" /></svg>")
+        out.write("<svg viewBox=\"0 0 ")
+        out.write(t.width.toString())
+        out.write(' '.code)
+        out.write(t.height.toString())
+        out.write("\">")
+        if (t.x2 != null && t.y2 != null) {
+            out.write("<path d=\"M")
+            out.write(t.x.toString())
+            out.write(' '.code)
+            out.write(t.y.toString())
+            out.write('L'.code)
+            out.write(t.x2.toString())
+            out.write(' '.code)
+            out.write(t.y2.toString())
+            out.write("\"/>")
+        }
+        out.write("<circle cx=")
+        out.write(t.x.toString())
+        out.write(" cy=")
+        out.write(t.y.toString())
+        out.write(" r=")
+        out.write(r.toString())
+        out.write(" /></svg>")
     }
 
     fun head(title: String, nonce: String): String = """<!doctype html><html lang=en><head><meta charset=utf-8>

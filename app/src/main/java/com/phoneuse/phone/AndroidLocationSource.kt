@@ -56,6 +56,8 @@ class AndroidLocationSource(context: Context) : LocationSource {
     )
 
     private companion object {
-        val EXECUTOR = Executors.newSingleThreadExecutor()
+        val EXECUTOR = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "vd-location").apply { isDaemon = true }
+        }
     }
 }

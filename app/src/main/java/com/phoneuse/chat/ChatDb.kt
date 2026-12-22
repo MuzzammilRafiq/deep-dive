@@ -12,6 +12,13 @@ class ChatDb private constructor(context: Context) : SQLiteOpenHelper(context, N
     val readable: SQLiteDatabase get() = readableDatabase
     val writable: SQLiteDatabase get() = writableDatabase
 
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
+        db.rawQuery("PRAGMA synchronous = NORMAL", null).close()
+        db.rawQuery("PRAGMA busy_timeout = 5000", null).close()
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         ChatDbSchema.create.forEach(db::execSQL)
     }

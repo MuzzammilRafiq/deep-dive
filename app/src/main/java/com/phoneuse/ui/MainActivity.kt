@@ -188,14 +188,6 @@ private fun AppRoot(
 
     var screen by rememberSaveable { mutableStateOf(Screen.LIVE) }
     LaunchedEffect(screen) { AppLog.i("touch") { "the app shows ${screen.name}" } }
-    if (screen == Screen.LIVE) {
-        LaunchedEffect(Unit) {
-            AppGraph.uiVisible.collect { AppGraph.liveScreenVisible.value = it }
-        }
-        DisposableEffect(Unit) {
-            onDispose { AppGraph.liveScreenVisible.value = false }
-        }
-    }
     var sheetOpen by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(liveRequested) {
         if (liveRequested) {
@@ -206,19 +198,18 @@ private fun AppRoot(
     }
     var accountVersion by remember { mutableIntStateOf(0) }
 
-    val model by settings.model.collectAsState(SettingsStore.DEFAULT_MODEL)
-    val modelAuto by settings.modelAuto.collectAsState(true)
-    val fast by settings.fastMode.collectAsState(SettingsStore.DEFAULT_FAST_MODE)
-    val effort by settings.reasoningEffort.collectAsState(ReasoningEffort.MEDIUM)
     val authMode by settings.authMode.collectAsState(null)
-    // The chosen provider's presets and, with its key, the models its own endpoint lists.
-    val modelChoices by produceState(ModelChoices(), authMode, accountVersion) {
+    var settingsOpened by rememberSaveable { mutableStateOf(false) }
+    if (screen != Screen.LIVE || sheetOpen) settingsOpened = true
+    // Defer network model catalog fetch until Settings or ModelSheet is first opened; latch so revisiting Settings never refetches.
+    val modelChoices by produceState(ModelChoices(), authMode, accountVersion, settingsOpened) {
         val mode = authMode ?: return@produceState
         val base = ModelChoices(
             presets = ModelProviders.presets(mode), defaultModel = ModelProviders.defaultModel(mode),
             fastSupported = ModelProviders.supportsFast(mode),
         )
         value = base
+        if (!settingsOpened) return@produceState
         // The plan sign-in lists the account's own models.
         val key = if (mode == com.phoneuse.app.AuthMode.CHATGPT) {
             val plan = com.phoneuse.auth.SettingsPlanStore(settings).load() ?: return@produceState
@@ -247,35 +238,10 @@ private fun AppRoot(
             shown.copy(listError = tr("Couldn't load the model list: ", "모델 목록을 불러오지 못했어요: ") + (e.message ?: e.javaClass.simpleName).take(120))
         }
     }
-    val webSearch by settings.webSearch.collectAsState(true)
-    val memoryOn by settings.memoryEnabled.collectAsState(true)
-    val autoRemember by settings.autoRemember.collectAsState(true)
-    val personalization by settings.personalization.collectAsState(Personalization())
-    val memories by remember { AppGraph.memories.observe() }.collectAsState(null)
-    val account by produceState(AccountInfo(), accountVersion, resumeTick, authMode) {
+    val account by produceState(AccountInfo(), accountVersion, resumeTick, authMode, settingsOpened) {
+        if (!settingsOpened) return@produceState
         // Off the main thread: reading the sign-in decrypts with the Keystore.
         value = runCatching { withContext(Dispatchers.Default) { loadAccount(settings) } }.getOrDefault(value)
-    }
-    val liveState = AppGraph.live.state.collectAsState()
-    // Null until it is read, so the missing-key notice does not flash at every start.
-    val geminiKey by remember(settings) {
-        settings.providerKey(AuthMode.GEMINI).map<String, Boolean?> { it.isNotBlank() }.flowOn(Dispatchers.IO)
-    }.collectAsState(null)
-    val hasGeminiKey = geminiKey != false
-    var micDenied by rememberSaveable { mutableStateOf(false) }
-    // A call without a conversation: the first delegated task starts one.
-    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        micDenied = !granted
-        if (granted && screen == Screen.LIVE && !liveState.value.active) AppGraph.live.start(null)
-    }
-    fun startLive() {
-        if (liveState.value.active || geminiKey != true) return
-        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            micDenied = false
-            AppGraph.live.start(null)
-        } else {
-            micPermission.launch(Manifest.permission.RECORD_AUDIO)
-        }
     }
 
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -290,6 +256,148 @@ private fun AppRoot(
     BackHandler(enabled = screen == Screen.USAGE || screen == Screen.MEMORY) { screen = Screen.SETTINGS }
 
     val topInsets = WindowInsets.statusBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+
+    when (screen) {
+        Screen.LIVE -> LiveHost(
+            settings = settings,
+            authMode = authMode,
+            onOpenSettings = { screen = Screen.SETTINGS },
+            onMinimize = onMinimize,
+        )
+        Screen.SETTINGS, Screen.MEMORY -> SettingsMemoryHost(
+            settings = settings,
+            theme = theme,
+            resumeTick = resumeTick,
+            screen = screen,
+            topInsets = topInsets,
+            account = account,
+            modelChoices = modelChoices,
+            sheetOpen = sheetOpen,
+            onAccountChanged = { accountVersion++ },
+            onOpenModelSheet = { sheetOpen = true },
+            onDismissModelSheet = { sheetOpen = false },
+            onNavigate = { screen = it },
+        )
+        Screen.USAGE -> Box(Modifier.fillMaxSize().background(c.bg).windowInsetsPadding(topInsets), contentAlignment = Alignment.TopCenter) {
+            UsageScreen(
+                settings = settings,
+                usage = AppGraph.usage,
+                onBack = { screen = Screen.SETTINGS },
+                modifier = Modifier.widthIn(max = 640.dp),
+            )
+        }
+    }
+}
+
+/** Isolates high-frequency Live state updates so transcript deltas never recompose AppRoot or Settings. */
+@Composable
+private fun LiveHost(
+    settings: SettingsStore,
+    authMode: AuthMode?,
+    onOpenSettings: () -> Unit,
+    onMinimize: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(Unit) {
+        AppGraph.uiVisible.collect { AppGraph.liveScreenVisible.value = it }
+    }
+    DisposableEffect(Unit) {
+        onDispose { AppGraph.liveScreenVisible.value = false }
+    }
+    val liveState by AppGraph.live.state.collectAsState()
+    // Null until it is read, so the missing-key notice does not flash at every start.
+    val geminiKey by remember(settings) {
+        settings.providerKey(AuthMode.GEMINI).map<String, Boolean?> { it.isNotBlank() }.flowOn(Dispatchers.IO)
+    }.collectAsState(null)
+    val hasGeminiKey = geminiKey != false
+    var micDenied by rememberSaveable { mutableStateOf(false) }
+    // A call without a conversation: the first delegated task starts one.
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        micDenied = !granted
+        if (granted && !liveState.active) AppGraph.live.start(null)
+    }
+    fun launchLiveWithPermission() {
+        if (liveState.active) return
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            micDenied = false
+            AppGraph.live.start(null)
+        } else {
+            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+    fun startLive() {
+        if (liveState.active) return
+        when (geminiKey) {
+            true -> launchLiveWithPermission()
+            false -> return
+            null -> scope.launch {
+                val hasKey = withContext(Dispatchers.IO) { settings.providerKey(AuthMode.GEMINI).first().isNotBlank() }
+                if (hasKey) launchLiveWithPermission()
+            }
+        }
+    }
+
+    val call = if (liveState.backendLabel.isBlank()) {
+        liveState.copy(backendLabel = if (authMode == AuthMode.GEMINI) "Gemini" else "ChatGPT")
+    } else liveState
+    val display = if (micDenied && !call.active) {
+        call.copy(
+            status = LiveStatus.ERROR,
+            error = tr(
+                "Allow microphone access for Live. If no prompt appears, enable it in Android app permissions.",
+                "Live에 마이크 권한을 허용하세요. 요청이 표시되지 않으면 Android 앱 권한에서 허용하세요.",
+            ),
+        )
+    } else call
+    Box(Modifier.fillMaxSize().background(pu.bg)) {
+        LiveVoiceScreen(
+            state = display,
+            micLevel = AppGraph.live.micLevel,
+            hasGeminiKey = hasGeminiKey,
+            onStart = { startLive() },
+            onStop = { AppGraph.live.stop() },
+            onToggleMute = { AppGraph.live.toggleMute() },
+            onInterrupt = { AppGraph.live.interrupt() },
+            onSendText = { AppGraph.live.sendText(it) },
+            onAnswerApproval = { AppGraph.live.answerApproval(it) },
+            onSelectTaskMode = { AppGraph.live.setTaskMode(it) },
+            onOpenSettings = onOpenSettings,
+            onMinimize = onMinimize,
+        )
+    }
+}
+
+/** Collects Settings/Memory DataStore flows only while Settings or Memory is open, never on the Live home screen. */
+@Composable
+private fun SettingsMemoryHost(
+    settings: SettingsStore,
+    theme: ThemeMode,
+    resumeTick: Int,
+    screen: Screen,
+    topInsets: WindowInsets,
+    account: AccountInfo,
+    modelChoices: ModelChoices,
+    sheetOpen: Boolean,
+    onAccountChanged: () -> Unit,
+    onOpenModelSheet: () -> Unit,
+    onDismissModelSheet: () -> Unit,
+    onNavigate: (Screen) -> Unit,
+) {
+    val c = pu
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val model by settings.model.collectAsState(SettingsStore.DEFAULT_MODEL)
+    val modelAuto by settings.modelAuto.collectAsState(true)
+    val fast by settings.fastMode.collectAsState(SettingsStore.DEFAULT_FAST_MODE)
+    val effort by settings.reasoningEffort.collectAsState(ReasoningEffort.MEDIUM)
+    val webSearch by settings.webSearch.collectAsState(true)
+    val memoryOn by settings.memoryEnabled.collectAsState(true)
+    val autoRemember by settings.autoRemember.collectAsState(true)
+    val personalization by settings.personalization.collectAsState(Personalization())
+    val memories by produceState<List<com.phoneuse.memory.Memory>?>(null) {
+        AppGraph.memories.observe().collect { value = it }
+    }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(c.bg)) {
         val wide = maxWidth >= WIDE
@@ -306,45 +414,19 @@ private fun AppRoot(
             resumeTick = resumeTick,
             webSearch = webSearch,
             memory = MemorySettings(memoryOn, autoRemember, memories?.size ?: 0, personalization),
-            onAccountChanged = { accountVersion++ },
-            onOpenModelSheet = { sheetOpen = true },
-            onOpenUsage = { screen = Screen.USAGE },
-            onOpenMemory = { screen = Screen.MEMORY },
+            onAccountChanged = onAccountChanged,
+            onOpenModelSheet = onOpenModelSheet,
+            onOpenUsage = { onNavigate(Screen.USAGE) },
+            onOpenMemory = { onNavigate(Screen.MEMORY) },
             // The run is stopped and waited for first, and the wipe runs in the process scope (AppGraph.wipeAll).
             onDeleteAll = { com.phoneuse.app.FullWipe.resultText(AppGraph.wipeAll(context)) },
-            onBack = { screen = Screen.LIVE },
+            onBack = { onNavigate(Screen.LIVE) },
             modifier = modifier,
             onExport = { com.phoneuse.chat.ChatExport.saveToDownloads(context, AppGraph.chats) },
             countExpired = { days -> AppGraph.expiredConversations(days) },
         )
 
         when (screen) {
-            Screen.LIVE -> {
-                val session = liveState.value
-                val call = if (session.backendLabel.isBlank()) {
-                    session.copy(backendLabel = if (authMode == AuthMode.GEMINI) "Gemini" else "ChatGPT")
-                } else session
-                val display = if (micDenied && !call.active) {
-                    call.copy(
-                        status = LiveStatus.ERROR,
-                        error = tr("Allow microphone access for Live. If no prompt appears, enable it in Android app permissions.",
-                            "Live에 마이크 권한을 허용하세요. 요청이 표시되지 않으면 Android 앱 권한에서 허용하세요."),
-                    )
-                } else call
-                LiveVoiceScreen(
-                    state = display,
-                    hasGeminiKey = hasGeminiKey,
-                    onStart = { startLive() },
-                    onStop = { AppGraph.live.stop() },
-                    onToggleMute = { AppGraph.live.toggleMute() },
-                    onInterrupt = { AppGraph.live.interrupt() },
-                    onSendText = { AppGraph.live.sendText(it) },
-                    onAnswerApproval = { AppGraph.live.answerApproval(it) },
-                    onSelectTaskMode = { AppGraph.live.setTaskMode(it) },
-                    onOpenSettings = { screen = Screen.SETTINGS },
-                    onMinimize = onMinimize,
-                )
-            }
             Screen.SETTINGS -> Box(Modifier.fillMaxSize().windowInsetsPadding(topInsets), contentAlignment = Alignment.TopCenter) {
                 settingsPane(Modifier.widthIn(max = 640.dp))
             }
@@ -368,19 +450,12 @@ private fun AppRoot(
                         store = AppGraph.memories,
                         memoryOn = memoryOn,
                         onMemoryOn = { v -> scope.launch { settings.setMemoryEnabled(v) } },
-                        onBack = { screen = Screen.SETTINGS },
+                        onBack = { onNavigate(Screen.SETTINGS) },
                         modifier = Modifier.widthIn(max = 640.dp),
                     )
                 }
             }
-            Screen.USAGE -> Box(Modifier.fillMaxSize().windowInsetsPadding(topInsets), contentAlignment = Alignment.TopCenter) {
-                UsageScreen(
-                    settings = settings,
-                    usage = AppGraph.usage,
-                    onBack = { screen = Screen.SETTINGS },
-                    modifier = Modifier.widthIn(max = 640.dp),
-                )
-            }
+            else -> Unit
         }
     }
 
@@ -394,7 +469,7 @@ private fun AppRoot(
             onAuto = { scope.launch { settings.setModelAuto() } },
             onFast = { scope.launch { settings.setFastMode(it) } },
             onEffort = { scope.launch { settings.setReasoningEffort(it) } },
-            onDismiss = { sheetOpen = false },
+            onDismiss = onDismissModelSheet,
             choices = modelChoices,
         )
     }

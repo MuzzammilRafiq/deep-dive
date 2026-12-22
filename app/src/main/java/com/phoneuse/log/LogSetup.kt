@@ -38,7 +38,7 @@ object LogSetup {
     private const val ZIP = "application/zip"
 
     private val lock = Any()
-    private var store: LogStore? = null
+    @Volatile private var store: LogStore? = null
     private var hooked = false
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -51,41 +51,69 @@ object LogSetup {
         if (on) open(app, "the log was turned on in Settings") else close()
     }
 
-    /** First thing in the process, so that whatever goes wrong next is in the log. */
+    /** First thing in the process: registers hooks in memory, then resolves prefs and disk off the main thread. */
     fun start(app: Application) {
-        if (enabled(app)) open(app, "the app's process started")
+        synchronized(lock) { hook(app) }
+        kotlin.concurrent.thread(name = "vd-log-init", isDaemon = true) {
+            if (enabled(app)) openOnWorker(app, "the app's process started")
+        }
     }
 
     /** Where the sessions are. The app's external folder: `adb pull` reaches it, other apps do not. */
     fun root(context: Context): File = File(context.getExternalFilesDir(null) ?: context.filesDir, "logs")
 
-    private fun open(app: Application, why: String) = synchronized(lock) {
-        if (store != null) return@synchronized
-        val next = LogStore(root(app), about(app), mirror = { level, tag, line ->
-            AndroidLog.println(PRIORITIES.getValue(level), "VD.$tag", line.take(LOGCAT_LINE))
-        })
-        store = next
-        AppLog.install(next)
-        AppLog.section("app") { "$why (pid ${Process.myPid()})\n${phoneState(app)}" }
-        hook(app)
-        kotlin.concurrent.thread(name = "vd-past-exits", isDaemon = true) { logPastExits(app) }
+    private fun open(app: Application, why: String) {
+        if (openSync(app)) {
+            // Collect phoneState (7+ system Binder IPCs) and past exit reasons off the caller thread.
+            kotlin.concurrent.thread(name = "vd-log-init", isDaemon = true) {
+                logStartDetails(app, why)
+            }
+        }
     }
 
-    private fun close() = synchronized(lock) {
-        AppLog.i("app") { "the log was turned off in Settings" }
-        AppLog.install(null)
-        store?.close()
-        store = null
+    private fun openOnWorker(app: Application, why: String) {
+        if (openSync(app)) logStartDetails(app, why)
+    }
+
+    private fun openSync(app: Application): Boolean {
+        val logRoot = root(app)
+        val info = about(app)
+        return synchronized(lock) {
+            if (store != null || !enabled(app)) return false
+            val next = LogStore(logRoot, info, mirror = { level, tag, line ->
+                AndroidLog.println(PRIORITIES.getValue(level), "VD.$tag", line.take(LOGCAT_LINE))
+            })
+            store = next
+            AppLog.install(next)
+            hook(app)
+            true
+        }
+    }
+
+    private fun logStartDetails(app: Application, why: String) {
+        AppLog.section("app") { "$why (pid ${Process.myPid()})\n${phoneState(app)}" }
+        logPastExits(app)
+    }
+
+    private fun close() {
+        val closing = synchronized(lock) {
+            val current = store ?: return
+            AppLog.i("app") { "the log was turned off in Settings" }
+            AppLog.install(null)
+            store = null
+            current
+        }
+        closing.close()
     }
 
     /** Puts everything logged so far on disk, before the files are read. */
     fun flush() {
-        synchronized(lock) { store }?.flush()
+        store?.flush()
     }
 
     /** Deletes every log and shared copy; logging goes on in a new session if it is on. */
     fun clear(context: Context) {
-        val open = synchronized(lock) { store }
+        val open = store
         if (open != null) open.clear() else LogStore.sessions(root(context)).forEach { it.deleteRecursively() }
         shared(context).deleteRecursively()
     }
@@ -145,7 +173,8 @@ object LogSetup {
         val before = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, e ->
             AppLog.e("crash", e) { "the app crashed on thread ${thread.name}" }
-            synchronized(lock) { store }?.flush(FLUSH_ON_CRASH_MS)
+            // Read @Volatile store without taking lock so a crash while lock is held can never deadlock.
+            store?.flush(FLUSH_ON_CRASH_MS)
             before?.uncaughtException(thread, e)
         }
         app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {

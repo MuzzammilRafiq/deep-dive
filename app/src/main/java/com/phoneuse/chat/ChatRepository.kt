@@ -56,7 +56,7 @@ object StepsCodec {
             if (step.detail == null) add(step.text)
             else addJsonObject {
                 put("text", step.text)
-                step.detail?.let { put("detail", it) }
+                put("detail", step.detail)
                 step.observation?.let { put("observation", it) }
             }
         }

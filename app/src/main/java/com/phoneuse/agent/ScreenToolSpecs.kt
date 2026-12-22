@@ -20,7 +20,10 @@ internal const val MAX_LINK_LABEL_LENGTH = 120
 
 private val direction = enumProp("Scroll direction.", listOf("up", "down", "left", "right"))
 
-private val batchActions = buildJsonObject {
+private const val BATCH_RISK_SENTENCE =
+    "A step that pays, sends, deletes or changes a setting carries risk and effect in its args like the single tool. "
+
+private fun batchActions(inlineRisk: Boolean) = buildJsonObject {
     put("type", "array")
     put(
         "description",
@@ -29,8 +32,9 @@ private val batchActions = buildJsonObject {
             "A step that names an element uses args.index (on the screen you saw) or " +
             "args.target, the element's visible label (button text, tab name, field hint). target works on screens " +
             "you have not seen yet: the step waits up to 3 s for the label to appear, so one batch can run through " +
-            "several screens. A step that pays, sends, deletes or changes a setting carries risk and effect in its " +
-            "args like the single tool. Stops where a target never appears, an index is gone or a step fails, and " +
+            "several screens. " +
+            (if (inlineRisk) BATCH_RISK_SENTENCE else "") +
+            "Stops where a target never appears, an index is gone or a step fails, and " +
             "returns the screen there.",
     )
     putJsonObject("items") {
@@ -45,6 +49,9 @@ private val batchActions = buildJsonObject {
         }
     }
 }
+
+private val batchActions = batchActions(inlineRisk = true)
+private val batchActionsNoRisk = batchActions(inlineRisk = false)
 
 internal object ScreenToolSpecs {
     val all: List<ToolSpec> = listOf(
@@ -226,4 +233,21 @@ internal object ScreenToolSpecs {
             schema(props = mapOf("screenshot" to prop("boolean", "Also capture a screenshot."))),
         ),
     )
+
+    private val riskPropKeys = RiskJudge.PROPS.keys
+
+    /** Static tool list with dead inline risk properties omitted when `inlineRisk` is off. */
+    val withoutInlineRisk: List<ToolSpec> = all.map { spec ->
+        when {
+            spec.name == "batch" -> spec.copy(parameters = schema(required = listOf("actions"), props = mapOf("actions" to batchActionsNoRisk)))
+            spec.name in RiskJudge.JUDGED_TOOLS -> {
+                val props = spec.parameters["properties"] as? kotlinx.serialization.json.JsonObject ?: return@map spec
+                val filtered = kotlinx.serialization.json.JsonObject(props.filterKeys { it !in riskPropKeys })
+                spec.copy(parameters = kotlinx.serialization.json.JsonObject(spec.parameters + ("properties" to filtered)))
+            }
+            else -> spec
+        }
+    }
+
+    fun forInlineRisk(inlineRisk: Boolean): List<ToolSpec> = if (inlineRisk) all else withoutInlineRisk
 }

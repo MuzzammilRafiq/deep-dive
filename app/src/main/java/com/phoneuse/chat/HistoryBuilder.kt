@@ -26,6 +26,14 @@ object HistoryBuilder {
         val kept = ArrayList<InputItem>()
         var used = 0
         for (message in messages.asReversed()) {
+            // Skip disk image loading & budget spend when the message's own text already overflows the character budget.
+            if (kept.isNotEmpty() && message.role == MessageRole.USER) {
+                val withContent = message.id in recent
+                val minTextChars = message.text.length + message.attachments.sumOf { a ->
+                    if (a.kind == AttachmentKind.TEXT && withContent) (a.text?.length ?: 0) else 0
+                }
+                if (used + minTextChars > maxChars) break
+            }
             val user = if (message.role == MessageRole.USER) {
                 userItem(message.text, message.attachments, message.id in recent, loadImage)
             } else {

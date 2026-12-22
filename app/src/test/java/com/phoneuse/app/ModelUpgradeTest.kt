@@ -41,4 +41,8 @@ class ModelUpgradeTest {
     @Test fun geminiIdsMayCarryTheModelsPrefix() {
         assertEquals("models/gemini-3.5-flash", ModelUpgrade.newest("gemini-3-flash", listOf("models/gemini-3-flash", "models/gemini-3.5-flash")))
     }
+
+    @Test fun hugeNumericTokenDoesNotThrowNumberFormatException() {
+        assertNull(ModelUpgrade.newest("gpt-6-sol", listOf("gpt-99999999999999999999-sol", "gpt-6-sol")))
+    }
 }

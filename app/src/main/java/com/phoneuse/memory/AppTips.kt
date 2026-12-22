@@ -24,6 +24,8 @@ interface AppTipStore {
 
 object AppTips {
     private val QUOTED = Regex("\"[^\"]*\"|'[^']*'|“[^”]*”|‘[^’]*’|「[^」]*」")
+    private val WHITESPACE = Regex("\\s+")
+    private val FIRST_SENTENCE = Regex("^.*?[.!?。](\\s|$)")
 
     /**
      * The task as kept in a tip: the first sentence of finish's [summary], quoted parts (often the text that was
@@ -31,24 +33,27 @@ object AppTips {
      */
     fun task(summary: String): String? {
         val first = summary.lineSequence().firstOrNull { it.isNotBlank() } ?: return null
-        val cleaned = QUOTED.replace(first, "…").replace(Regex("\\s+"), " ").trim()
-        val sentence = Regex("^.*?[.!?。](\\s|$)").find(cleaned)?.value?.trim() ?: cleaned
+        val cleaned = QUOTED.replace(first, "…").replace(WHITESPACE, " ").trim()
+        val sentence = FIRST_SENTENCE.find(cleaned)?.value?.trim() ?: cleaned
         return sentence.take(AppTipStore.MAX_TASK).trim().takeIf { it.isNotEmpty() }
     }
 
     /** Ranks [tips] for [query] by the terms their task and steps share with it, newer first among equals. */
     fun rank(query: String, tips: List<AppTip>, n: Int): List<AppTip> {
         val terms = MemoryText.terms(query)
-        return tips.sortedWith(
-            compareByDescending<AppTip> { t -> terms.count { it in (t.task + " " + t.steps).lowercase() } }
-                .thenByDescending { it.createdAt }
-                .thenByDescending { it.id },
-        ).take(n)
+        return tips.map { t ->
+            val hay = (t.task + " " + t.steps).lowercase()
+            t to terms.count { it in hay }
+        }.sortedWith(
+            compareByDescending<Pair<AppTip, Int>> { it.second }
+                .thenByDescending { it.first.createdAt }
+                .thenByDescending { it.first.id },
+        ).take(n).map { it.first }
     }
 
     /** Actions of a run joined into one line, cut to [AppTipStore.MAX_STEPS]. */
     fun steps(actions: List<String>): String {
-        val line = actions.joinToString(" → ") { it.replace(Regex("\\s+"), " ").trim() }
+        val line = actions.joinToString(" → ") { it.replace(WHITESPACE, " ").trim() }
         return if (line.length <= AppTipStore.MAX_STEPS) line else line.take(AppTipStore.MAX_STEPS - 1) + "…"
     }
 

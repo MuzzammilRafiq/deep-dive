@@ -9,13 +9,14 @@ import android.os.Looper
 import com.phoneuse.log.TapLogged
 import com.phoneuse.log.AppLog
 import com.phoneuse.log.Log
+import android.view.Display
 import android.view.Gravity
 import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -39,6 +40,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +55,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -69,7 +72,6 @@ import com.phoneuse.live.LiveTranscriptLine
 import com.phoneuse.live.LiveUiState
 import com.phoneuse.service.PhoneUseAccessibilityService
 import com.phoneuse.ui.MainActivity
-import com.phoneuse.ui.live.callStatus
 import com.phoneuse.ui.theme.IconBtn
 import com.phoneuse.ui.theme.PhoneUseTheme
 import com.phoneuse.ui.theme.PlexSans
@@ -77,6 +79,10 @@ import com.phoneuse.ui.theme.PuIcons
 import com.phoneuse.ui.theme.isDark
 import com.phoneuse.ui.theme.pu
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -98,7 +104,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
         PixelFormat.TRANSLUCENT,
     ).apply {
-        gravity = Gravity.TOP or Gravity.START
+        gravity = Gravity.TOP or Gravity.END
         title = "PhoneUse live bubble"
         fitInsetsTypes = 0
         layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -108,12 +114,13 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
     internal var view: ComposeView? = null
         private set
     private var closed = false
-    private var captureHidden = false
+    private var captureHidden by mutableStateOf(false)
     private var controlsOpen by mutableStateOf(false)
     private var peekText by mutableStateOf<String?>(null)
     private var lastSeenReplyId: String? = null
     private var anchorRight by mutableStateOf(true)
     private val area = Rect()
+    private var displayWidth = 0
     private var anchorX = -1
     private var anchorY = -1
 
@@ -121,8 +128,13 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         override fun onDisplayAdded(displayId: Int) = Unit
         override fun onDisplayRemoved(displayId: Int) = Unit
         override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            val prevW = displayWidth
+            val prevArea = Rect(area)
             readBounds()
-            position(anchorX, anchorY)
+            if (displayWidth != prevW || area != prevArea) {
+                position(anchorX, anchorY)
+            }
         }
     }
 
@@ -130,19 +142,26 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         if (closed || view != null) return@onMain
         main.removeCallbacks(retryShow)
         readBounds()
+        // Seed lastSeenReplyId with whatever reply already exists so minimizing never peeks an old reply.
+        lastSeenReplyId = AppGraph.live.state.value.transcript.lastOrNull {
+            (it.role == LiveTranscriptLine.Role.ASSISTANT || it.role == LiveTranscriptLine.Role.TOOL) &&
+                it.text.isNotBlank()
+        }?.id
         owner.resume()
         val bubble = ComposeView(service).apply {
+            // Keep composition alive across bringToFront() detach/re-attach without tearing down Compose.
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(owner))
             setViewTreeLifecycleOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
             setViewTreeViewModelStoreOwner(owner)
             alpha = if (captureHidden) 0f else 1f
             setContent {
                 val mode by AppGraph.themeMode.collectAsState()
-                val state by AppGraph.live.state.collectAsState()
-                PhoneUseTheme(isDark(mode ?: ThemeMode.SYSTEM)) { TapLogged("call bubble") { SingleBubble(state) } }
-            }
-            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-                if (v === view) syncWindowPosition(v)
+                val sliceFlow = remember {
+                    AppGraph.live.state.map { it.toBubbleSlice() }.distinctUntilChanged()
+                }
+                val slice by sliceFlow.collectAsState(initial = AppGraph.live.state.value.toBubbleSlice())
+                PhoneUseTheme(isDark(mode ?: ThemeMode.SYSTEM)) { TapLogged("call bubble") { SingleBubble(slice) } }
             }
         }
         try {
@@ -219,20 +238,57 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         return true
     }
 
+    /** Main thread. True if any gesture contact intersects the bubble (X+Y bounds when collapsed; full band when expanded). */
+    internal fun mayIntersect(starts: List<Pair<Int, Int>>): Boolean {
+        val bubble = view ?: return false
+        if (starts.isEmpty()) return true
+        val loc = IntArray(2)
+        bubble.getLocationOnScreen(loc)
+        val density = service.resources.displayMetrics.density
+        val margin = (24 * density).roundToInt()
+        val minOrb = (ORB_WINDOW_DP * density).roundToInt()
+        val expanded = controlsOpen || peekText != null
+        return bubbleMayIntersect(
+            starts = starts,
+            left = loc[0],
+            top = loc[1],
+            width = bubble.width,
+            height = bubble.height,
+            minOrbPx = minOrb,
+            marginPx = margin,
+            expanded = expanded,
+        )
+    }
+
     private fun readBounds() {
         val metrics = wm.currentWindowMetrics
         val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
             WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
         )
-        area.set(insets.left, insets.top, metrics.bounds.width() - insets.right, metrics.bounds.height() - insets.bottom)
+        displayWidth = metrics.bounds.width()
+        area.set(insets.left, insets.top, displayWidth - insets.right, metrics.bounds.height() - insets.bottom)
         val orbPx = (ORB_WINDOW_DP * service.resources.displayMetrics.density).roundToInt()
         if (anchorY < 0) {
             anchorX = (area.right - orbPx).coerceAtLeast(area.left)
             anchorY = area.top + (area.height() * 0.16f).roundToInt()
             anchorRight = true
-            params.x = anchorX
-            params.y = anchorY
+            applyAnchorToParams(orbPx)
         }
+    }
+
+    private fun applyAnchorToParams(orbPx: Int): Boolean {
+        val nextGravity = if (anchorRight) Gravity.TOP or Gravity.END else Gravity.TOP or Gravity.START
+        val nextX = if (anchorRight) {
+            (displayWidth - (anchorX + orbPx)).coerceIn(displayWidth - area.right, (displayWidth - area.left - orbPx).coerceAtLeast(0))
+        } else {
+            anchorX.coerceIn(area.left, (area.right - orbPx).coerceAtLeast(area.left))
+        }
+        val nextY = anchorY.coerceIn(area.top, (area.bottom - orbPx).coerceAtLeast(area.top))
+        if (params.gravity == nextGravity && params.x == nextX && params.y == nextY) return false
+        params.gravity = nextGravity
+        params.x = nextX
+        params.y = nextY
+        return true
     }
 
     private fun position(x: Int, y: Int) {
@@ -241,21 +297,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         anchorX = x.coerceIn(area.left, (area.right - orbPx).coerceAtLeast(area.left))
         anchorY = y.coerceIn(area.top, (area.bottom - orbPx).coerceAtLeast(area.top))
         anchorRight = anchorX + orbPx / 2 > area.centerX()
-        syncWindowPosition(bubble)
-    }
-
-    /** Anchors the circular orb in place as the single bubble expands/collapses horizontally. */
-    private fun syncWindowPosition(bubble: ComposeView) {
-        val w = bubble.width
-        val h = bubble.height
-        val orbPx = (ORB_WINDOW_DP * service.resources.displayMetrics.density).roundToInt()
-        val desiredX = if (anchorRight) anchorX + orbPx - w else anchorX
-        val nextX = desiredX.coerceIn(area.left, (area.right - w).coerceAtLeast(area.left))
-        val nextY = anchorY.coerceIn(area.top, (area.bottom - h).coerceAtLeast(area.top))
-        if (params.x == nextX && params.y == nextY) return
-        params.x = nextX
-        params.y = nextY
-        update(bubble)
+        if (applyAnchorToParams(orbPx)) update(bubble)
     }
 
     private fun update(bubble: ComposeView) {
@@ -271,22 +313,49 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         if (Looper.myLooper() == Looper.getMainLooper()) block() else main.post(block)
     }
 
-    @Composable
-    private fun SingleBubble(state: LiveUiState) {
-        val c = pu
-        val latestReply = state.transcript.lastOrNull {
+    private data class BubbleUiSlice(
+        val status: LiveStatus,
+        val muted: Boolean,
+        val activity: String?,
+        val latestReplyId: String?,
+        val latestReplyText: String?,
+    ) {
+        fun statusText(): String = when (status) {
+            LiveStatus.IDLE -> tr("Ready to talk", "대화 준비 완료")
+            LiveStatus.CONNECTING -> tr("Connecting…", "연결 중…")
+            LiveStatus.LISTENING -> if (muted) tr("Muted", "음소거됨") else tr("Listening", "듣고 있어요")
+            LiveStatus.SPEAKING -> tr("Replying", "답변 중")
+            LiveStatus.ERROR -> tr("Call unavailable", "통화할 수 없어요")
+        }
+    }
+
+    private fun LiveUiState.toBubbleSlice(): BubbleUiSlice {
+        val reply = transcript.lastOrNull {
             (it.role == LiveTranscriptLine.Role.ASSISTANT || it.role == LiveTranscriptLine.Role.TOOL) &&
                 it.text.isNotBlank()
         }
+        return BubbleUiSlice(
+            status = status,
+            muted = muted,
+            activity = activity,
+            latestReplyId = reply?.id,
+            latestReplyText = reply?.text,
+        )
+    }
+
+    @Composable
+    private fun SingleBubble(state: BubbleUiSlice) {
+        val c = pu
 
         // Briefly peek each new reply inside the same single bubble, then collapse back to the circle.
-        LaunchedEffect(latestReply?.id, latestReply?.text) {
-            val line = latestReply ?: return@LaunchedEffect
-            if (line.id != lastSeenReplyId || peekText != null) {
-                lastSeenReplyId = line.id
-                peekText = line.text.trim()
+        LaunchedEffect(state.latestReplyId, state.latestReplyText) {
+            val id = state.latestReplyId ?: return@LaunchedEffect
+            val text = state.latestReplyText ?: return@LaunchedEffect
+            if (id != lastSeenReplyId || peekText != null) {
+                lastSeenReplyId = id
+                peekText = text.trim()
                 delay(PEEK_MS)
-                if (lastSeenReplyId == line.id) peekText = null
+                if (lastSeenReplyId == id) peekText = null
             }
         }
 
@@ -298,7 +367,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         }
 
         val expanded = controlsOpen || peekText != null
-        val displayLine = peekText ?: state.activity?.takeIf { it.isNotBlank() } ?: state.callStatus()
+        val displayLine = peekText ?: state.activity?.takeIf { it.isNotBlank() } ?: state.statusText()
         val accentColor = statusColor(state)
 
         Row(
@@ -391,10 +460,23 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
     }
 
     @Composable
-    private fun OrbButton(state: LiveUiState, color: Color) {
-        val listening = state.status == LiveStatus.LISTENING && !state.muted
-        val busy = state.status == LiveStatus.CONNECTING || state.status == LiveStatus.SPEAKING || state.activity != null
-        val level by animateFloatAsState(if (listening) state.micLevel.coerceIn(0f, 1f) else 0f, label = "Orb mic")
+    private fun OrbButton(state: BubbleUiSlice, color: Color) {
+        val animate = !captureHidden
+        val listening = animate && state.status == LiveStatus.LISTENING && !state.muted
+        val busy = animate && (state.status == LiveStatus.CONNECTING || state.status == LiveStatus.SPEAKING || state.activity != null)
+        // Read only while drawing: the bubble must not recompose with every piece of sound.
+        val level = remember { Animatable(0f) }
+        LaunchedEffect(listening) {
+            if (listening) {
+                AppGraph.live.micLevel.collectLatest { raw ->
+                    val clamped = raw.coerceIn(0f, 1f)
+                    val target = if (clamped < 0.02f) 0f else clamped
+                    if (abs(level.value - target) >= 0.01f) level.animateTo(target)
+                }
+            } else if (level.value != 0f) {
+                level.snapTo(0f)
+            }
+        }
         val pulse = if (busy) {
             rememberInfiniteTransition(label = "Orb pulse").animateFloat(
                 0f, 1f, infiniteRepeatable(tween(750), RepeatMode.Reverse), label = "Pulse",
@@ -419,7 +501,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
             contentAlignment = Alignment.Center,
         ) {
             Canvas(Modifier.size(ORB_DP.dp)) {
-                val amount = pulse?.value ?: level
+                val amount = pulse?.value ?: level.value
                 drawCircle(color.copy(alpha = 0.14f + 0.16f * amount), radius = (18f + 6f * amount).dp.toPx())
                 drawCircle(color.copy(alpha = 0.22f + 0.14f * amount), radius = 15.dp.toPx())
             }
@@ -442,7 +524,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
     }
 
     @Composable
-    private fun statusColor(state: LiveUiState): Color = when {
+    private fun statusColor(state: BubbleUiSlice): Color = when {
         state.muted -> pu.danger
         state.status == LiveStatus.CONNECTING -> Color(0xFFE29B24)
         state.status == LiveStatus.SPEAKING || state.activity != null -> pu.accent
@@ -450,10 +532,36 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         else -> pu.radioOff
     }
 
-    private companion object {
+    internal companion object {
         const val ORB_DP = 50
         const val ORB_WINDOW_DP = ORB_DP + 12
         const val PEEK_MS = 3_500L
         const val CONTROLS_IDLE_MS = 5_000L
+
+        /**
+         * Pure intersection test for [LiveBubbleOverlay.mayIntersect]. When collapsed, checks both X and Y bounds
+         * (so taps on the opposite side of the screen skip WM pass-through IPC); when expanded/peeking, checks the
+         * full horizontal band to stay safe across horizontal expand/collapse animations.
+         */
+        internal fun bubbleMayIntersect(
+            starts: List<Pair<Int, Int>>,
+            left: Int,
+            top: Int,
+            width: Int,
+            height: Int,
+            minOrbPx: Int,
+            marginPx: Int,
+            expanded: Boolean,
+        ): Boolean {
+            if (starts.isEmpty()) return true
+            val bandTop = top - marginPx
+            val bandBottom = top + maxOf(height, minOrbPx) + marginPx
+            if (expanded) {
+                return starts.any { (_, y) -> y in bandTop..bandBottom }
+            }
+            val boxLeft = left - marginPx
+            val boxRight = left + maxOf(width, minOrbPx) + marginPx
+            return starts.any { (x, y) -> x in boxLeft..boxRight && y in bandTop..bandBottom }
+        }
     }
 }

@@ -212,7 +212,7 @@ class ChatDbSchemaTest {
 
     @Test
     fun freshSchemaMatchesMigratedOne() {
-        assertEquals(10, ChatDbSchema.VERSION)
+        assertEquals(12, ChatDbSchema.VERSION)
         val messages = ChatDbSchema.create.single { it.startsWith("CREATE TABLE messages") }
         assertTrue(messages, "cards_json TEXT" in messages)
         assertTrue(messages, "steps_json TEXT NOT NULL" in messages)
@@ -223,11 +223,14 @@ class ChatDbSchemaTest {
         }
         val migrated = db().use { c ->
             c.exec(*v2.toTypedArray())
-            c.exec(*ChatDbSchema.migrations(2, 10).toTypedArray())
+            c.exec(*ChatDbSchema.migrations(2, 12).toTypedArray())
             c.schema()
         }
         assertEquals(fresh, migrated)
         assertTrue(fresh.containsAll(listOf("table:memories", "table:memories_fts", "table:messages_fts", "table:app_tips", "table:notifications", "table:app_routes")))
+        // Redundant left-prefix index on messages(conversation_id) is replaced by idx_messages_conv_id(conversation_id, id).
+        assertFalse("index:idx_messages_conversation" in fresh)
+        assertTrue("index:idx_messages_conv_id" in fresh)
         // What the notification analysis stored is gone, on a fresh install and after an upgrade.
         for (gone in listOf("table:notification_facts", "table:money_events", "table:parcels", "table:understand_calls")) assertFalse(gone, gone in migrated)
     }

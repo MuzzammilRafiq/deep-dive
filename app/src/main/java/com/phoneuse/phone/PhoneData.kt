@@ -24,11 +24,11 @@ private val PHOTO_URI = Regex(
 
 fun isPhotoUri(uri: String): Boolean = PHOTO_URI.matches(uri)
 
-/** Parses an ISO date, local date-time or offset date-time; offsets are converted to the device zone. */
-internal fun parseIso(s: String): LocalDateTime? {
+/** Parses an ISO date, local date-time or offset date-time; offsets are converted to [zone]. */
+internal fun parseIso(s: String, zone: ZoneId = ZoneId.systemDefault()): LocalDateTime? {
     val t = s.trim()
     return try {
-        OffsetDateTime.parse(t).atZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime()
+        OffsetDateTime.parse(t).atZoneSameInstant(zone).toLocalDateTime()
     } catch (e: DateTimeParseException) {
         try {
             LocalDateTime.parse(t)

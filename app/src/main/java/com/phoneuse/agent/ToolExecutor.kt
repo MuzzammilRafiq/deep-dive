@@ -290,12 +290,33 @@ class ToolExecutor(
     }
 
     private var lastRead: ScreenRead? = null
+    private var lastPeekTree: ScreenSnapshot? = null
+    private var lastPeekScreen: CompressedScreen? = null
 
     private fun compress(tree: ScreenSnapshot): CompressedScreen =
         if (systemBars) TreeCompressor.compress(tree) else TreeCompressor.compressApps(tree)
 
     /** The live element list, read without waiting, capturing or keeping it: only to compare with, never to show. */
-    suspend fun peek(): CompressedScreen = compress(device.snapshot())
+    suspend fun peek(): CompressedScreen {
+        val snap = device.snapshot()
+        lastRead?.let { if (it.tree === snap) return it.screen }
+        if (lastPeekTree === snap) lastPeekScreen?.let { return it }
+        return compress(snap).also {
+            lastPeekTree = snap
+            lastPeekScreen = it
+        }
+    }
+
+    /** Fast check of whether [seen]'s foreground app and display bounds still match without walking the full tree. */
+    suspend fun sameDisplayNow(seen: CompressedScreen): Boolean {
+        val probe = device as? ActiveDisplayProbe
+        if (probe != null) {
+            val info = probe.activeDisplay()
+            return info.packageName == seen.packageName && info.width == seen.displayWidth && info.height == seen.displayHeight
+        }
+        val now = peek()
+        return now.packageName == seen.packageName && now.displayWidth == seen.displayWidth && now.displayHeight == seen.displayHeight
+    }
 
     /** The pending [ScreenWatch] of the last screen read, if that read ended early; clears it. */
     fun takeWatch(): ScreenWatch? = watch.also { watch = null }
@@ -310,6 +331,17 @@ class ToolExecutor(
     /** The interruption session recorded with the latest capture-verified screen read, or null. */
     fun lastObservedSession(): Int? = lastRead?.takeIf { it.captureSucceeded }?.session
 
+    /** True when [screen] is the latest capture-verified read and neither revision nor voice session changed. */
+    internal fun canReuseObserved(screen: CompressedScreen): Boolean {
+        val read = lastRead ?: return false
+        return read.screen === screen && read.captureSucceeded &&
+            read.session == device.interruptions() &&
+            read.revision == device.screenRevision()
+    }
+
+    /** True when [device] exposes event-driven revision wakeups (live device, not timer-polled test fakes). */
+    internal fun hasEventWaiter(): Boolean = device is ScreenEventWaiter
+
     /** The device's current screen revision for event-driven [ScreenWatch]. */
     fun liveScreenRevision(): Long = device.screenRevision()
 
@@ -317,10 +349,30 @@ class ToolExecutor(
     suspend fun awaitScreenChange(afterRevision: Long, timeoutMs: Long): Boolean? =
         (device as? ScreenEventWaiter)?.awaitScreenChange(afterRevision, timeoutMs)
 
+    internal val screenshotsEnabled: Boolean get() = screenshots
+    internal val inlineRiskEnabled: Boolean get() = inlineRisk
+    private val wantStepScreenshot: Boolean get() = screenshots && !helperCall
+
     suspend fun observe(): ToolResult {
         markThirdParty()
         val (screen, pending) = refreshWithCapture(wantCapture = screenshots)
-        return screenResult("", screen, pending = pending)
+        return screenResult("", screen, includeImage = screenshots, pending = pending)
+    }
+
+    /** Text-only screen observation (still runs FLAG_SECURE probe) for the text-only delegate helper. */
+    internal suspend fun observeTextOnly(): ToolResult {
+        markThirdParty()
+        val screen = refresh()
+        return screenResult("", screen, includeImage = false)
+    }
+
+    /** Captures a marked screenshot for an already-observed [screen] without re-reading the accessibility tree. */
+    internal suspend fun screenshotFor(screen: CompressedScreen): ByteArray? {
+        if (!screenshots || screen.captureBlocked || protectedApps[screen.packageName] == true) return null
+        val start = System.nanoTime()
+        val shot = device.screenImage(marks(screen), screen.displayWidth, screen.displayHeight)?.jpeg
+        clock.shot(sinceMs(start))
+        return shot
     }
 
     /** Fast pre-action visual check without waiting for idle or encoding a JPEG (Live Direct coordinate steps). */
@@ -438,7 +490,7 @@ class ToolExecutor(
      * interruption count, the element a step acted on, the app last launched and the settle after each step.
      */
     private inner class ScreenModule : ToolModule {
-        override val specs: List<ToolSpec> get() = ScreenToolSpecs.all
+        override val specs: List<ToolSpec> get() = ScreenToolSpecs.forInlineRisk(inlineRisk)
 
         override suspend fun run(name: String, args: JsonObject, context: ToolContext): ToolResult {
             val current = context.screen
@@ -459,20 +511,40 @@ class ToolExecutor(
                     }
                     val clickedAt = clickFallback
                     val baseline = actedOn ?: current
-                    var settled = settled(result, name, baseline)
+                    val afterTool = if (name == "type_text" && args.bool("submit") == true) TYPE_TEXT_SUBMIT else name
+                    var settled = settled(result, afterTool, baseline)
                     if (unchanged(settled, baseline)) {
                         AppLog.d(LOG) { "$name changed nothing on the screen" + if (clickedAt != null) "; maybe touching $clickedAt for real" else "" }
                         // An app may report a click as done and do nothing: touch the same spot for real, once. A slow
-                        // app may still answer after the quick settle, so it looks once more before touching.
+                        // app may still answer after the quick settle, so always wait a full settle before touching.
                         if (clickedAt != null) {
-                            // A quick Live read must never bring the fallback touch forward.
-                            settled = if (liveDirect) settled(result, name, baseline, fullWait = true)
-                            else settled(result, baseline = baseline)
-                            if (unchanged(settled, baseline) && baseline != null && actionSession == device.interruptions() &&
-                                sameContact(clickedAt.first, clickedAt.second, baseline, checkNotNull(settled.screen)) &&
-                                device.tap(clickedAt.first, clickedAt.second)
-                            ) {
-                                settled = settled(result, name, baseline)
+                            if (device is VisualOnlyCapture) {
+                                // Lightweight visual check first so we don't paint/JPEG-encode a frame we're about to tap over.
+                                val rechecked = refresh(afterTool = name, baseline = baseline, fullWait = true)
+                                val visible = try {
+                                    requireVisible(rechecked, freshCapture = true)
+                                } catch (e: WithheldScreen) {
+                                    null
+                                }
+                                if (visible != null && unchanged(ToolResult(result, visible, null, null), baseline) &&
+                                    baseline != null && actionSession == device.interruptions() &&
+                                    sameContact(clickedAt.first, clickedAt.second, baseline, visible) &&
+                                    device.tap(clickedAt.first, clickedAt.second)
+                                ) {
+                                    settled = settled(result, name, baseline)
+                                } else if (visible != null) {
+                                    settled = screenResult(result, visible, includeImage = wantStepScreenshot)
+                                } else {
+                                    settled = settled(result, name, baseline, fullWait = true)
+                                }
+                            } else {
+                                settled = settled(result, name, baseline, fullWait = true)
+                                if (unchanged(settled, baseline) && baseline != null && actionSession == device.interruptions() &&
+                                    sameContact(clickedAt.first, clickedAt.second, baseline, checkNotNull(settled.screen)) &&
+                                    device.tap(clickedAt.first, clickedAt.second)
+                                ) {
+                                    settled = settled(result, name, baseline)
+                                }
                             }
                         }
                         if (unchanged(settled, baseline)) settled = settled.copy(output = NO_CHANGE_HEAD.replace("%s", result) + settled.output.removePrefix(result))
@@ -552,8 +624,8 @@ class ToolExecutor(
     }
 
     /** The live screen: [live] when the caller just read it (batch steps after the first), else read now. */
-    private suspend fun liveScreen(live: CompressedScreen?): CompressedScreen =
-        (live ?: requireVisible(readNow())).also { actedOn = it }
+    private suspend fun liveScreen(live: CompressedScreen?, probeOnly: Boolean = false): CompressedScreen =
+        (live ?: requireVisible(readNow(), probeOnly = probeOnly)).also { actedOn = it }
 
     /**
      * Runs one screen-changing tool. Returns its result line, or null when the user declined. [live] is a screen read
@@ -574,10 +646,17 @@ class ToolExecutor(
         when (tool) {
             "tap", "long_press" -> {
                 val seen = need(screenOrNull)
-                val before = liveScreen(live)
-                val initial = liveTarget(args, seen, before)
-                // A point, or an element with no label, is also judged by what is around it.
+                val long = tool == "long_press"
                 val atPoint = args.int("index") == null
+                val raw = live ?: readNow()
+                // Check pure staleness (display/app match, or indexed target presence) before requireVisible() so a
+                // stale screen skips a pre-action capture + 340 ms cooldown stall; StaleTarget's screenResult() still
+                // enforces FLAG_SECURE. Coordinate sameContact stays after allowed() so risky replacements still gate.
+                val preTarget = liveTarget(args, seen, raw)
+                // long_press never uses clickFallback/visualHash, so probeOnly avoids overlay hide + GPU downscale.
+                val before = (live ?: requireVisible(raw, probeOnly = long && device is VisualOnlyCapture)).also { actedOn = it }
+                val initial = if (before === raw) preTarget else liveTarget(args, seen, before)
+                // A point, or an element with no label, is also judged by what is around it.
                 val judgeAround = atPoint || initial.index?.let { before.fullLabels[it] }.isNullOrBlank()
                 val gate = allowed(tool, initial.index, before, args, if (judgeAround) initial.x to initial.y else null)
                 if (gate == Gate.DENIED) return null
@@ -599,7 +678,6 @@ class ToolExecutor(
                 actedOn = now
                 // An element is clicked as itself first (works under the touch blocker); a point, or an element
                 // that cannot be clicked that way, gets a real touch.
-                val long = tool == "long_press"
                 val clicked = !atPoint && t.index?.let { now.elements[it] }?.let { device.click(it, long) } == true
                 // Never a second touch on something the user confirmed: that could send or pay twice.
                 if (clicked && screenshots && !long && gate == Gate.PASSED && now.visualHash != null) clickFallback = t.x to t.y
@@ -611,18 +689,19 @@ class ToolExecutor(
             "type_text" -> {
                 val seen = need(screenOrNull)
                 val asked = args.int("index")
-                val now = liveScreen(live)
-                val index = if (asked != null) liveIndex(asked, seen, now) else {
-                    val focused = seen.elements.entries.singleOrNull { it.value.focused && it.value.editable }?.key
-                        ?: throw StepFail("no unique focused editable field; tap a field or provide its index")
-                    liveIndex(focused, seen, now).also {
-                        if (!element(it, now).focused) throw StaleTarget(now)
-                    }
+                val targetOnSeen = asked ?: seen.elements.entries.singleOrNull { it.value.focused && it.value.editable }?.key
+                    ?: throw StepFail("no unique focused editable field; tap a field or provide its index")
+                val raw = live ?: readNow()
+                val preIndex = liveIndex(targetOnSeen, seen, raw)
+                if (asked == null && !element(preIndex, raw).focused) throw StaleTarget(raw)
+                val now = (live ?: requireVisible(raw, probeOnly = device is VisualOnlyCapture)).also { actedOn = it }
+                val index = if (now === raw) preIndex else liveIndex(targetOnSeen, seen, now).also {
+                    if (asked == null && !element(it, now).focused) throw StaleTarget(now)
                 }
                 val node = element(index, now)
                 if (node.password || isPasswordField(node)) throw StepFail("password field — use hand_to_user")
                 if (isSensitiveField(node)) throw StepFail("card or ID number field — use hand_to_user")
-                if (!node.editable) throw StepFail("element [$asked] is not editable, so nothing was typed; if it opens a text field, tap it first, then type into that field")
+                if (!node.editable) throw StepFail("element [${asked ?: index}] is not editable, so nothing was typed; if it opens a text field, tap it first, then type into that field")
                 val text = args.requireStr("text")
                 // A field whose label reads as a send ("Send a message") asks with the text on the card, so the user
                 // never approves a send without seeing what goes.
@@ -650,9 +729,13 @@ class ToolExecutor(
                 val direction = args.requireStr("direction")
                 if (direction !in DIRECTIONS) throw ArgException("direction must be one of $DIRECTIONS")
                 val index = args.int("index")
-                // A whole-screen fling has no visual target. Check capture permission without encoding pixels.
-                val now = if (liveDirect && index == null && live == null) {
-                    val fresh = requireVisible(readNow(), probeOnly = true, allowMovingScrollProbe = true)
+                // Scroll never uses visualHash/clickFallback; check capture permission without GPU downscale/overlay hide.
+                val now = if (live == null && ((liveDirect && index == null) || device is VisualOnlyCapture)) {
+                    val fresh = requireVisible(
+                        readNow(),
+                        probeOnly = true,
+                        allowMovingScrollProbe = liveDirect && index == null,
+                    )
                     if (screenOrNull != null) checkDisplay(screenOrNull, fresh)
                     fresh.also { actedOn = it }
                 } else liveScreen(live)
@@ -680,8 +763,10 @@ class ToolExecutor(
                 val (x1, y1, x2, y2) = path
                 // A swipe that barely moves lands as a tap and is judged like one; a real swipe may be a slider
                 // ("밀어서 결제"), so its start element and container are judged, never the text around it.
-                val now = liveScreen(live)
-                checkDisplay(seen, now)
+                val raw = live ?: readNow()
+                checkDisplay(seen, raw)
+                val now = (live ?: requireVisible(raw, probeOnly = device is VisualOnlyCapture)).also { actedOn = it }
+                if (now !== raw) checkDisplay(seen, now)
                 val asTap = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()) < TAP_SLOP_PX
                 val gate = allowed(tool, pointTarget(x1, y1, now).index, now, args, x1 to y1, swipe = !asTap)
                 if (gate == Gate.DENIED) return null
@@ -705,8 +790,10 @@ class ToolExecutor(
                 if (startX == endX && startY == endY) throw ArgException("drag start and end must differ")
                 val path = device.planDrag(startX, startY, endX, endY)
                 val (x1, y1, x2, y2) = path
-                val now = liveScreen(live)
-                checkDisplay(seen, now)
+                val raw = live ?: readNow()
+                checkDisplay(seen, raw)
+                val now = (live ?: requireVisible(raw, probeOnly = device is VisualOnlyCapture)).also { actedOn = it }
+                if (now !== raw) checkDisplay(seen, now)
                 val asTap = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()) < TAP_SLOP_PX
                 val gate = allowed(tool, pointTarget(x1, y1, now).index, now, args, x1 to y1, swipe = !asTap)
                 if (gate == Gate.DENIED) return null
@@ -727,7 +814,10 @@ class ToolExecutor(
                     else -> throw ArgException("zoom must be in or out")
                 }
                 val (x, y) = position(args, seen)
-                checkDisplay(seen, liveScreen(live))
+                val raw = live ?: readNow()
+                checkDisplay(seen, raw)
+                val now = (live ?: requireVisible(raw, probeOnly = device is VisualOnlyCapture)).also { actedOn = it }
+                if (now !== raw) checkDisplay(seen, now)
                 if (!device.pinch(x, y, zoomIn)) throw StepFail("$tool failed")
                 lastRead?.captureSucceeded = false
             }
@@ -994,10 +1084,28 @@ class ToolExecutor(
         if (kind.second.isNullOrBlank()) return null
         if (seen.elements.keys.count { kind(it, seen) == kind } != 1) return null
         val moved = now.elements.keys.singleOrNull { kind(it, now) == kind } ?: return null
-        val b = now.elements.getValue(moved).bounds
-        val sameSize = b.right - b.left == node.bounds.right - node.bounds.left &&
-            b.bottom - b.top == node.bounds.bottom - node.bounds.top
-        val visible = !b.isEmpty && b.right > 0 && b.bottom > 0 && b.left < now.displayWidth && b.top < now.displayHeight
+        val movedNode = now.elements.getValue(moved)
+        if (node.viewId != null && movedNode.viewId != null && node.viewId != movedNode.viewId) return null
+        val oldB = node.bounds
+        val newB = movedNode.bounds
+        val oldW = oldB.right - oldB.left
+        val oldH = oldB.bottom - oldB.top
+        val newW = newB.right - newB.left
+        val newH = newB.bottom - newB.top
+        val sameDisplay = seen.displayWidth == now.displayWidth && seen.displayHeight == now.displayHeight
+        val sameW = newW == oldW
+        val sameH = newH == oldH
+        // Allow visible-height/width growth or shrinkage when a scrolled list/carousel card is clipped by a display edge.
+        val shorterY = if (newH < oldH) newB else oldB
+        val edgeClippedY = sameDisplay && sameW && (
+            shorterY.top <= EDGE_CLIP_PX || shorterY.bottom >= now.displayHeight - EDGE_CLIP_PX
+            )
+        val shorterX = if (newW < oldW) newB else oldB
+        val edgeClippedX = sameDisplay && sameH && (
+            shorterX.left <= EDGE_CLIP_PX || shorterX.right >= now.displayWidth - EDGE_CLIP_PX
+            )
+        val sameSize = (sameW && sameH) || edgeClippedY || edgeClippedX
+        val visible = !newB.isEmpty && newB.right > 0 && newB.bottom > 0 && newB.left < now.displayWidth && newB.top < now.displayHeight
         return moved.takeIf { sameSize && visible }
     }
 
@@ -1124,8 +1232,20 @@ class ToolExecutor(
 
     private suspend fun confirmOnScreen(before: CompressedScreen, category: RiskCategory, summary: String): Boolean {
         val session = device.interruptions()
+        val revBefore = device.screenRevision()
+        val startNs = System.nanoTime()
         if (!confirming.confirm(category, summary)) return false
         if (device.interruptions() != session) throw ScreenInterruptedException()
+        // When confirmation completed instantaneously (e.g. AutoApproveConfirmGate / autoApproveConfirm) without
+        // showing a UI card and no accessibility event arrived, skip the redundant freshCapture screenshot that
+        // would otherwise collide with Android's 333 ms screenshot cooldown right after the gesture.
+        val read = lastRead
+        if (device is VisualOnlyCapture && sinceMs(startNs) < AUTO_CONFIRM_MS &&
+            read != null && read.screen === before && read.captureSucceeded &&
+            read.revision == revBefore && device.screenRevision() == revBefore
+        ) {
+            return true
+        }
         val now = requireVisible(readNow(), freshCapture = true)
         if (now.packageName != before.packageName) throw StaleTarget(now)
         return true
@@ -1308,12 +1428,25 @@ class ToolExecutor(
                     val preProbeFocused = if (tool == "type_text" && stepArgs.int("index") == null && acted == "tap") {
                         next.elements.values.singleOrNull { it.focused && it.editable }
                     } else null
+                    val index = stepArgs.int("index")
+                    // Check pure relocation staleness before requireVisible() so an early-stopped batch skips
+                    // an unneeded capture probe + 340 ms cooldown stall before the final screenResult() capture.
+                    val preRelocated = if (index != null) {
+                        if (next.packageName == current.packageName) relocate(index, current, next) else null
+                    } else null
+                    if (index != null && preRelocated == null) {
+                        stop = ActionFact.TargetMissing
+                        lines += "$n. $tool: STOPPED: screen changed at step $n"
+                        finalScreen = next
+                        break
+                    }
                     // A two-finger gesture can change what the app allows to be captured without changing the tree.
+                    // Intermediate batch steps never use visualHash/clickFallback, so use lightweight probeOnly on live devices.
                     val fresh = if (tool in SCREEN_TOOLS) {
                         requireVisible(
                             next,
                             freshCapture = acted in TWO_FINGER_TOOLS,
-                            probeOnly = device is VisualOnlyCapture && tool == "type_text" && acted == "tap" && stepArgs.int("index") == null,
+                            probeOnly = device is VisualOnlyCapture,
                         )
                     } else next
                     // Revalidate after requireVisible() in case capture resynced to a different screen or editor.
@@ -1324,10 +1457,11 @@ class ToolExecutor(
                             throw StepFail("tapped element did not open a new editable field")
                         }
                     }
-                    val index = stepArgs.int("index")
                     if (index != null) {
                         // Indices refer to the screen the model saw; find that same element now.
-                        val now = if (fresh.packageName == current.packageName) relocate(index, current, fresh) else null
+                        val now = if (fresh === next) preRelocated
+                        else if (fresh.packageName == current.packageName) relocate(index, current, fresh)
+                        else null
                         if (now == null) {
                             stop = ActionFact.TargetMissing
                             lines += "$n. $tool: STOPPED: screen changed at step $n"
@@ -1353,7 +1487,7 @@ class ToolExecutor(
                 sent++
                 lastRead?.captureSucceeded = false
                 context.recordFact(ActionFact.Batch(sent, actions.size, null, readable = false))
-                acted = tool
+                acted = if (tool == "type_text" && stepArgs.bool("submit") == true) TYPE_TEXT_SUBMIT else tool
                 actedOn?.let { working = it }
                 if (tool == "tap") {
                     preTapPackage = working.packageName
@@ -1396,55 +1530,83 @@ class ToolExecutor(
             }
         }
         if (stop != null) context.recordFact(ActionFact.Batch(sent, actions.size, stop, readable = false))
+        // If step 1 failed before dispatching anything and the screen is still identical, skip a duplicate screenshot.
+        if (sent == 0 && acted == null && finalScreen == null && stop == ActionFact.Failed && !current.captureBlocked) {
+            val unchangedRead = lastRead?.takeIf {
+                it.screen === current && it.captureSucceeded && it.revision == device.screenRevision()
+            }
+            if (unchangedRead != null) {
+                return batchResult(
+                    ToolResult("${lines.joinToString("\n")}\n\n# Screen\n${current.text}", current, null, null),
+                )
+            }
+        }
         val (endScreen, pending) = if (finalScreen != null) {
             finalScreen to null
         } else {
-            refreshWithCapture(afterTool = acted, baseline = working, wantCapture = screenshots)
+            refreshWithCapture(afterTool = acted, baseline = working, wantCapture = wantStepScreenshot)
         }
-        return batchResult(screenResult(lines.joinToString("\n"), endScreen, pending = pending))
+        return batchResult(screenResult(lines.joinToString("\n"), endScreen, includeImage = wantStepScreenshot, pending = pending))
     }
 
     /**
      * The screen on which an element labelled [label] shows, and its index there: [first], else screens re-read
-     * every [TARGET_POLL_MS] until [TARGET_WAIT_MS] has passed (a new screen still loading). When it never shows,
-     * the last screen read and null.
+     * reactively on UI changes until [TARGET_WAIT_MS] of wall time has passed (a new screen still loading).
      */
     private suspend fun awaitTarget(label: String, first: CompressedScreen, exact: Boolean = false): Pair<CompressedScreen, Int?> {
         var screen = first
-        var waited = 0L
+        val startNs = System.nanoTime()
+        var polls = 0
         val session = seenInterruptions ?: device.interruptions()
+        var rev = device.screenRevision()
         while (true) {
             if (device.interruptions() != session) throw ScreenInterruptedException()
             val index = findLabel(label, screen, exact)
             if (index != null) {
-                // Poll the tree locally. Check capture on the match, then use the index from that same tree.
-                val visible = requireVisible(screen, freshCapture = true)
+                // Poll the tree locally. Check capture on the match (lightweight probe on live devices), then act.
+                val visible = requireVisible(screen, freshCapture = true, probeOnly = device is VisualOnlyCapture)
                 val confirmedIndex = if (visible === screen) index else findLabel(label, visible, exact)
                 if (confirmedIndex != null) return visible to confirmedIndex
                 screen = visible
             }
-            if (waited >= TARGET_WAIT_MS) {
-                AppLog.w(LOG) { "no element called \"$label\" appeared in $waited ms; the last screen was\n${screen.text}" }
+            val elapsed = sinceMs(startNs)
+            if (elapsed >= TARGET_WAIT_MS || polls >= TARGET_MAX_POLLS) {
+                AppLog.w(LOG) { "no element called \"$label\" appeared in $elapsed ms; the last screen was\n${screen.text}" }
                 return screen to null
             }
-            delay(TARGET_POLL_MS)
-            waited += TARGET_POLL_MS
+            val remaining = (TARGET_WAIT_MS - elapsed).coerceAtLeast(1L)
+            val wait = minOf(TARGET_POLL_MS, remaining)
+            val arrived = awaitScreenChange(rev, minOf(TARGET_EVENT_WAIT_MS, remaining))
+            if (arrived == null) {
+                delay(wait)
+            } else if (arrived) {
+                rev = device.screenRevision()
+            }
+            polls++
             screen = readNow()
         }
     }
 
     /**
-     * The index in [fresh] of the element [index] of [old]: same window, child path and label;
-     * failing that, a label that names exactly one element on both screens. Null if it is gone.
+     * The index in [fresh] of the element [index] of [old]: same window, child path, class, viewId and label;
+     * failing that, a visible element of the same class whose label is unique on both screens. Null if gone.
      */
     private fun relocate(index: Int, old: CompressedScreen, fresh: CompressedScreen): Int? {
         val node = element(index, old)
         val label = old.fullLabels[index]
         fresh.elements.entries
-            .firstOrNull { (i, n) -> n.windowId == node.windowId && n.path == node.path && fresh.fullLabels[i] == label }
+            .firstOrNull { (i, n) ->
+                n.windowId == node.windowId && n.path == node.path && n.visibleToUser &&
+                    n.className == node.className && n.viewId == node.viewId && fresh.fullLabels[i] == label
+            }
             ?.let { return it.key }
         if (label.isNullOrBlank() || old.fullLabels.values.count { it == label } != 1) return null
-        return fresh.fullLabels.entries.singleOrNull { it.value == label }?.key
+        return fresh.fullLabels.entries.singleOrNull { it.value == label }
+            ?.takeIf { (i, _) ->
+                val n = fresh.elements[i]
+                n != null && n.visibleToUser && n.className == node.className &&
+                    (node.viewId == null || n.viewId == null || n.viewId == node.viewId)
+            }?.key
     }
 
     // ---- non-step tools -----------------------------------------------------------------------
@@ -1532,13 +1694,19 @@ class ToolExecutor(
      */
     suspend fun liveFingerprint(): Int = ScreenJournal.treeFingerprint(peek())
 
+    /** Computes both the digit-stripped fingerprint and exact text hash from a single compressed screen read. */
+    internal suspend fun liveFingerprintAndHash(): Pair<Int, Int> {
+        val screen = peek()
+        return ScreenJournal.treeFingerprint(screen) to screen.text.hashCode()
+    }
+
     private fun sinceMs(startNs: Long) = (System.nanoTime() - startNs) / 1_000_000
 
     /** Opening the app that is already in front changes little, so it settles like a tap. */
     private fun settleKind(tool: String, baseline: CompressedScreen?): SettleKind = when (tool) {
         "open_app", "open_route" ->
             if (launchedPackage != null && launchedPackage == baseline?.packageName) SettleKind.ACTION else SettleKind.APP
-        "open_uri" -> SettleKind.LINK
+        "open_uri", TYPE_TEXT_SUBMIT -> SettleKind.LINK
         else -> SettleKind.ACTION
     }
 
@@ -1579,20 +1747,21 @@ class ToolExecutor(
     private suspend fun settled(
         head: String, afterTool: String? = null, baseline: CompressedScreen? = null, fullWait: Boolean = false,
     ): ToolResult {
-        val (screen, pending) = refreshWithCapture(afterTool, baseline, fullWait, wantCapture = screenshots)
+        val wantShot = wantStepScreenshot
+        val (screen, pending) = refreshWithCapture(afterTool, baseline, fullWait, wantCapture = wantShot)
         // On a cold start the first frame can still belong to the launcher or the previous app.
         if (liveDirect && afterTool == "open_app" && launchedPackage != null && screen.packageName != launchedPackage) {
             pending?.cancel()
-            val (next, nextPending) = refreshWithCapture(afterTool, baseline, fullWait = true, wantCapture = screenshots)
-            return screenResult(head, next, pending = nextPending)
+            val (next, nextPending) = refreshWithCapture(afterTool, baseline, fullWait = true, wantCapture = wantShot)
+            return screenResult(head, next, includeImage = wantShot, pending = nextPending)
         }
-        return screenResult(head, screen, pending = pending)
+        return screenResult(head, screen, includeImage = wantShot, pending = pending)
     }
 
     private suspend fun screenResult(
         head: String,
         screen: CompressedScreen,
-        includeImage: Boolean = screenshots,
+        includeImage: Boolean = wantStepScreenshot,
         pending: DeviceController.PendingCapture? = null,
     ): ToolResult {
         val prefix = if (head.isEmpty()) "# Screen\n" else "$head\n\n# Screen\n"
@@ -1688,8 +1857,14 @@ class ToolExecutor(
                         lastRead = read
                         watch = null
                     } else {
-                        // A fling or a page coming up ends soon; right away Android would refuse a second screenshot anyway.
+                        // A fling or a page coming up ends soon; wait out idle and Android's screenshot cooldown before
+                        // reading nextScreen so the tree matches the frame SurfaceFlinger actually captures.
                         device.waitForIdle(RESYNC_IDLE_MS)
+                        val cooldownLeft = ((device as? CaptureFailureDetail)?.captureCooldownRemainingMs() ?: 0L)
+                            .coerceIn(0L, MAX_RESYNC_COOLDOWN_MS)
+                        val lead = if (capture == Capture.PROBE) 0L else RESYNC_CAPTURE_LEAD_MS
+                        val paceWait = (cooldownLeft - lead).coerceAtLeast(0L)
+                        if (paceWait > 0L) delay(paceWait)
                         val preRev = device.screenRevision()
                         val nextPending = if (capture == Capture.MARKED || capture == Capture.PLAIN) device.beginCapture() else null
                         val nextScreen = try {
@@ -1728,9 +1903,12 @@ class ToolExecutor(
         }
         AppLog.w(LOG) { "the screen of $pkg could not be captured" + if (retryFor != null) ", twice: it counts as protected" else "" }
         if (pkg == null) throw WithheldScreen(screen)
+        // Only mark an app permanently protected when Android explicitly reported FLAG_SECURE (or on test fakes
+        // that don't expose CaptureFailureDetail); transient timeouts or rate limits must not poison the app.
+        val definiteSecure = (device as? CaptureFailureDetail)?.lastCaptureWasSecureWindow() ?: true
         val previouslyVisible = protectedApps.remove(pkg) == false
         if (retryFor != null) {
-            if (pkg == retryFor) protectedApps[pkg] = true
+            if (pkg == retryFor && definiteSecure) protectedApps[pkg] = true
             throw WithheldScreen(screen)
         }
         // Stop on the first failure in a previously visible app. A fresh read can recover or confirm the block.
@@ -1831,11 +2009,19 @@ class ToolExecutor(
         private const val MAX_MARKS = 120
 
         private const val PROTECTED_RETRY_MS = 400L
+        private const val AUTO_CONFIRM_MS = 15L
+        private const val TARGET_EVENT_WAIT_MS = 150L
+        private const val TARGET_MAX_POLLS = 60
         private const val CAPTURE_FAILED = "Screen capture failed. Call get_screen to check again before acting."
         private const val STILL_CHANGING = "The screen was still changing, so it could not be read. Call get_screen to look again before acting."
 
         /** How long a screen that moved during its capture may take to come to rest before it is captured again. */
         private const val RESYNC_IDLE_MS = 250L
+        /** Overlap overlay hide (~35 ms) with the tail of Android's screenshot cooldown during resync. */
+        private const val RESYNC_CAPTURE_LEAD_MS = 35L
+        private const val MAX_RESYNC_COOLDOWN_MS = 1_100L
+        private const val EDGE_CLIP_PX = 4
+        private const val TYPE_TEXT_SUBMIT = "type_text_submit"
 
         /** In place of the screen of an app that blocks screen capture. */
         const val PROTECTED =

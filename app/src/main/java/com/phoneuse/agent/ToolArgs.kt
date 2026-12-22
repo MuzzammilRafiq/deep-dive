@@ -27,7 +27,10 @@ internal fun JsonObject.str(key: String): String? = prim(key)?.content
 
 /** An integer; a whole number written as 3.0 counts too. */
 internal fun JsonObject.int(key: String): Int? = prim(key)?.let {
-    it.intOrNull ?: it.doubleOrNull?.takeIf { d -> d % 1.0 == 0.0 }?.toInt() ?: throw ArgException("$key must be an integer")
+    it.intOrNull ?: it.doubleOrNull
+        ?.takeIf { d -> d.isFinite() && d % 1.0 == 0.0 && d >= Int.MIN_VALUE.toDouble() && d <= Int.MAX_VALUE.toDouble() }
+        ?.toInt()
+        ?: throw ArgException("$key must be an integer")
 }
 
 internal fun JsonObject.bool(key: String): Boolean? =

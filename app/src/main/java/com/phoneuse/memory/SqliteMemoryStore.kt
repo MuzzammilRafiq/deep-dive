@@ -51,9 +51,9 @@ object MemorySql {
 class SqliteMemoryStore(private val db: ChatDb) : MemoryStore, AppTipStore, AppRouteStore {
     constructor(context: Context) : this(ChatDb.get(context))
 
-    private val version = MutableStateFlow(0L)
+    private val memoriesVersion = MutableStateFlow(0L)
 
-    override fun observe(): Flow<List<Memory>> = version.map { read(MemorySql.RECENT, Int.MAX_VALUE.toString()) }.flowOn(Dispatchers.IO)
+    override fun observe(): Flow<List<Memory>> = memoriesVersion.map { read(MemorySql.RECENT, Int.MAX_VALUE.toString()) }.flowOn(Dispatchers.IO)
 
     override suspend fun observeOnce(): List<Memory> = withContext(Dispatchers.IO) { read(MemorySql.RECENT, Int.MAX_VALUE.toString()) }
 
@@ -136,8 +136,8 @@ class SqliteMemoryStore(private val db: ChatDb) : MemoryStore, AppTipStore, AppR
         val match = MemoryText.ftsQuery(query) ?: return@withContext read(MemorySql.RECENT, limit.toString())
         val terms = MemoryText.terms(query).take(MemoryText.MAX_TERMS)
         val found = read(MemorySql.MATCHING, match, MemorySql.FETCH.toString()).toMutableList()
-        // Prefix-only FTS misses words inside Korean compounds; look for substrings when it found few.
-        if (found.size < limit) {
+        // Prefix-only FTS misses words inside Korean compounds; only fall back to full-table LIKE when FTS found very few.
+        if (found.size < minOf(limit, LIKE_FALLBACK_THRESHOLD)) {
             found += read(MemorySql.substring(terms.size), *terms.map(MemorySql::likeArg).toTypedArray(), MemorySql.FETCH.toString())
         }
         // Ranked before the limit, so an older memory matching more terms beats newer single-term ones.
@@ -146,7 +146,7 @@ class SqliteMemoryStore(private val db: ChatDb) : MemoryStore, AppTipStore, AppR
 
     // ---- app tips ---------------------------------------------------------------------------------
 
-    override suspend fun add(packageName: String, task: String, steps: String): Long = write { w ->
+    override suspend fun add(packageName: String, task: String, steps: String): Long = write(notifyMemories = false) { w ->
         val t = MemoryStore.clean(task).take(AppTipStore.MAX_TASK)
         w.delete("app_tips", "package = ? AND lower(task) = lower(?)", arrayOf(packageName, t))
         val id = w.insertOrThrow("app_tips", null, ContentValues().apply {
@@ -181,7 +181,7 @@ class SqliteMemoryStore(private val db: ChatDb) : MemoryStore, AppTipStore, AppR
 
     /** App tips and the routes learned with them: both are what the app learned about working in apps. */
     override suspend fun deleteAllTips() {
-        write { w ->
+        write(notifyMemories = false) { w ->
             w.delete("app_tips", null, null)
             w.delete("app_routes", null, null)
         }
@@ -189,7 +189,7 @@ class SqliteMemoryStore(private val db: ChatDb) : MemoryStore, AppTipStore, AppR
 
     // ---- app routes -------------------------------------------------------------------------------
 
-    override suspend fun addRoute(task: String, actions: String, slots: Int, outline: String): Long = write { w ->
+    override suspend fun addRoute(task: String, actions: String, slots: Int, outline: String): Long = write(notifyMemories = false) { w ->
         val t = MemoryStore.clean(task).take(AppRouteStore.MAX_TASK)
         w.delete("app_routes", "lower(task) = lower(?)", arrayOf(t))
         val id = w.insertOrThrow("app_routes", null, ContentValues().apply {
@@ -214,7 +214,7 @@ class SqliteMemoryStore(private val db: ChatDb) : MemoryStore, AppTipStore, AppR
     override suspend fun route(id: Long): AppRoute? = withContext(Dispatchers.IO) { readRoutes(id).firstOrNull() }
 
     override suspend fun routeResult(id: Long, ok: Boolean) {
-        write { w ->
+        write(notifyMemories = false) { w ->
             if (ok) {
                 w.execSQL(
                     "UPDATE app_routes SET uses = uses + 1, fails = 0, created_at = ? WHERE id = ?",
@@ -243,28 +243,36 @@ class SqliteMemoryStore(private val db: ChatDb) : MemoryStore, AppTipStore, AppR
     private fun read(sql: String, vararg args: String): List<Memory> =
         db.readable.rawQuery(sql, args).use { c -> buildList { while (c.moveToNext()) add(memory(c)) } }
 
-    private fun memory(c: Cursor) = Memory(
-        id = c.getLong(0),
-        text = c.getString(1),
-        kind = MemoryKind.entries.firstOrNull { it.name == c.getString(2) } ?: MemoryKind.ME,
-        confidence = Confidence.entries.firstOrNull { it.name == c.getString(3) } ?: Confidence.SURE,
-        createdAt = c.getLong(4),
-        updatedAt = c.getLong(5),
-        conversationId = if (c.isNull(6)) null else c.getLong(6),
-        origin = c.getString(7),
-        date = c.getString(8),
-        due = c.getString(9),
-    )
+    private fun memory(c: Cursor): Memory {
+        val kindName = c.getString(2)
+        val confidenceName = c.getString(3)
+        return Memory(
+            id = c.getLong(0),
+            text = c.getString(1),
+            kind = MemoryKind.entries.firstOrNull { it.name == kindName } ?: MemoryKind.ME,
+            confidence = Confidence.entries.firstOrNull { it.name == confidenceName } ?: Confidence.SURE,
+            createdAt = c.getLong(4),
+            updatedAt = c.getLong(5),
+            conversationId = if (c.isNull(6)) null else c.getLong(6),
+            origin = c.getString(7),
+            date = c.getString(8),
+            due = c.getString(9),
+        )
+    }
 
-    private suspend fun <T> write(block: (SQLiteDatabase) -> T): T = withContext(Dispatchers.IO) {
+    private suspend fun <T> write(notifyMemories: Boolean = true, block: (SQLiteDatabase) -> T): T = withContext(Dispatchers.IO) {
         val w = db.writable
-        w.beginTransaction()
+        w.beginTransactionNonExclusive()
         val result = try {
             block(w).also { w.setTransactionSuccessful() }
         } finally {
             w.endTransaction()
         }
-        version.update { it + 1 }
+        if (notifyMemories) memoriesVersion.update { it + 1 }
         result
+    }
+
+    private companion object {
+        const val LIKE_FALLBACK_THRESHOLD = 20
     }
 }

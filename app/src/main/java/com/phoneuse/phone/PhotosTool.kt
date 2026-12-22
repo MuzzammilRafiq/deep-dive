@@ -4,6 +4,8 @@ import com.phoneuse.i18n.Lang
 import com.phoneuse.i18n.tr
 import com.phoneuse.model.InputItem
 import com.phoneuse.model.ModelClient
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -97,9 +99,9 @@ data class PhotoQuery(
         /** ISO dates or local date-times in [zone]; a date-only [to] means the end of that day. */
         fun parse(from: String?, to: String?, near: Near?, album: String?, limit: Int?, zone: ZoneId): Result<PhotoQuery> {
             fun bad(reason: String) = Result.failure<PhotoQuery>(IllegalArgumentException(reason))
-            val start = from?.takeIf { it.isNotBlank() }?.let { parseIso(it) ?: return bad("from은 ISO 날짜·시간이어야 해요 ($from)") }
-            val endRaw = to?.takeIf { it.isNotBlank() }?.let { parseIso(it) ?: return bad("to는 ISO 날짜·시간이어야 해요 ($to)") }
-            val end = if (endRaw != null && !to!!.contains('T')) endRaw.plusDays(1) else endRaw
+            val start = from?.takeIf { it.isNotBlank() }?.let { parseIso(it, zone) ?: return bad("from은 ISO 날짜·시간이어야 해요 ($from)") }
+            val endRaw = to?.takeIf { it.isNotBlank() }?.let { parseIso(it, zone) ?: return bad("to는 ISO 날짜·시간이어야 해요 ($to)") }
+            val end = if (endRaw != null && !to.orEmpty().contains('T')) endRaw.plusDays(1) else endRaw
             if (start != null && end != null && !end.isAfter(start)) return bad("to가 from보다 앞이에요")
             if (near != null) {
                 if (near.lat !in -90.0..90.0 || near.lng !in -180.0..180.0) return bad("near의 좌표가 범위 밖이에요")
@@ -185,9 +187,13 @@ class PhotosTool(
             query.copy(box = box)
         }
         val rows: List<PhotoRow>
+        val ctx = currentCoroutineContext()
         val found = try {
             rows = source.rows(q.from, q.to, q.album, SCAN_MAX)
-            q.select(rows, locateHits = located) { source.location(it) }
+            q.select(rows, locateHits = located) { uri ->
+                ctx.ensureActive()
+                source.location(uri)
+            }
         } catch (e: SecurityException) {
             return readPermission()
         }
@@ -287,10 +293,11 @@ class PhotosTool(
         const val SCAN_MAX = 2000
         private const val MAX_NAME = 40
         private val ILLEGAL = Regex("""[\\/:*?"<>|\p{Cntrl}]""")
+        private val WHITESPACE = Regex("\\s+")
 
         /** A folder name: path and reserved characters become spaces; null when nothing usable is left. */
         fun albumName(name: String): String? {
-            val clean = name.replace(ILLEGAL, " ").replace(Regex("\\s+"), " ").trim().take(MAX_NAME).trim()
+            val clean = name.replace(ILLEGAL, " ").replace(WHITESPACE, " ").trim().take(MAX_NAME).trim()
             return clean.takeIf { it.isNotEmpty() && it.any { c -> c != '.' } && !it.startsWith('.') }
         }
     }

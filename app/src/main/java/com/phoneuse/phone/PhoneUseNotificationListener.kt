@@ -20,7 +20,9 @@ import java.util.concurrent.ConcurrentHashMap
  * those marked secret. Runs only while the user has given notification access in Settings.
  */
 class PhoneUseNotificationListener : NotificationListenerService() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Strictly serialize posted/removed DB updates so rapid swipe-dismisses can never race ahead of inserts.
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val labels = ConcurrentHashMap<String, String>()
 
     override fun onListenerConnected() {

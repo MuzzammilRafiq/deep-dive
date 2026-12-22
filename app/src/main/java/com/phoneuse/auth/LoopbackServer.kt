@@ -33,14 +33,19 @@ class LoopbackServer(
     fun open() {
         if (socket != null) return
         socket = try {
-            ServerSocket(port, 1, InetAddress.getByName("127.0.0.1"))
+            // Backlog > 1 avoids dropping /auth/callback when Chrome Custom Tabs preconnects speculatively.
+            ServerSocket(port, BACKLOG, InetAddress.getByName("127.0.0.1"))
         } catch (e: IOException) {
             throw AuthException(tr("Couldn't open the sign-in server", "로그인 서버를 열 수 없어요"))
         }
     }
 
     fun close() {
-        socket?.close()
+        try {
+            socket?.close()
+        } catch (_: IOException) {
+            // Never mask an earlier login failure during cleanup.
+        }
         socket = null
     }
 
@@ -84,12 +89,16 @@ class LoopbackServer(
     /** Returns the parameters of a valid callback, null for unrelated requests; throws on a bad callback. */
     private fun handle(client: Socket, expectedState: String): Map<String, String>? {
         client.soTimeout = READ_TIMEOUT_MS
-        val input = client.getInputStream().bufferedReader(Charsets.ISO_8859_1)
-        val requestLine = try { input.readLine() } catch (e: IOException) { null } ?: return null
-        // Drain headers so the browser sees a clean response.
-        try {
-            while (true) { val l = input.readLine(); if (l.isNullOrEmpty()) break }
-        } catch (e: IOException) { /* ignore */ }
+        val input = client.getInputStream()
+        val deadline = System.currentTimeMillis() + READ_TIMEOUT_MS
+        val requestLine = readBoundedLine(input, deadline) ?: return null
+        // Drain bounded headers so the browser sees a clean response without letting a rogue local client stall us.
+        var headers = 0
+        while (headers < MAX_HEADERS) {
+            val l = readBoundedLine(input, deadline) ?: break
+            if (l.isEmpty()) break
+            headers++
+        }
 
         val target = requestLine.split(' ').getOrNull(1) ?: return null
         val url = "http://127.0.0.1$target".toHttpUrlOrNull()
@@ -145,8 +154,26 @@ class LoopbackServer(
         } catch (e: IOException) { /* browser went away; nothing to do */ }
     }
 
+    private fun readBoundedLine(input: java.io.InputStream, deadlineMs: Long): String? {
+        val sb = StringBuilder(128)
+        while (sb.length < MAX_LINE_LENGTH) {
+            if (System.currentTimeMillis() >= deadlineMs) return null
+            val b = try { input.read() } catch (_: IOException) { return null }
+            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) {
+                if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') sb.setLength(sb.length - 1)
+                return sb.toString()
+            }
+            sb.append(b.toChar())
+        }
+        return null
+    }
+
     private companion object {
         const val POLL_MS = 250L
         const val READ_TIMEOUT_MS = 5_000
+        const val BACKLOG = 8
+        const val MAX_LINE_LENGTH = 8 * 1024
+        const val MAX_HEADERS = 64
     }
 }

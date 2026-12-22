@@ -1,6 +1,9 @@
 package com.phoneuse.phone
 
 import android.view.KeyEvent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
@@ -105,7 +108,7 @@ interface ControlsSource {
  */
 class ControlsTool(
     private val source: ControlsSource,
-    private val pause: (Long) -> Unit = { Thread.sleep(it) },
+    private val pause: ((Long) -> Unit)? = null,
 ) {
     fun flashlight(on: Boolean): PhoneReply = when (source.torch(on)) {
         TorchResult.DONE -> PhoneReply.Ok(if (on) "OK: 손전등을 켰어요" else "OK: 손전등을 껐어요", outcome = PhoneOutcome.flashlightRequested(on))
@@ -200,8 +203,20 @@ class ControlsTool(
     }
 
     internal fun readMedia(request: MediaRequest.Sent): PhoneReply {
+        val custom = pause
+        if (custom != null) custom(SETTLE_MS) else Thread.sleep(SETTLE_MS)
+        return readMediaNow(request)
+    }
+
+    /** Non-blocking settle wait (coroutine [delay]) unless a test injected a custom [pause]. */
+    internal suspend fun readMediaSuspending(request: MediaRequest.Sent): PhoneReply {
+        val custom = pause
+        if (custom != null) withContext(Dispatchers.IO) { custom(SETTLE_MS) } else delay(SETTLE_MS)
+        return withContext(Dispatchers.IO) { readMediaNow(request) }
+    }
+
+    private fun readMediaNow(request: MediaRequest.Sent): PhoneReply {
         val a = request.action
-        pause(SETTLE_MS)
         val playing = runCatching { source.musicActive() }.getOrNull()
         val state = when {
             playing == null -> ""

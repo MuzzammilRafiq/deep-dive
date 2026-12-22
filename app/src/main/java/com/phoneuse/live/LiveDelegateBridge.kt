@@ -14,8 +14,14 @@ import com.phoneuse.overlay.DockCard
 import com.phoneuse.overlay.OverlayUserGate
 import com.phoneuse.overlay.koreanName
 import com.phoneuse.service.PhoneUseAccessibilityService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -43,6 +49,12 @@ interface DelegateRunnerPort {
 
     /** The run's step lines so far, in order; empty once it ended. */
     val steps: List<String>
+
+    /** Steps added since [fromIndex]; defaults to slicing [steps]. */
+    fun stepsFrom(fromIndex: Int): List<String> = steps.drop(fromIndex)
+
+    /** Optional push listener fired on run completion, steps, or approval changes; null for poll-only ports. */
+    fun observeChanges(scope: CoroutineScope, onChange: () -> Unit): Job? = null
 
     val approval: DelegateApproval?
 
@@ -75,9 +87,27 @@ class AgentRunnerPort(
     }
 
     @Volatile private var sent: Sent? = null
+    @Volatile private var onChangeCallback: (() -> Unit)? = null
 
     override val running: Boolean get() = sent.let { it != null && it.end == null }
     override val steps: List<String> get() = if (running) runner.liveSteps.value.map { it.text } else emptyList()
+
+    override fun stepsFrom(fromIndex: Int): List<String> {
+        if (!running) return emptyList()
+        val live = runner.liveSteps.value
+        if (fromIndex >= live.size) return emptyList()
+        return List(live.size - fromIndex) { live[fromIndex + it].text }
+    }
+
+    override fun observeChanges(scope: CoroutineScope, onChange: () -> Unit): Job {
+        onChangeCallback = onChange
+        return scope.launch {
+            launch { runner.liveSteps.drop(1).collect { onChange() } }
+            launch { runner.chatGate.card.drop(1).collect { onChange() } }
+        }.also { job ->
+            job.invokeOnCompletion { if (onChangeCallback === onChange) onChangeCallback = null }
+        }
+    }
 
     /** The run asks in the chat until it first touches the device, and on the overlay's dock from then on. */
     override val approval: DelegateApproval?
@@ -105,7 +135,10 @@ class AgentRunnerPort(
 
     override fun send(conversationId: Long?, task: String, context: String?): Boolean {
         val next = Sent(now())
-        val started = runner.send(conversationId, task, liveContext = context, onEnd = { next.end = it })
+        val started = runner.send(conversationId, task, liveContext = context, onEnd = {
+            next.end = it
+            onChangeCallback?.invoke()
+        })
         if (started) sent = next
         return started
     }
@@ -147,10 +180,11 @@ class AgentRunnerPort(
     override suspend fun result(): DelegateResult {
         val sent = sent
         val end = sent?.end ?: return DelegateResult(null, failed = true)
-        // The runner's own text; the chat only fills in for a run that ended without one.
+        // The runner's own text; the chat only fills in for a run that ended without one (offloaded to IO).
         val text = end.reply ?: end.conversationId?.let { id ->
-            chats.messages(id).catch { emit(emptyList()) }.first()
-                .lastOrNull { it.role == MessageRole.ASSISTANT && it.createdAt >= sent.startedAt }?.text
+            withContext(Dispatchers.IO) {
+                chats.messages(id).catch { emit(emptyList()) }.first()
+            }.lastOrNull { it.role == MessageRole.ASSISTANT && it.createdAt >= sent.startedAt }?.text
         }
         return DelegateResult(
             text,
@@ -192,6 +226,9 @@ class LiveDelegateBridge(
     private val onConversation: (Long) -> Unit = {},
     /** One line with the outcome of a task the user did not stop, for the transcript. */
     private val onResult: (String) -> Unit = {},
+    /** Fallible send hooks returning false when the socket rejects; keeps notes queued across disconnects. */
+    private val tryRespond: (LiveToolResponse) -> Boolean = { respond(it); true },
+    private val tryTell: (String) -> Boolean = { tell(it); true },
 ) {
     private class Run(val callId: String, val task: String, val startedAt: Long, val agent: String) {
         val steps = mutableListOf<String>()
@@ -210,6 +247,9 @@ class LiveDelegateBridge(
 
     private var run: Run? = null
 
+    /** A task is running, or something about one is still to be told. */
+    val busy: Boolean get() = run != null || notes.isNotEmpty()
+
     /** Updates the run could not take yet; those it never takes become the next task. */
     private val updates = mutableListOf<String>()
 
@@ -221,6 +261,23 @@ class LiveDelegateBridge(
     private val notes = ArrayDeque<Note>()
     private var lastToldAt = 0L
     private var activity: String? = null
+    private var observerJob: Job? = null
+
+    /** True when the underlying runner pushes completion/step/approval notifications directly. */
+    val isPushObserved: Boolean get() = observerJob?.isActive == true
+
+    /** Attaches push change notifications from [runner] if supported; returns true when push-backed. */
+    fun attachObserver(scope: CoroutineScope, onChange: () -> Unit): Boolean {
+        observerJob?.cancel()
+        observerJob = runner.observeChanges(scope, onChange)
+        return observerJob != null
+    }
+
+    /** Remaining ms before the next queued note may flush, or null if no notes are queued. */
+    fun nextFlushDelayMs(): Long? {
+        if (notes.isEmpty()) return null
+        return (NOTE_GAP_MS - (now() - lastToldAt)).coerceAtLeast(0L)
+    }
 
     /** Answers one function call from the voice model. */
     fun handle(call: LiveToolCall) {
@@ -306,6 +363,8 @@ class LiveDelegateBridge(
      * carries on by itself and answers in a notification; hanging up stops it ([AgentRunner.stopFromLive]).
      */
     fun dispose() {
+        observerJob?.cancel()
+        observerJob = null
         runner.leave()
         run = null
         updates.clear()
@@ -421,7 +480,7 @@ class LiveDelegateBridge(
     private suspend fun update(run: Run) {
         // Read before the rest: a run that ends meanwhile is picked up on the next tick, with its last steps seen.
         val running = runner.running
-        runner.steps.drop(run.steps.size).forEach { run.steps += clip(it, STEP_CHARS) }
+        runner.stepsFrom(run.steps.size).forEach { run.steps += clip(it, STEP_CHARS) }
         if (running && !run.stopped) while (updates.isNotEmpty() && runner.steer(updates.first())) updates.removeAt(0)
 
         val approval = if (running) runner.approval else null
@@ -485,28 +544,30 @@ class LiveDelegateBridge(
         if (started != null) started.detached = true else tell("[agent failed] The phone agent is busy, so it didn't get this: $task")
     }
 
-    /** Passes on one approval request or result, only when nobody is talking. */
+    /** Passes on one approval request or result, only when nobody is talking; keeps it queued if sending fails. */
     private fun flush() {
         if (now() - lastToldAt < NOTE_GAP_MS || !isIdle()) return
-        val note = notes.removeFirstOrNull() ?: return
-        lastToldAt = now()
-        if (note.approval) note.run.askedAt = now()
-        if (note.data == null || !asyncTools || note.run.detached) {
-            tell(note.text)
+        val note = notes.firstOrNull() ?: return
+        val sent = if (note.data == null || !asyncTools || note.run.detached) {
+            tryTell(note.text)
         } else {
             closeCall(note.run, note.data, LiveToolScheduling.WHEN_IDLE)
         }
+        if (!sent) return
+        notes.removeFirst()
+        lastToldAt = now()
+        if (note.approval) note.run.askedAt = now()
     }
 
-    private fun closeCall(run: Run, data: JsonObject, scheduling: LiveToolScheduling) =
-        respond(LiveToolResponse(run.callId, RUN_PHONE_TASK, data, willContinue = false, scheduling = scheduling))
+    private fun closeCall(run: Run, data: JsonObject, scheduling: LiveToolScheduling): Boolean =
+        tryRespond(LiveToolResponse(run.callId, RUN_PHONE_TASK, data, willContinue = false, scheduling = scheduling))
 
     private fun report() {
         val run = run
         val next = when {
             run == null -> null
             run.approval != null -> "${run.agent} needs your approval"
-            else -> "${run.agent} · ${run.steps.lastOrNull()?.let { clip(it, ACTIVITY_CHARS) } ?: clock(now() - run.startedAt)}"
+            else -> "${run.agent} · ${run.steps.lastOrNull()?.let { clip(it, ACTIVITY_CHARS) } ?: "Starting…"}"
         }
         if (next == activity) return
         activity = next

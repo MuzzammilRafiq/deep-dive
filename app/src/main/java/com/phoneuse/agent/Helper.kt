@@ -57,10 +57,30 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
         onUsage: suspend (Usage) -> Unit,
         interrupted: () -> Boolean = { false },
         random: kotlin.random.Random = kotlin.random.Random.Default,
+        initialScreen: CompressedScreen? = null,
     ): Result {
-        val start = executor.observe()
+        // The helper is strictly text-only; reuse the main loop's freshly verified screen when unchanged to avoid
+        // a redundant waitForIdle + tree read + capture probe, and capture one final marked screenshot on hand-back.
+        val reused = initialScreen?.takeIf { !it.captureBlocked && executor.canReuseObserved(it) }
+        val start = if (reused != null) {
+            ToolResult("# Screen\n${reused.text}", reused, null, null, fact = ActionFact.Read)
+        } else {
+            executor.observeTextOnly()
+        }
         var current = start.screen
-        var screenshot = start.screenshot
+        var screenshot: ByteArray? = start.screenshot
+        suspend fun finishResult(ok: Boolean, report: String, scrolls: Int, steps: Int): Result {
+            val finalShot = screenshot ?: current?.takeIf { !it.captureBlocked }?.let { screen ->
+                try {
+                    executor.screenshotFor(screen)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            return Result(ok, report, current, scrolls, steps, finalShot)
+        }
         val input = ArrayList<InputItem>()
         input += InputItem.UserText(taskText(task, doneWhen))
         var screenAt = input.size
@@ -68,29 +88,30 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
         input += InputItem.UserText(start.output)
         val journal = ScreenJournal()
         start.screen?.let { journal.revisit(0, "start", it) }
+        val instructions = instructions(executor.inlineRiskEnabled)
         val tools = executor.specs.filter { it.name in TOOLS }.map(::withoutClaim) + REPORT
         var scrolls = 0
         var lastText: String? = null
         for (step in 1..maxSteps) {
             if (interrupted()) {
-                return Result(false, "stopped: the user sent a new instruction; last note: ${lastText ?: "none"}", current, scrolls, step - 1, screenshot)
+                return finishResult(false, "stopped: the user sent a new instruction; last note: ${lastText ?: "none"}", scrolls, step - 1)
             }
             // Told before its last call, so what it collected is reported instead of lost at the step limit.
             if (step == maxSteps && maxSteps > 1) input += InputItem.UserText(LAST_STEP)
             val turn = try {
-                ModelRetry.call(random = random) { model.next(INSTRUCTIONS, input, tools) }
+                ModelRetry.call(random = random) { model.next(instructions, input, tools) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ModelException) {
                 available = false
-                return Result(false, "helper unavailable (${e.message}); do this yourself", current, scrolls, step - 1, screenshot)
+                return finishResult(false, "helper unavailable (${e.message}); do this yourself", scrolls, step - 1)
             }
             turn.usage?.let { onUsage(it) }
             // A reference is for the turn right after an action. The helper is never sent one, so its own turn spends it.
             observations.clear()
             input += turn.reasoning
             turn.text?.let { lastText = it; input += InputItem.AssistantText(it) }
-            if (turn.calls.isEmpty()) return Result(true, turn.text ?: "(no report)", current, scrolls, step, screenshot)
+            if (turn.calls.isEmpty()) return finishResult(true, turn.text ?: "(no report)", scrolls, step)
             // One call per turn, as in the main loop: a later call's element numbers were chosen on a screen the
             // first one may have changed. The others go back unrun.
             val call = turn.calls.first()
@@ -98,7 +119,7 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
                 val args = parse(call.argumentsJson)
                 val ok = (args?.get("ok") as? JsonPrimitive)?.content != "false"
                 val text = (args?.get("result") as? JsonPrimitive)?.content ?: "(empty report)"
-                return Result(ok, text, current, scrolls, step, screenshot)
+                return finishResult(ok, text, scrolls, step)
             }
             val unrun = turn.calls.drop(1)
             fun sendBackUnrun() = unrun.forEach {
@@ -131,11 +152,11 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
             sendBackUnrun()
             // A declined confirmation is the user's answer: the helper does not try again.
             if (out.startsWith("CANCELLED") || out.contains(": CANCELLED")) {
-                return Result(false, "the user cancelled a step; stopped", current, scrolls, step, screenshot)
+                return finishResult(false, "the user cancelled a step; stopped", scrolls, step)
             }
             if (!out.startsWith("ERROR")) scrolls += scrollsIn(call)
         }
-        return Result(false, "step limit reached; last note: ${lastText ?: "none"}", current, scrolls, maxSteps, screenshot)
+        return finishResult(false, "step limit reached; last note: ${lastText ?: "none"}", scrolls, maxSteps)
     }
 
     private fun parse(json: String): JsonObject? = try {
@@ -202,9 +223,13 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
             - Only the first call of each response runs. Do several predictable steps per call with batch (elements on screens you have not seen can be named by args.target, their visible label).
             - Collect facts exactly as shown (names, prices, dates, counts). Do not judge, choose or recommend: the main assistant decides.
             - Stay in this app. Do not send, pay, delete, log in or change settings; if the task needs that, report and say so.
-            ${RiskJudge.PROMPT}
             - You keep your earlier reasoning, and earlier screens stay as one-line digests; a result that says "Seen before" means you are back on a screen you already saw. If you are not making progress, report ok=false with what you saw rather than repeating yourself. Keep reports compact: one line per item.
         """.trimIndent()
+
+        private val INSTRUCTIONS_WITH_INLINE_RISK = INSTRUCTIONS + "\n" + RiskJudge.PROMPT
+
+        fun instructions(inlineRisk: Boolean = false): String =
+            if (inlineRisk) INSTRUCTIONS_WITH_INLINE_RISK else INSTRUCTIONS
 
         private val REPORT = ToolSpec(
             "report",

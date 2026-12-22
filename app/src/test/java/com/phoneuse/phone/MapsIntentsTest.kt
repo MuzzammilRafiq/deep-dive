@@ -10,7 +10,7 @@ class MapsIntentsTest {
         val both = MapsIntents.routeTarget(37.5, 127.0, "강남역 11번 출구") { true }
         assertEquals(MapsIntents.NAVER, both.packageName)
         assertEquals(
-            "nmap://route/public?dlat=37.5&dlng=127.0&dname=%EA%B0%95%EB%82%A8%EC%97%AD%2011%EB%B2%88%20%EC%B6%9C%EA%B5%AC&appname=com.phoneuse",
+            "nmap://route/public?dlat=37.5&dlng=127.0&dname=%EA%B0%95%EB%82%A8%EC%97%AD%2011%EB%B2%88%20%EC%B6%9C%EA%B5%AC&appname=${com.phoneuse.BuildConfig.APPLICATION_ID}",
             both.uri,
         )
         val kakao = MapsIntents.routeTarget(37.5, 127.0, "x") { it == MapsIntents.KAKAO }

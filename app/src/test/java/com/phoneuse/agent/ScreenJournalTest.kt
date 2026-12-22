@@ -113,4 +113,16 @@ class ScreenJournalTest {
     @Test fun digestKeepsTheAppAndFirstLabels() {
         assertEquals("[earlier screen: viva.republica.toss · 자산 | 수익]", ScreenJournal.digest(screen("자산", "수익")))
     }
+
+    @Test fun loopRefusalChecksRecentSuffixEvenAfterEarlierProgress() {
+        val j = ScreenJournal()
+        val s1 = screen("Item 1")
+        val s2 = screen("Item 2")
+        // First scroll from s1 made progress to s2; later scrolls from s1 got stuck on s1 twice.
+        j.revisit(1, "스크롤: 아래", s2, from = s1)
+        j.revisit(2, "스크롤: 아래", s1, from = s1)
+        j.revisit(3, "스크롤: 아래", s1, from = s1)
+        val refusal = j.loopRefusal("스크롤: 아래", s1)
+        assertTrue("recent stuck suffix must trigger loop refusal: $refusal", refusal?.startsWith("NOT RUN: loop.") == true)
+    }
 }

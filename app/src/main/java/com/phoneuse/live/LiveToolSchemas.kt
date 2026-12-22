@@ -56,21 +56,23 @@ fun delegateToolDeclarations(nonBlocking: Boolean): List<LiveToolDeclaration> = 
     LiveToolDeclaration(STOP_PHONE_TASK, "Stops the phone agent's current task.", obj()),
 )
 
-private val index = prop("integer", "Element number shown as [n] in the screen list.")
-private val x = prop("integer", "X, normalized 0..1000 from left to right.")
-private val y = prop("integer", "Y, normalized 0..1000 from top to bottom.")
-private val risk = enumProp(
-    "Set when this step really pays, touches security, deletes, sends to others or changes a setting.",
-    listOf("money", "security", "delete", "send", "change"),
-)
+private val index = prop("integer", "Element [n] from screen list.")
+private val x = prop("integer", "X (0..1000).")
+private val y = prop("integer", "Y (0..1000).")
 
-/** Direct mode: the few screen tools Live needs. [LiveDirectExecutor] maps them onto ToolExecutor's own. */
-fun directToolDeclarations(): List<LiveToolDeclaration> = listOf(
+/**
+ * Direct mode: the few screen tools Live needs. [LiveDirectExecutor] maps them onto ToolExecutor's own. [blocking]
+ * makes Gemini wait for each result, as the next step is chosen on the screen it returns.
+ */
+fun directToolDeclarations(blocking: Boolean = false): List<LiveToolDeclaration> =
+    if (blocking) DIRECT_TOOLS.map { it.copy(blocking = true) } else DIRECT_TOOLS
+
+private val DIRECT_TOOLS = listOf(
     LiveToolDeclaration("get_screen", "Read the current screen: numbered elements and a screenshot.", obj()),
-    LiveToolDeclaration("tap", "Tap an element by index, or a point by x and y.", obj("index" to index, "x" to x, "y" to y, "risk" to risk)),
+    LiveToolDeclaration("tap", "Tap an element by index, or a point by x and y.", obj("index" to index, "x" to x, "y" to y)),
     LiveToolDeclaration(
         "long_press", "Long-press an element by index, or a point by x and y.",
-        obj("index" to index, "x" to x, "y" to y, "risk" to risk),
+        obj("index" to index, "x" to x, "y" to y),
     ),
     LiveToolDeclaration(
         "type_text", "Enter text into an editable element. Omit index only for the focused field. Tap a search button first: the field opens then.",
@@ -78,7 +80,6 @@ fun directToolDeclarations(): List<LiveToolDeclaration> = listOf(
             "index" to index,
             "text" to prop("string", "Text to enter."),
             "submit" to prop("boolean", "Press Enter/Search afterwards."),
-            "risk" to risk,
             required = listOf("text"),
         ),
     ),
@@ -91,7 +92,6 @@ fun directToolDeclarations(): List<LiveToolDeclaration> = listOf(
             "y" to y,
             "text" to prop("string", "Text to enter."),
             "submit" to prop("boolean", "Press Enter/Search afterwards. Set true when searching."),
-            "risk" to risk,
             required = listOf("text"),
         ),
     ),
@@ -117,14 +117,13 @@ fun directToolDeclarations(): List<LiveToolDeclaration> = listOf(
             "y2" to y,
             "hold_ms" to prop("integer", "Hold before dragging in ms (default 200; use 600 for long-press drag)."),
             "duration_ms" to prop("integer", "Drag time in ms (default 450)."),
-            "risk" to risk,
             required = listOf("x1", "y1", "x2", "y2"),
         ),
     ),
     LiveToolDeclaration("press_back", "Press Back.", obj()),
     LiveToolDeclaration("press_home", "Go to the home screen.", obj()),
     LiveToolDeclaration("open_app", "Open an app by its name.", obj("name" to prop("string", "App name or part of it."), required = listOf("name"))),
-    LiveToolDeclaration("list_apps", "List the installed apps.", obj()),
+    LiveToolDeclaration("list_apps", "List installed apps, optionally filtered by query.", obj("query" to prop("string", "Optional app name filter."))),
     LiveToolDeclaration("wait", "Wait for the screen to change, then read it.", obj("seconds" to prop("number", "Seconds, at most 5 (default 1)."))),
 )
 

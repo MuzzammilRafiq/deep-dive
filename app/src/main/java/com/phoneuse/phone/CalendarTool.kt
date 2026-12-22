@@ -53,9 +53,11 @@ internal data class NormalEvent(
 
 /** Checks and reads calendar_add's arguments. */
 object EventDrafts {
+    private val WHITESPACE = Regex("\\s+")
+
     /** The draft read, or a reason it cannot be. A date-only event runs to the end of its (inclusive) last day. */
     internal fun normalize(d: EventDraft): Result<NormalEvent> {
-        val title = d.title.replace(Regex("\\s+"), " ").trim()
+        val title = d.title.replace(WHITESPACE, " ").trim()
         if (title.isEmpty()) return fail("title이 비었어요")
         if (title.length > MAX_TITLE) return fail("title이 너무 길어요 (최대 ${MAX_TITLE}자)")
         val start = parseIso(d.start) ?: return fail("start는 ISO 날짜·시간이어야 해요 (${d.start})")
@@ -65,7 +67,7 @@ object EventDrafts {
         // Stored all-day ends are exclusive midnights.
         if (allDay) end = end.toLocalDate().plusDays(1).atStartOfDay()
         if (d.reminderMin != null && d.reminderMin !in 0..MAX_REMINDER_MIN) return fail("reminder_min은 0–$MAX_REMINDER_MIN 이어야 해요")
-        val location = d.location?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotEmpty() }?.take(MAX_LOCATION)
+        val location = d.location?.replace(WHITESPACE, " ")?.trim()?.takeIf { it.isNotEmpty() }?.take(MAX_LOCATION)
         return Result.success(NormalEvent(title, start, end, allDay, location, d.reminderMin))
     }
 

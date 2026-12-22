@@ -11,6 +11,8 @@ object Occlusion {
      * spans the element's whole width (or height) cuts it from that side; any other overlap leaves the element as
      * it is unless it covers the element's centre, which then counts as covered.
      */
+    private const val MIN_SLIVER_PX = 4
+
     fun visiblePart(b: Bounds, above: List<Bounds>): Bounds? {
         var cur = b
         for (r in above) {
@@ -34,6 +36,15 @@ object Occlusion {
                 else -> cur
             }
             if (cur.isEmpty) return null
+        }
+        if (cur !== b) {
+            if (cur.right - cur.left < MIN_SLIVER_PX || cur.bottom - cur.top < MIN_SLIVER_PX) return null
+            // If shrinking cur moved its centre under an earlier partial-overlap rect, it is no longer safely tappable.
+            if (above.size > 1) {
+                for (r in above) {
+                    if (r.containsPoint(cur.centerX, cur.centerY)) return null
+                }
+            }
         }
         return cur
     }

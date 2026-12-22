@@ -830,4 +830,25 @@ class OpenAiResponsesClientTest {
         assertTrue(turn.firstByteMs != null && turn.firstByteMs!! >= 0)
         assertTrue(turn.firstOutputMs != null && turn.firstOutputMs!! >= turn.firstByteMs!!)
     }
+
+    @Test fun chunkedRequestSetsExactContentLengthAndSkipsEchoedToolsInCompleted() = runBlocking {
+        val echoedTools = (1..20).joinToString(",") { i -> """{"type":"function","name":"tool_$i","description":"long desc $i","parameters":{"type":"object"}}""" }
+        server.enqueue(
+            sse(
+                completed(
+                    """{"instructions":"${"긴 한글 설명 ".repeat(20)}","tools":[$echoedTools],"output":[{"type":"message","content":[{"type":"output_text","text":"완료"}]}],"usage":{"input_tokens":500,"output_tokens":12,"input_tokens_details":{"cached_tokens":400}}}""",
+                ),
+            ),
+        )
+        val turn = client().next(
+            "한글 instructions",
+            listOf(InputItem.UserText("안녕"), InputItem.UserImage("QUJD", "image/jpeg")),
+            listOf(tool),
+        )
+        val req = server.takeRequest()
+        val rawBytes = req.body.readByteArray()
+        assertEquals(rawBytes.size.toString(), req.getHeader("Content-Length"))
+        assertEquals("완료", turn.text)
+        assertEquals(Usage(500, 12, 400), turn.usage)
+    }
 }

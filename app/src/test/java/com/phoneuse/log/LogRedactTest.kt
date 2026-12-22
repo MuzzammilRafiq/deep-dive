@@ -9,6 +9,7 @@ class LogRedactTest {
         for (secret in listOf(
             "AIzaSyA1234567890abcdefghijklmnopqrstu", "sk-proj-abcdefghijklmnop1234", "ya29.a0AfH6SMBabcdefghijkl",
             "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3In0.c2lnbmF0dXJl",
+            "AQ.Abcdefghijklmnopqrstuvwxyz1234", "github_pat_1234567890abcdef1234",
         )) {
             val out = LogRedact.clean("a $secret b")
             assertEquals("a *** b", out)

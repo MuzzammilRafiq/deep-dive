@@ -268,37 +268,54 @@ class IdleWaiter(private val clock: () -> Long) {
         val busyDeadline = start + maxOf(policy.capMs, policy.busyCapMs)
         var last: ScreenSample? = null
         var previous: ScreenSample? = null
-        var lastAt = Long.MIN_VALUE
+        var lastSampleStart = Long.MIN_VALUE
+        var lastSampleEnd = Long.MIN_VALUE
+        var firstEventAt = Long.MIN_VALUE
         var cost = recentSampleCostMs
         while (true) {
             // Drain before reading lastEvent so any event arriving after this point wakes the wait below.
             while (wakeSignal.tryReceive().isSuccess) { }
             val now = clock()
             val event = lastEvent.takeIf { it != Long.MIN_VALUE && it >= eventFloor }
+            if (event != null && firstEventAt == Long.MIN_VALUE) firstEventAt = event
             val decision = policy.decide(start, now, event, waitForChange)
             val extendingForBusy = sample != null && last?.busy == true && now < busyDeadline
             val activeDeadline = if (extendingForBusy) busyDeadline else deadline
-            if (decision == Settled.NO_CHANGE && !extendingForBusy && (sample == null || last != null)) return decision
-            if (decision == Settled.CAP && !extendingForBusy) return decision
-            if (sample == null || (event == null && decision == null && !extendingForBusy) || now - start < policy.sampleFromMs) {
-                if (sample == null && decision != null) return decision
-                awaitNext(nextWaitMs(now, start, event, activeDeadline, lastAt, sample != null, policy, waitForChange, baseline, last))
-                continue
-            }
-            // A sample is due every stableGapMs, and a QUIET end needs one taken after the latest event.
-            val due = lastAt == Long.MIN_VALUE || now - lastAt >= policy.stableGapMs ||
-                (decision == Settled.QUIET && event != null && lastAt < event)
             val fitsBudget = if (last == null) {
                 now + minOf(cost, policy.capMs / 2) < activeDeadline
             } else {
                 now + cost < activeDeadline
             }
+            if (decision == Settled.NO_CHANGE && !extendingForBusy && (sample == null || last != null || !fitsBudget)) {
+                return decision
+            }
+            if (decision == Settled.CAP && !extendingForBusy) return decision
+            val firstSampleAt = if (waitForChange && last == null && firstEventAt != Long.MIN_VALUE && decision == null) {
+                firstEventAt + minOf(FIRST_SAMPLE_COALESCE_MS, policy.quietMs)
+            } else {
+                Long.MIN_VALUE
+            }
+            if (sample == null || (event == null && decision == null && !extendingForBusy) || now - start < policy.sampleFromMs) {
+                if (sample == null && decision != null) return decision
+                awaitNext(nextWaitMs(now, start, event, activeDeadline, lastSampleEnd, firstSampleAt, sample != null, policy, waitForChange, baseline, last))
+                continue
+            }
+            // Coalesce rapid multi-event layout bursts (~18 ms) before starting the first post-action tree read,
+            // while immediately sampling if the screen is already QUIET or past the coalesce window.
+            val coalescingFirst = firstSampleAt != Long.MIN_VALUE && now < firstSampleAt
+            // A sample is due every stableGapMs, and a QUIET end needs one started at or after the latest event.
+            val due = !coalescingFirst && (
+                lastSampleStart == Long.MIN_VALUE || now - lastSampleEnd >= policy.stableGapMs ||
+                    (decision == Settled.QUIET && event != null && lastSampleStart < event)
+                )
             if (due && fitsBudget) {
                 previous = last
                 val t0 = clock()
                 last = sample(activeDeadline)
-                lastAt = clock()
-                val measured = (lastAt - t0).coerceAtLeast(0L)
+                val t1 = clock()
+                lastSampleStart = t0
+                lastSampleEnd = t1
+                val measured = (t1 - t0).coerceAtLeast(0L)
                 cost = measured
                 if (measured > 0L) {
                     val prev = recentSampleCostMs
@@ -310,9 +327,9 @@ class IdleWaiter(private val clock: () -> Long) {
             val s = last
             if (s != null && !s.busy && !s.truncated) {
                 if (now >= deadline) return Settled.QUIET
-                val tooEarly = baseline != null && s.hash == baseline && lastAt - start < policy.firstEventMs
+                val tooEarly = baseline != null && s.hash == baseline && lastSampleEnd - start < policy.firstEventMs
                 if (!tooEarly) {
-                    if (decision == Settled.QUIET && (event == null || lastAt >= event)) return Settled.QUIET
+                    if (decision == Settled.QUIET && (event == null || lastSampleStart >= event)) return Settled.QUIET
                     val p = previous
                     if (p != null && !p.truncated && p.hash == s.hash) return Settled.STABLE
                     if (now - start >= policy.animatedCapMs && animatingSince(now - ANIMATED_RECENT_MS)) {
@@ -320,7 +337,7 @@ class IdleWaiter(private val clock: () -> Long) {
                     }
                 }
             }
-            awaitNext(nextWaitMs(now, start, event, activeDeadline, lastAt, sample != null, policy, waitForChange, baseline, last))
+            awaitNext(nextWaitMs(now, start, event, activeDeadline, lastSampleEnd, firstSampleAt, true, policy, waitForChange, baseline, last))
         }
     }
 
@@ -348,6 +365,7 @@ class IdleWaiter(private val clock: () -> Long) {
         event: Long?,
         activeDeadline: Long,
         lastAt: Long,
+        firstSampleAt: Long,
         hasSampler: Boolean,
         policy: SettlePolicy,
         waitForChange: Boolean,
@@ -365,6 +383,8 @@ class IdleWaiter(private val clock: () -> Long) {
             val sampleFromAt = start + policy.sampleFromMs
             if (sampleFromAt > now) {
                 nextAt = minOf(nextAt, sampleFromAt)
+            } else if (firstSampleAt != Long.MIN_VALUE && firstSampleAt > now) {
+                nextAt = minOf(nextAt, firstSampleAt)
             } else if (lastAt != Long.MIN_VALUE) {
                 val sampleAt = lastAt + policy.stableGapMs
                 if (sampleAt > now) nextAt = minOf(nextAt, sampleAt)
@@ -395,6 +415,8 @@ class IdleWaiter(private val clock: () -> Long) {
         private const val ANIMATED_RECENT_MS = 300L
         private const val MAX_STREAKS = 64
         private const val MAX_TRACKED_SAMPLE_COST_MS = 250L
+        /** Brief burst-coalesce window (~1 frame) so multi-event layout transitions settle into one tree read. */
+        const val FIRST_SAMPLE_COALESCE_MS = 18L
 
         // AccessibilityEvent types (the values are part of the platform API).
         const val TYPE_VIEW_CLICKED = 0x1

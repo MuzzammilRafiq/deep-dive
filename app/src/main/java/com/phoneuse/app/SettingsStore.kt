@@ -18,10 +18,12 @@ import com.phoneuse.security.KeystoreSecretBox
 import com.phoneuse.security.SecretBox
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import java.util.UUID
 
 private val Context.dataStore by preferencesDataStore(name = "settings")
 
@@ -79,39 +81,46 @@ class SettingsStore internal constructor(
      * wrote about themselves.
      */
     internal val forLog: Flow<Map<String, String>> = store.data.map { prefs ->
+        if (!com.phoneuse.log.AppLog.on) return@map emptyMap()
         prefs.asMap().entries.associate { (key, value) ->
             val private = key.name.startsWith("secret_") || key == ABOUT_ME || key == CALL_NAME || key in RETIRED_SECRETS
             key.name to if (private) "(set, not logged)" else value.toString()
         }.toSortedMap()
-    }
+    }.distinctUntilChanged()
 
-    val authMode: Flow<AuthMode> = store.data.map { modeOf(it) }
+    /** Theme and text size read together in one DataStore pass at startup. */
+    internal val appearance: Flow<Pair<ThemeMode, FontSize>> = store.data.map { prefs ->
+        val theme = prefs[THEME]?.let { s -> ThemeMode.entries.firstOrNull { it.name == s } } ?: ThemeMode.SYSTEM
+        theme to enumOf(prefs[FONT_SIZE], FontSize.DEFAULT)
+    }.distinctUntilChanged()
+
+    val authMode: Flow<AuthMode> = store.data.map { modeOf(it) }.distinctUntilChanged()
 
     /** The chosen model of the chosen provider (each provider keeps its own, see [ModelProviders]). */
-    val model: Flow<String> = store.data.map { ModelProviders.chosenModel(it, modeOf(it)) }
+    val model: Flow<String> = store.data.map { ModelProviders.chosenModel(it, modeOf(it)) }.distinctUntilChanged()
 
     /** Gemini Live task execution: DIRECT (Live controls phone) or DELEGATE (hands off to active backend). */
-    val liveTaskMode: Flow<LiveTaskMode> = store.data.map { enumOf(it[LIVE_TASK_MODE], LiveTaskMode.DELEGATE) }
+    val liveTaskMode: Flow<LiveTaskMode> = store.data.map { enumOf(it[LIVE_TASK_MODE], LiveTaskMode.DELEGATE) }.distinctUntilChanged()
 
     /** Gemini Live WebSocket model id. */
-    val liveModel: Flow<String> = store.data.map { it[LIVE_MODEL]?.takeIf { s -> s.isNotBlank() } ?: DEFAULT_LIVE_MODEL }
+    val liveModel: Flow<String> = store.data.map { it[LIVE_MODEL]?.takeIf { s -> s.isNotBlank() } ?: DEFAULT_LIVE_MODEL }.distinctUntilChanged()
 
     /** Gemini Live prebuilt speech voice name. */
-    val liveVoice: Flow<String> = store.data.map { it[LIVE_VOICE]?.takeIf { s -> s.isNotBlank() } ?: DEFAULT_LIVE_VOICE }
+    val liveVoice: Flow<String> = store.data.map { it[LIVE_VOICE]?.takeIf { s -> s.isNotBlank() } ?: DEFAULT_LIVE_VOICE }.distinctUntilChanged()
     /** Fast mode (priority tier); on until the user turns it off. */
-    val fastMode: Flow<Boolean> = store.data.map { it[FAST_MODE] ?: DEFAULT_FAST_MODE }
+    val fastMode: Flow<Boolean> = store.data.map { it[FAST_MODE] ?: DEFAULT_FAST_MODE }.distinctUntilChanged()
     val reasoningEffort: Flow<ReasoningEffort> = store.data.map { prefs ->
         prefs[REASONING]?.let { s -> ReasoningEffort.entries.firstOrNull { it.name == s } } ?: ReasoningEffort.MEDIUM
-    }
+    }.distinctUntilChanged()
 
     /** The model-hosted web search tool; on by default. */
-    val webSearch: Flow<Boolean> = store.data.map { it[WEB_SEARCH] ?: true }
+    val webSearch: Flow<Boolean> = store.data.map { it[WEB_SEARCH] ?: true }.distinctUntilChanged()
 
     /**
      * Board Usage "빠른 도우미": the main model may hand mechanical phone work (scrolling a list, collecting items)
      * to [HELPER_MODEL] while it keeps every decision; on by default.
      */
-    val helperModel: Flow<Boolean> = store.data.map { it[HELPER] ?: true }
+    val helperModel: Flow<Boolean> = store.data.map { it[HELPER] ?: true }.distinctUntilChanged()
 
     /** Reads all preferences needed for an agent run in a single DataStore snapshot. */
     internal suspend fun readRunSettings(): RunSettings {
@@ -138,7 +147,11 @@ class SettingsStore internal constructor(
     /** The API key of [mode]; empty when none is saved or it takes none. */
     fun providerKey(mode: AuthMode): Flow<String> {
         val name = ModelProviders.secretName(mode) ?: return flowOf("")
-        return store.data.map { prefs -> prefs[secretKey(name)]?.let { secrets.open(it) } ?: "" }
+        // Only decrypt on Dispatchers.IO when the sealed ciphertext actually changes, never on unrelated preference edits.
+        return store.data
+            .map { prefs -> prefs[secretKey(name)] }
+            .distinctUntilChanged()
+            .map { sealed -> sealed?.let { openSecret(it) } ?: "" }
     }
 
     suspend fun setProviderKey(mode: AuthMode, v: String) {
@@ -147,10 +160,10 @@ class SettingsStore internal constructor(
     }
 
     /** Board Memory "기억 끄기": memories are neither put into the prompt nor saved; on by default. */
-    val memoryEnabled: Flow<Boolean> = store.data.map { it[MEMORY_ON] ?: true }
+    val memoryEnabled: Flow<Boolean> = store.data.map { it[MEMORY_ON] ?: true }.distinctUntilChanged()
 
     /** Settings "대화에서 자동으로 기억": the prompt asks the model to remember new facts; on by default. */
-    val autoRemember: Flow<Boolean> = store.data.map { it[AUTO_REMEMBER] ?: true }
+    val autoRemember: Flow<Boolean> = store.data.map { it[AUTO_REMEMBER] ?: true }.distinctUntilChanged()
 
     /** Settings "말투와 호칭" and "나에 대해 알려주기". */
     val personalization: Flow<Personalization> = store.data.map { prefs ->
@@ -160,28 +173,28 @@ class SettingsStore internal constructor(
             length = prefs[ANSWER_LENGTH]?.let { s -> AnswerLength.entries.firstOrNull { it.name == s } } ?: AnswerLength.NORMAL,
             about = prefs[ABOUT_ME] ?: "",
         )
-    }
+    }.distinctUntilChanged()
 
     val themeMode: Flow<ThemeMode> = store.data.map { prefs ->
         prefs[THEME]?.let { s -> ThemeMode.entries.firstOrNull { it.name == s } } ?: ThemeMode.SYSTEM
-    }
+    }.distinctUntilChanged()
 
     /** Settings "대화 기록 보관": days to keep a conversation after its last message; 0 = forever (the default). */
-    val retentionDays: Flow<Int> = store.data.map { prefs -> prefs[RETENTION]?.takeIf { it in RETENTION_OPTIONS } ?: 0 }
+    val retentionDays: Flow<Int> = store.data.map { prefs -> prefs[RETENTION]?.takeIf { it in RETENTION_OPTIONS } ?: 0 }.distinctUntilChanged()
 
     /**
      * Settings "메시지 보내기 전 확인": SEND (messages, mail, posts) and CHANGE (alarm, wallpaper) ask first; on by
      * default. MONEY, SECURITY and DELETE always ask, and send_sms always asks, whatever this says.
      */
-    val confirmSend: Flow<Boolean> = store.data.map { it[CONFIRM_SEND] ?: true }
+    val confirmSend: Flow<Boolean> = store.data.map { it[CONFIRM_SEND] ?: true }.distinctUntilChanged()
 
     /**
      * Settings "AI 안전 검사": the acting model's own declaration of what a tap or typing will do counts on top of the
      * keyword checks (see agent/RiskJudge.kt); read at run start; on by default. Off = keywords only.
      */
-    val riskJudge: Flow<Boolean> = store.data.map { it[RISK_JUDGE] ?: true }
+    val riskJudge: Flow<Boolean> = store.data.map { it[RISK_JUDGE] ?: true }.distinctUntilChanged()
 
-    val controlSpeed: Flow<ControlSpeed> = store.data.map { prefs -> enumOf(prefs[CONTROL_SPEED], ControlSpeed.NORMAL) }
+    val controlSpeed: Flow<ControlSpeed> = store.data.map { prefs -> enumOf(prefs[CONTROL_SPEED], ControlSpeed.NORMAL) }.distinctUntilChanged()
 
     val quietHours: Flow<QuietHours> = store.data.map { prefs ->
         QuietHours(
@@ -189,13 +202,13 @@ class SettingsStore internal constructor(
             startMin = prefs[QUIET_START]?.takeIf { it in 0 until DAY_MINUTES } ?: QuietHours().startMin,
             endMin = prefs[QUIET_END]?.takeIf { it in 0 until DAY_MINUTES } ?: QuietHours().endMin,
         )
-    }
+    }.distinctUntilChanged()
 
-    val fontSize: Flow<FontSize> = store.data.map { prefs -> enumOf(prefs[FONT_SIZE], FontSize.DEFAULT) }
+    val fontSize: Flow<FontSize> = store.data.map { prefs -> enumOf(prefs[FONT_SIZE], FontSize.DEFAULT) }.distinctUntilChanged()
 
-    val screenContent: Flow<ScreenContent> = store.data.map { prefs -> enumOf(prefs[SCREEN_CONTENT], ScreenContent.ALL) }
+    val screenContent: Flow<ScreenContent> = store.data.map { prefs -> enumOf(prefs[SCREEN_CONTENT], ScreenContent.ALL) }.distinctUntilChanged()
 
-    val notificationsAsked: Flow<Boolean> = store.data.map { it[NOTIF_ASKED] ?: false }
+    val notificationsAsked: Flow<Boolean> = store.data.map { it[NOTIF_ASKED] ?: false }.distinctUntilChanged()
 
     suspend fun markNotificationsAsked() {
         store.edit { it[NOTIF_ASKED] = true }
@@ -212,11 +225,13 @@ class SettingsStore internal constructor(
     }
 
     /** When automatic requests on the ChatGPT plan may go again, in epoch ms; 0 when they aren't paused. See [PlanPause]. */
-    val planPausedUntil: Flow<Long> = store.data.map { it[PLAN_PAUSED_UNTIL] ?: 0L }
+    val planPausedUntil: Flow<Long> = store.data.map { it[PLAN_PAUSED_UNTIL] ?: 0L }.distinctUntilChanged()
 
     suspend fun setPlanPausedUntil(v: Long) {
         store.edit { it[PLAN_PAUSED_UNTIL] = v }
     }
+
+    internal suspend fun readRawSecret(key: String): String? = store.data.first()[secretKey(key)]
 
     suspend fun readSecret(key: String): String? {
         val sealed = store.data.first()[secretKey(key)] ?: return null
@@ -230,7 +245,8 @@ class SettingsStore internal constructor(
     suspend fun secretInTrouble(key: String): Boolean {
         val sealed = store.data.first()[secretKey(key)] ?: return false
         if (openSecret(sealed) != null) return false
-        return runCatching { openSecret(sealSecret("probe")) }.getOrNull() == null
+        // Random probe avoids polluting LogRedact with a common English word.
+        return runCatching { openSecret(sealSecret("probe_${UUID.randomUUID()}")) }.getOrNull() == null
     }
 
     /** null deletes the stored value. */
@@ -248,14 +264,39 @@ class SettingsStore internal constructor(
      * are removed without being opened: a value this install can't decrypt goes too, and nothing can reach a log.
      */
     suspend fun dropRetiredSecrets() {
-        if (RETIRED_SECRETS.none { it in store.data.first() }) return
+        val current = store.data.first()
+        if (RETIRED_SECRETS.none { it in current }) return
         store.edit { prefs -> RETIRED_SECRETS.forEach { prefs.remove(it) } }
     }
 
     /** Deletes the stored values of settings the app no longer has. */
     suspend fun dropRetiredPrefs() {
-        if (RETIRED_PREFS.none { it in store.data.first() }) return
+        val current = store.data.first()
+        if (RETIRED_PREFS.none { it in current }) return
         store.edit { prefs -> RETIRED_PREFS.forEach { prefs.remove(it) } }
+    }
+
+    /**
+     * Runs one-time post-trim cleanup (retired secrets, retired prefs, and [extra] such as retired files/usage kv)
+     * once per [targetVersion]. Skips all I/O on subsequent cold starts once persisted.
+     */
+    internal suspend fun runRetiredCleanupOnce(
+        targetVersion: Int = CURRENT_CLEANUP_VERSION,
+        extra: suspend () -> Unit = {},
+    ): Boolean {
+        val current = store.data.first()
+        if ((current[CLEANUP_VERSION] ?: 0) >= targetVersion) return false
+        val hasSecrets = RETIRED_SECRETS.any { it in current }
+        val hasPrefs = RETIRED_PREFS.any { it in current }
+        if (hasSecrets || hasPrefs) {
+            store.edit { prefs ->
+                if (hasSecrets) RETIRED_SECRETS.forEach { prefs.remove(it) }
+                if (hasPrefs) RETIRED_PREFS.forEach { prefs.remove(it) }
+            }
+        }
+        extra()
+        store.edit { it[CLEANUP_VERSION] = targetVersion }
+        return true
     }
 
     suspend fun setAuthMode(v: AuthMode) {
@@ -277,7 +318,7 @@ class SettingsStore internal constructor(
     }
 
     /** True while no model is chosen and the newest is followed. */
-    val modelAuto: Flow<Boolean> = store.data.map { it[ModelProviders.modelPref(modeOf(it))].isNullOrBlank() }
+    val modelAuto: Flow<Boolean> = store.data.map { it[ModelProviders.modelPref(modeOf(it))].isNullOrBlank() }.distinctUntilChanged()
 
     /** Keeps the newest default and light model of [mode] that its own model list [listed] holds. */
     suspend fun rememberListedModels(mode: AuthMode, listed: List<String>) {
@@ -290,7 +331,7 @@ class SettingsStore internal constructor(
     }
 
     /** The quick model of the chosen provider, following its newest; null = it has none. */
-    val lightModel: Flow<String?> = store.data.map { ModelProviders.lightModel(it, modeOf(it)) }
+    val lightModel: Flow<String?> = store.data.map { ModelProviders.lightModel(it, modeOf(it)) }.distinctUntilChanged()
 
     /** A stored name the app does not (or no longer) know reads as the ChatGPT plan. */
     private fun modeOf(prefs: Preferences): AuthMode =
@@ -458,6 +499,9 @@ class SettingsStore internal constructor(
         private val QUIET_END = intPreferencesKey("quiet_end")
         private val FONT_SIZE = stringPreferencesKey("font_size")
         private val SCREEN_CONTENT = stringPreferencesKey("screen_content")
+        const val CURRENT_CLEANUP_VERSION = 1
+
+        private val CLEANUP_VERSION = intPreferencesKey("cleanup_version")
         private val LIVE_TASK_MODE = stringPreferencesKey("live_task_mode")
         private val LIVE_MODEL = stringPreferencesKey("live_model")
         private val LIVE_VOICE = stringPreferencesKey("live_voice")

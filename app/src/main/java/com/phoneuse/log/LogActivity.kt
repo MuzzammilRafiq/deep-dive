@@ -65,6 +65,8 @@ class LogActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        web.stopLoading()
+        (web.parent as? ViewGroup)?.removeView(web)
         web.destroy()
         super.onDestroy()
     }

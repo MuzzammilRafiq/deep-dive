@@ -41,9 +41,11 @@ object ConversationSearchSql {
 }
 
 object Snippets {
+    private val WHITESPACE = Regex("\\s+")
+
     /** About [max] characters of [text] around the first of [terms] it contains, "…" marking cut ends. */
     fun around(text: String, terms: List<String>, max: Int = 80): String {
-        val t = text.replace(Regex("\\s+"), " ").trim()
+        val t = text.replace(WHITESPACE, " ").trim()
         if (t.length <= max) return t
         val lower = t.lowercase()
         val at = terms.mapNotNull { term -> lower.indexOf(term).takeIf { it >= 0 } }.minOrNull() ?: 0

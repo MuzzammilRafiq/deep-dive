@@ -76,7 +76,10 @@ class RouteRecorder {
         if (named != null && !safeLabel(named)) { broken = true; return }
         kept.remove("index")
         if (named != null) kept["target"] = JsonPrimitive(named)
-        if (tool in NAMED_TOOLS && named == null) { broken = true; return }
+        // Focus-targeted type_text right after a recorded tap is valid and replays via batch's focused-field wait.
+        val focusedTypeAfterTap = tool == "type_text" && named == null &&
+            (actions.lastOrNull()?.get("tool") as? JsonPrimitive)?.content == "tap"
+        if (tool in NAMED_TOOLS && named == null && !focusedTypeAfterTap) { broken = true; return }
         if (firstPackage == null && before != null) firstPackage = before.packageName
         var slot: String? = null
         if (tool == "type_text") {

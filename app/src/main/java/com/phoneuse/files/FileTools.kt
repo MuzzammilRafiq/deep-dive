@@ -17,6 +17,8 @@ class FileToolException(message: String) : Exception(message)
 
 private const val MAX_FAILED_SHOWN = 10
 private const val MAX_TYPES_SHOWN = 30
+private const val MAX_SEARCH_DEPTH = 32
+private const val MAX_SEARCH_VISITED = 20_000
 
 /**
  * Root-confined file operations. Every path is resolved to its canonical form and must stay inside
@@ -42,17 +44,19 @@ class FileTools(
         val dir = resolve(path)
         if (!dir.exists()) throw FileToolException("not found: $path")
         if (!dir.isDirectory) throw FileToolException("not a directory: $path")
-        val children = safeChildren(dir).sortedWith(
-            compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }, { it.name })
-        )
-        if (children.isEmpty()) return "(empty)"
-        val page = children.drop(offset).take(limit)
-        if (page.isEmpty()) return "(no more: ${children.size} entries)"
-        val lines = page.map { line(it) }.toMutableList()
+        // Precompute isDirectory + lowercase name once per entry instead of O(N log N) stat/allocations inside comparator.
+        data class Entry(val file: File, val isDir: Boolean, val lowerName: String)
+        val sorted = safeChildren(dir)
+            .map { Entry(it, it.isDirectory, it.name.lowercase()) }
+            .sortedWith(compareBy<Entry>({ !it.isDir }, { it.lowerName }, { it.file.name }))
+        if (sorted.isEmpty()) return "(empty)"
+        val page = sorted.drop(offset).take(limit)
+        if (page.isEmpty()) return "(no more: ${sorted.size} entries)"
+        val lines = page.map { line(it.file, it.isDir) }.toMutableList()
         val end = offset + page.size
-        if (end < children.size) {
-            lines += "… ${children.size - end} more of ${children.size}, next offset=$end"
-            lines += "all ${children.size} by type: ${typeCounts(children)}"
+        if (end < sorted.size) {
+            lines += "… ${sorted.size - end} more of ${sorted.size}, next offset=$end"
+            lines += "all ${sorted.size} by type: ${typeCounts(sorted.map { it.file to it.isDir })}"
         }
         return lines.joinToString("\n")
     }
@@ -64,20 +68,28 @@ class FileTools(
         val matcher = nameMatcher(query)
         if (limit < 1) throw FileToolException("limit must be at least 1")
         val hits = ArrayList<File>()
-        // Collects at most limit + 1 hits; never descends into symlinked directories.
-        fun walk(dir: File) {
-            for (child in safeChildren(dir).sortedBy { it.name.lowercase() }) {
-                if (hits.size > limit) return
+        var visited = 0
+        var capped = false
+        // Collects at most limit + 1 hits; bounds depth/visited count and never descends into symlinked directories.
+        fun walk(dir: File, depth: Int) {
+            if (depth > MAX_SEARCH_DEPTH || hits.size > limit || Thread.currentThread().isInterrupted) return
+            val children = safeChildren(dir).map { it to it.name.lowercase() }.sortedBy { it.second }
+            for ((child, _) in children) {
+                if (hits.size > limit || Thread.currentThread().isInterrupted) return
+                if (++visited > MAX_SEARCH_VISITED) {
+                    capped = true
+                    return
+                }
                 val isDir = child.isDirectory
                 if (isDir && (child.name.startsWith(".") || child == trashDir)) continue
                 if (matcher(child.name)) hits += child
-                if (isDir && !isLink(child)) walk(child)
+                if (isDir && !isLink(child)) walk(child, depth + 1)
             }
         }
-        walk(start)
+        walk(start, 0)
         if (hits.isEmpty()) return "no matches"
         val lines = hits.take(limit).map { display(it) + if (it.isDirectory) "/" else "" }.toMutableList()
-        if (hits.size > limit) lines += "… more"
+        if (hits.size > limit || capped) lines += "… more"
         return lines.joinToString("\n")
     }
 
@@ -185,6 +197,7 @@ class FileTools(
             throw FileToolException("invalid name: $newName")
         }
         val dest = File(src.parentFile, newName)
+        if (isInTrash(dest)) throw FileToolException("cannot write into the trash folder")
         if (exists(dest)) throw FileToolException("already exists: ${display(dest)}")
         if (!src.renameTo(dest)) throw FileToolException("rename failed: $path")
         return "renamed ${display(src)} -> ${display(dest)}"
@@ -368,19 +381,21 @@ class FileTools(
 
     /** Children whose canonical location still lies inside the root (skips escaping symlinks). */
     private fun safeChildren(dir: File): List<File> =
-        (dir.listFiles() ?: emptyArray()).filter {
-            try { isInside(it.canonicalFile) } catch (e: java.io.IOException) { false }
+        (dir.listFiles() ?: emptyArray()).filter { child ->
+            // dir is already canonical inside rootDir; only symlinks can escape, avoiding an extra realpath syscall per file.
+            if (!isLink(child)) true
+            else try { isInside(child.canonicalFile) } catch (_: IOException) { false }
         }
 
     private fun uniqueIn(dir: File, name: String): File {
         var candidate = File(dir, name)
-        if (!candidate.exists()) return candidate
+        if (!exists(candidate)) return candidate
         val dot = name.lastIndexOf('.')
         val (base, ext) = if (dot > 0) name.substring(0, dot) to name.substring(dot) else name to ""
         var n = 2
         while (true) {
             candidate = File(dir, "$base ($n)$ext")
-            if (!candidate.exists()) return candidate
+            if (!exists(candidate)) return candidate
             n++
         }
     }
@@ -391,11 +406,11 @@ class FileTools(
     private fun displayDir(f: File): String = display(f).ifEmpty { "/" }
 
     /** "jpg 120, pdf 30, folders 2": what a long folder holds, so tidying it does not need every page. */
-    private fun typeCounts(entries: List<File>): String {
-        val counts = entries.groupingBy { f ->
+    private fun typeCounts(entries: List<Pair<File, Boolean>>): String {
+        val counts = entries.groupingBy { (f, isDir) ->
             val dot = f.name.lastIndexOf('.')
             when {
-                f.isDirectory -> "folders"
+                isDir -> "folders"
                 dot > 0 && dot < f.name.length - 1 -> f.name.substring(dot + 1).lowercase()
                 else -> "no extension"
             }
@@ -404,26 +419,44 @@ class FileTools(
         return if (counts.size > MAX_TYPES_SHOWN) "$shown, … ${counts.size - MAX_TYPES_SHOWN} more types" else shown
     }
 
-    private fun line(f: File): String =
-        if (f.isDirectory) "d ${f.name}/" else "f ${f.name} ${f.length()} ${formatTime(f.lastModified())}"
+    private fun line(f: File, isDir: Boolean): String =
+        if (isDir) "d ${f.name}/" else "f ${f.name} ${f.length()} ${formatTime(f.lastModified())}"
 
     private fun formatTime(millis: Long): String = mtimeFormat.format(Instant.ofEpochMilli(millis).atZone(zone))
 
     private fun nameMatcher(query: String): (String) -> Boolean {
         if (query.contains('*') || query.contains('?')) {
-            val regex = Regex(
-                query.map {
-                    when (it) {
-                        '*' -> ".*"
-                        '?' -> "."
-                        else -> Regex.escape(it.toString())
-                    }
-                }.joinToString(""),
-                RegexOption.IGNORE_CASE,
-            )
-            return { name -> regex.matches(name) }
+            val pattern = query.lowercase()
+            return { name -> globMatches(pattern, name.lowercase()) }
         }
         return { name -> name.contains(query, ignoreCase = true) }
+    }
+
+    /** Linear-time iterative glob matcher (`*` and `?`) with zero backtracking / ReDoS risk. */
+    private fun globMatches(pattern: String, text: String): Boolean {
+        var pi = 0
+        var ti = 0
+        var starIdx = -1
+        var matchIdx = 0
+        while (ti < text.length) {
+            when {
+                pi < pattern.length && (pattern[pi] == '?' || pattern[pi] == text[ti]) -> {
+                    pi++
+                    ti++
+                }
+                pi < pattern.length && pattern[pi] == '*' -> {
+                    starIdx = pi++
+                    matchIdx = ti
+                }
+                starIdx != -1 -> {
+                    pi = starIdx + 1
+                    ti = ++matchIdx
+                }
+                else -> return false
+            }
+        }
+        while (pi < pattern.length && pattern[pi] == '*') pi++
+        return pi == pattern.length
     }
 
     private fun mimeOf(name: String): String =

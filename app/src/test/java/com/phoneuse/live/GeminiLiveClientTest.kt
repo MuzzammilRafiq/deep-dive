@@ -91,6 +91,50 @@ class GeminiLiveClientTest {
     }
 
     @Test
+    fun directToolsWaitForTheirResultExceptOnThinkingModels() {
+        fun behavior(model: String) = setup(LiveSetupConfig(model, "Kore", "x", directToolDeclarations(blocking = true)))
+            .at("tools", 0, "functionDeclarations", 0, "behavior")
+        assertEquals(JsonPrimitive("BLOCKING"), behavior("gemini-3.8-live"))
+        assertNull(behavior("gemini-3.8-live-extended-thinking"))
+    }
+
+    @Test
+    fun usageAndTheEndOfTheAudioStream() {
+        assertEquals(
+            listOf(LiveServerEvent.TurnComplete, LiveServerEvent.Usage(1200, 30, 1230)),
+            parse("""{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":1200,"responseTokenCount":30,"totalTokenCount":1230}}"""),
+        )
+        assertEquals(
+            listOf(LiveServerEvent.Usage(500, 20, 520)),
+            parse("""{"usageMetadata":{"promptTokenCount":500,"responseTokenCount":20}}"""),
+        )
+        assertEquals(json("""{"realtimeInput":{"audioStreamEnd":true}}"""), json(GeminiLiveClient.AUDIO_STREAM_END))
+    }
+
+    @Test
+    fun audioIsDroppedAboveBackpressureCapWhileImagesKeepHeadroom() {
+        var queued = GeminiLiveClient.MAX_QUEUED_AUDIO_BYTES
+        val sent = mutableListOf<String>()
+        val socket = java.lang.reflect.Proxy.newProxyInstance(
+            WebSocket::class.java.classLoader,
+            arrayOf(WebSocket::class.java),
+        ) { _, m, args ->
+            when (m.name) {
+                "queueSize" -> queued
+                "send" -> { sent += args[0] as String; true }
+                else -> error(m.name)
+            }
+        } as WebSocket
+        assertTrue(client.enqueueAudio(socket, byteArrayOf(1, 2)))
+        queued = GeminiLiveClient.MAX_QUEUED_AUDIO_BYTES + 1
+        assertFalse(client.enqueueAudio(socket, byteArrayOf(1, 2)))
+        assertTrue(client.enqueueImage(socket, byteArrayOf(3, 4)))
+        assertEquals(2, sent.size)
+        assertTrue("audio/pcm" in sent[0])
+        assertTrue("image/jpeg" in sent[1])
+    }
+
+    @Test
     fun setupLeavesOutWhatIsEmptyAndKeepsAModelPath() {
         val setup = setup(LiveSetupConfig("models/x", "Puck", " "))
         assertEquals(JsonPrimitive("models/x"), setup.at("model"))
@@ -369,5 +413,120 @@ class GeminiLiveClientTest {
             assertFalse(live.isOpen)
             assertNull(events.poll(300, TimeUnit.MILLISECONDS))
         }
+    }
+
+    @Test
+    fun mutedModeStripsLargeAudioBase64WhilePreservingTranscriptAndTurnComplete() {
+        val hugePcm = "A".repeat(48_000)
+        val mixedFrame = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$hugePcm"}}]},"outputTranscription":{"text":"Done"},"turnComplete":true}}"""
+        val stripped = GeminiLiveClient.stripMutedAudioPayloads(mixedFrame.encodeUtf8())!!
+        assertTrue("stripped frame should be tiny (${stripped.length} chars)", stripped.length < 400)
+        val mutedClient = GeminiLiveClient(OkHttpClient(), decodeAudio = false)
+        val events = mutedClient.parseServerMessage(stripped)
+        assertTrue(events.any { it is LiveServerEvent.AudioDelta && it.pcm24kMono.isEmpty() })
+        assertTrue(events.any { it == LiveServerEvent.OutputTranscript("Done") })
+        assertTrue(events.any { it == LiveServerEvent.TurnComplete })
+    }
+
+    @Test
+    fun explainCloseCoversHttp5xxServerErrors() {
+        val msg = GeminiLiveClient.explainClose(1006, "HTTP 503 Service Unavailable", connected = false)
+        assertTrue(msg, "temporarily unavailable" in msg)
+    }
+
+    @Test
+    fun directBase64MediaJsonMatchesJavaBase64AcrossLengthsAndSlices() {
+        for (len in listOf(0, 1, 2, 3, 4, 5, 6, 7, 15, 16, 17, 255, 1280)) {
+            val data = ByteArray(len) { i -> ((i * 73 + 19) and 0xFF).toByte() }
+            val expectedB64 = Base64.getEncoder().encodeToString(data)
+            val actual = client.mediaJson("audio", "audio/pcm;rate=16000", data)
+            assertEquals(
+                """{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"$expectedB64"}}}""",
+                actual,
+            )
+        }
+        val oversized = ByteArray(10) { (it + 1).toByte() }
+        val sliceB64 = Base64.getEncoder().encodeToString(oversized.copyOf(4))
+        assertEquals(
+            """{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"$sliceB64"}}}""",
+            client.mediaJson("audio", "audio/pcm;rate=16000", oversized, length = 4),
+        )
+    }
+
+    @Test
+    fun singlePassMutedStripHandlesDataBeforeMimeAndAudioOnlyFastPath() {
+        val hugePcm = "B".repeat(24_000)
+        val reversedOrder = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"$hugePcm","mimeType":"audio/pcm;rate=24000"}}]}}}"""
+        val stripped = GeminiLiveClient.stripMutedAudioPayloads(reversedOrder.encodeUtf8())!!
+        assertTrue(stripped.length < 200)
+        assertTrue(GeminiLiveClient.isMutedAudioOnlyFrame(stripped))
+
+        val withTranscript = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"*"}}]},"outputTranscription":{"text":"OK"}}}"""
+        assertFalse(GeminiLiveClient.isMutedAudioOnlyFrame(withTranscript))
+
+        val withCancel = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"*"}}]}},"toolCallCancellation":{"ids":["1"]}}"""
+        assertFalse(GeminiLiveClient.isMutedAudioOnlyFrame(withCancel))
+    }
+
+    @Test
+    fun mutedSocketFastPathsSubsequentAudioFramesWhileDeliveringTrailingTranscriptAndTurnComplete() {
+        val hugePcm = "A".repeat(4_096)
+        val gemini = object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if ("\"setup\"" in text) {
+                    webSocket.send("""{"setupComplete":{}}""".encodeUtf8())
+                    // 1st audio chunk -> emits AudioDelta(empty)
+                    webSocket.send("""{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$hugePcm"}}]}}}""".encodeUtf8())
+                    // 2nd & 3rd pure-audio chunks -> fast-pathed, no extra events
+                    webSocket.send("""{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$hugePcm"}}]}}}""".encodeUtf8())
+                    webSocket.send("""{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$hugePcm"}}]}}}""".encodeUtf8())
+                    // Mixed trailing chunk -> must still deliver OutputTranscript + TurnComplete
+                    webSocket.send("""{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$hugePcm"}}]},"outputTranscription":{"text":"Done"},"turnComplete":true}}""".encodeUtf8())
+                    // Next turn's 1st audio chunk -> emits AudioDelta(empty) again
+                    webSocket.send("""{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$hugePcm"}}]}}}""".encodeUtf8())
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+        }
+        val server = MockWebServer()
+        server.enqueue(MockResponse().withWebSocketUpgrade(gemini))
+        server.start()
+        val http = OkHttpClient()
+        val live = GeminiLiveClient(http, server.url("/live").toString(), decodeAudio = false)
+        val events = LinkedBlockingQueue<LiveServerEvent>()
+        val scope = CoroutineScope(Dispatchers.Default)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { live.events.collect { events.add(it) } }
+        try {
+            runBlocking {
+                live.connect("key", config())
+                assertEquals(LiveServerEvent.SetupComplete, events.poll(5, TimeUnit.SECONDS))
+                val firstAudio = events.poll(5, TimeUnit.SECONDS) as LiveServerEvent.AudioDelta
+                assertEquals(0, firstAudio.pcm24kMono.size)
+                assertEquals(LiveServerEvent.OutputTranscript("Done"), events.poll(5, TimeUnit.SECONDS))
+                assertEquals(LiveServerEvent.TurnComplete, events.poll(5, TimeUnit.SECONDS))
+                val nextTurnAudio = events.poll(5, TimeUnit.SECONDS) as LiveServerEvent.AudioDelta
+                assertEquals(0, nextTurnAudio.pcm24kMono.size)
+                assertNull(events.poll(150, TimeUnit.MILLISECONDS))
+            }
+        } finally {
+            live.close()
+            scope.cancel()
+            http.dispatcher.executorService.shutdown()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun pcm16LevelLongAccumulatorComputesExpectedRms() {
+        assertEquals(0f, LiveAudioEngine.pcm16Level(ByteArray(1280)), 0.0001f)
+        // Constant 16384 (0x4000) across 4 samples -> RMS = 16384 / 32768 = 0.5f.
+        val half = byteArrayOf(0x00, 0x40, 0x00, 0x40, 0x00, 0x40, 0x00, 0x40)
+        assertEquals(0.5f, LiveAudioEngine.pcm16Level(half), 0.001f)
+        // Negative full-scale -32768 (0x8000) -> RMS = 1.0f.
+        val negFull = byteArrayOf(0x00, 0x80.toByte(), 0x00, 0x80.toByte())
+        assertEquals(1.0f, LiveAudioEngine.pcm16Level(negFull), 0.001f)
     }
 }

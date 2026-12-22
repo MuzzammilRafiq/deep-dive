@@ -119,15 +119,27 @@ class AndroidSmsSource(private val context: Context) : SmsSource {
         )?.use { c ->
             buildList { while (size < MMS_SCAN && c.moveToNext()) add(Triple(c.getLong(0), c.getLong(1), c.getInt(2))) }
         }.orEmpty()
+        if (rows.isEmpty()) return emptyList()
+        // Batch text/plain part lookups in chunks instead of issuing up to MMS_SCAN sequential Binder IPCs.
+        val partsByMsg = HashMap<Long, MutableList<String?>>(rows.size)
+        for (chunk in rows.map { it.first }.distinct().chunked(100)) {
+            val placeholders = List(chunk.size) { "?" }.joinToString(",")
+            val args = chunk.map { it.toString() }.toTypedArray() + "text/plain"
+            context.contentResolver.query(
+                Uri.parse("content://mms/part"),
+                arrayOf(Telephony.Mms.Part.MSG_ID, Telephony.Mms.Part.TEXT),
+                "${Telephony.Mms.Part.MSG_ID} IN ($placeholders) AND ${Telephony.Mms.Part.CONTENT_TYPE} = ?",
+                args,
+                null,
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    partsByMsg.getOrPut(c.getLong(0)) { ArrayList() } += c.getString(1)
+                }
+            }
+        }
         val out = ArrayList<SmsMessage>()
         for ((id, dateSec, box) in rows) {
-            val parts = context.contentResolver.query(
-                Uri.parse("content://mms/part"),
-                arrayOf(Telephony.Mms.Part.TEXT),
-                "${Telephony.Mms.Part.MSG_ID} = ? AND ${Telephony.Mms.Part.CONTENT_TYPE} = ?",
-                arrayOf(id.toString(), "text/plain"),
-                null,
-            )?.use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }.orEmpty()
+            val parts = partsByMsg[id].orEmpty()
             val text = MmsMerge.message(dateSec, box, null, parts) ?: continue
             // The address is a provider query of its own: only for a row that can still match.
             if (query != null && !MmsMerge.matches(text, query) && query.none { it.isDigit() || it == '+' }) continue

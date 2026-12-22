@@ -1,6 +1,7 @@
 package com.phoneuse.log
 
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.OutputStream
 import java.io.Writer
@@ -13,6 +14,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.concurrent.thread
@@ -39,8 +42,10 @@ class LogStore(
     private val zone: ZoneId = ZoneId.systemDefault(),
 ) : LogSink {
     private class Wait(val latch: CountDownLatch, val close: Boolean = false, val run: () -> Unit = {})
+    private class QueuedEntry(val entry: LogEntry, val bytes: Long)
 
     private val queue = LinkedBlockingQueue<Any>(MAX_QUEUED)
+    private val queuedBytes = AtomicLong(0L)
     private val dropped = AtomicInteger(0)
     private var session: Session? = null
 
@@ -55,15 +60,50 @@ class LogStore(
     }
 
     override fun add(entry: LogEntry) {
-        // Never blocks the caller: with a full queue (the disk cannot keep up) the entry is lost, and counted.
-        if (!closed && !queue.offer(entry)) dropped.incrementAndGet()
+        if (closed) return
+        // Bound string and queued heap memory BEFORE enqueueing so a slow disk can never cause Heap OOM.
+        val trimmedText = if (entry.text.length > MAX_TEXT) {
+            entry.text.take(MAX_TEXT) + "\n[cut: ${entry.text.length} characters in all]"
+        } else {
+            entry.text
+        }
+        val textBytes = trimmedText.length.toLong() * 2L
+        val jpegBytes = entry.jpeg?.size?.toLong() ?: 0L
+        val dropJpeg = jpegBytes > 0L && queuedBytes.get() + textBytes + jpegBytes > MAX_QUEUED_BYTES
+        val bounded = if (trimmedText !== entry.text || dropJpeg) {
+            LogEntry(
+                level = entry.level,
+                tag = entry.tag,
+                text = trimmedText,
+                error = entry.error,
+                jpeg = if (dropJpeg) null else entry.jpeg,
+                touch = entry.touch,
+                section = entry.section,
+                inLogcat = entry.inLogcat,
+                at = entry.at,
+                thread = entry.thread,
+            )
+        } else {
+            entry
+        }
+        val itemBytes = textBytes + (bounded.jpeg?.size?.toLong() ?: 0L)
+        if (queuedBytes.get() + itemBytes > MAX_QUEUED_BYTES && bounded.jpeg == null && queuedBytes.get() > MAX_QUEUED_BYTES) {
+            dropped.incrementAndGet()
+            return
+        }
+        val item = QueuedEntry(bounded, itemBytes)
+        if (queue.offer(item)) {
+            queuedBytes.addAndGet(itemBytes)
+        } else {
+            dropped.incrementAndGet()
+        }
     }
 
     /** Waits until everything logged so far is on disk; false when that takes longer than [timeoutMs]. */
-    fun flush(timeoutMs: Long = 2_000): Boolean = wait(timeoutMs, Wait(CountDownLatch(1)))
+    fun flush(timeoutMs: Long = 2_000): Boolean = !closed && wait(timeoutMs, Wait(CountDownLatch(1)))
 
     /** Deletes every session, then goes on in a new one. */
-    fun clear(timeoutMs: Long = 10_000): Boolean = wait(
+    fun clear(timeoutMs: Long = 10_000): Boolean = !closed && wait(
         timeoutMs,
         Wait(CountDownLatch(1)) {
             session?.close()
@@ -85,22 +125,66 @@ class LogStore(
     }
 
     private fun work() {
-        while (true) {
-            val item = queue.poll() ?: run {
-                guarded { session?.flush() }
-                queue.take()
-            }
-            when (item) {
-                is LogEntry -> guarded { write(item) }
-                is Wait -> {
-                    guarded {
-                        item.run()
-                        session?.flush()
-                        if (item.close) session?.close()
+        try {
+            var dirty = false
+            var lastFlushNs = System.nanoTime()
+            while (true) {
+                val item = queue.poll() ?: run {
+                    if (dirty) {
+                        val elapsedMs = (System.nanoTime() - lastFlushNs) / 1_000_000L
+                        val remainingMs = FLUSH_INTERVAL_MS - elapsedMs
+                        if (remainingMs <= 0L) {
+                            guarded { session?.flush() }
+                            dirty = false
+                            lastFlushNs = System.nanoTime()
+                            queue.take()
+                        } else {
+                            queue.poll(remainingMs, TimeUnit.MILLISECONDS) ?: run {
+                                guarded { session?.flush() }
+                                dirty = false
+                                lastFlushNs = System.nanoTime()
+                                queue.take()
+                            }
+                        }
+                    } else {
+                        queue.take()
                     }
-                    item.latch.countDown()
-                    if (item.close) return
                 }
+                when (item) {
+                    is QueuedEntry -> {
+                        queuedBytes.addAndGet(-item.bytes)
+                        guarded { write(item.entry) }
+                        dirty = true
+                        if ((System.nanoTime() - lastFlushNs) / 1_000_000L >= FLUSH_INTERVAL_MS) {
+                            guarded { session?.flush() }
+                            dirty = false
+                            lastFlushNs = System.nanoTime()
+                        }
+                    }
+                    is Wait -> {
+                        guarded {
+                            item.run()
+                            session?.flush()
+                            if (item.close) session?.close()
+                        }
+                        dirty = false
+                        lastFlushNs = System.nanoTime()
+                        item.latch.countDown()
+                        if (item.close) return
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            // Even an Error (e.g. OOM) must release pending flush/close waiters instead of hanging them forever.
+            closed = true
+            try { mirror('E', "log", "log writer stopped: $t") } catch (_: Throwable) {}
+        } finally {
+            closed = true
+            try { session?.close() } catch (_: Throwable) {}
+            session = null
+            while (true) {
+                val pending = queue.poll() ?: break
+                if (pending is Wait) pending.latch.countDown()
             }
         }
     }
@@ -131,9 +215,14 @@ class LogStore(
         val lost = dropped.getAndSet(0) + failed
         failed = 0
         if (lost > 0) "$lost entries were lost here: the disk could not take them".let { open.write(LogEntry('W', "log", it), it, null) }
-        val text = LogRedact.clean(if (entry.text.length > MAX_TEXT) entry.text.take(MAX_TEXT) + "\n[cut: ${entry.text.length} characters in all]" else entry.text)
+        // add() already bounded entry.text to MAX_TEXT.
+        val text = LogRedact.clean(entry.text)
         val trace = entry.error?.let { LogRedact.clean(it.stackTraceToString().take(MAX_TEXT)) }
-        if (!entry.inLogcat) mirror(entry.level, entry.tag, text.lineSequence().first() + (entry.error?.let { " | $it" }?.let(LogRedact::clean) ?: ""))
+        if (!entry.inLogcat) {
+            val head = text.substring(0, LogPage.firstLineEnd(text))
+            val suffix = trace?.let { " | " + it.substring(0, LogPage.firstLineEnd(it)) } ?: ""
+            mirror(entry.level, entry.tag, head + suffix)
+        }
         open.write(entry, text, trace)
     }
 
@@ -165,47 +254,94 @@ class LogStore(
     }
 
     private inner class Session(val dir: File) {
-        private val txt: Writer = File(dir, TEXT).bufferedWriter()
-        private val html: Writer = File(dir, PAGE).bufferedWriter()
+        private val txt = CountingWriter(File(dir, TEXT).bufferedWriter())
+        private val html: CountingWriter
         private val time = TIME.withZone(zone)
         private var textSize = 0L
         private var size = 0L
         private var shots = 0
         private var lastShot: String? = null
-        private var lastJpeg: ByteArray? = null
+        private var lastShotSize = -1
+        private var lastShotCrc = 0L
+        private var shotsSinceSpaceCheck = 0
+        private var bytesSinceSpaceCheck = 0L
+        private var lastUsableSpace = Long.MAX_VALUE
 
         val full: Boolean get() = textSize >= textLimit || size >= sessionLimit
 
         init {
-            html.write(LogPage.head(dir.name, UUID.randomUUID().toString()))
+            html = try {
+                CountingWriter(File(dir, PAGE).bufferedWriter()).also {
+                    it.write(LogPage.head(dir.name, UUID.randomUUID().toString()))
+                }
+            } catch (t: Throwable) {
+                try { txt.close() } catch (_: Throwable) {}
+                throw t
+            }
         }
 
         fun write(entry: LogEntry, text: String, trace: String?) {
             val at = time.format(Instant.ofEpochMilli(entry.at))
             val shot = entry.jpeg?.let(::saveShot)
-            val line = buildString {
-                append(at).append(' ').append(entry.level).append(' ').append(entry.tag).append(": ")
-                append(text.trimEnd().replace("\n", "\n    "))
-                trace?.let { append("\n    ").append(it.trimEnd().replace("\n", "\n    ")) }
-                shot?.let { append("\n    [screenshot: ").append(it).append(']') }
-                append('\n')
+            val txtBefore = txt.bytes
+            txt.write(at)
+            txt.write(' '.code)
+            txt.write(entry.level.code)
+            txt.write(' '.code)
+            txt.write(entry.tag)
+            txt.write(": ")
+            writeIndented(txt, text, LogPage.trimmedEnd(text))
+            if (trace != null) {
+                txt.write("\n    ")
+                writeIndented(txt, trace, LogPage.trimmedEnd(trace))
             }
+            if (shot != null) {
+                txt.write("\n    [screenshot: ")
+                txt.write(shot)
+                txt.write(']'.code)
+            }
+            txt.write('\n'.code)
+
             // The page shows a touch on the newest screenshot, the one it was aimed at.
-            val row = LogPage.row(at, entry, text, trace, shot ?: entry.touch?.let { lastShot })
-            txt.write(line)
-            html.write(row)
-            textSize += row.length
-            size += line.length + row.length
+            val htmlBefore = html.bytes
+            LogPage.writeRow(html, at, entry, text, trace, shot ?: entry.touch?.let { lastShot })
+            val rowBytes = html.bytes - htmlBefore
+            textSize += rowBytes
+            size += (txt.bytes - txtBefore) + rowBytes
+        }
+
+        private fun writeIndented(out: Writer, s: String, end: Int) {
+            var start = 0
+            while (start < end) {
+                val nl = s.indexOf('\n', start)
+                if (nl < 0 || nl >= end) {
+                    out.write(s, start, end - start)
+                    break
+                }
+                if (nl > start) out.write(s, start, nl - start)
+                out.write("\n    ")
+                start = nl + 1
+            }
         }
 
         private fun saveShot(jpeg: ByteArray): String? {
-            // The same picture twice in a row (a read that changed nothing) is kept once.
-            if (lastJpeg?.contentEquals(jpeg) == true) return lastShot
-            if (root.usableSpace < MIN_FREE) return null
+            // The same picture twice in a row (a read that changed nothing) is kept once, without pinning raw JPEGs.
+            val crc = CRC32().apply { update(jpeg) }.value
+            if (jpeg.size == lastShotSize && crc == lastShotCrc && lastShot != null) return lastShot
+            if (shotsSinceSpaceCheck == 0 || shotsSinceSpaceCheck >= SPACE_CHECK_SHOTS || bytesSinceSpaceCheck >= SPACE_CHECK_BYTES) {
+                lastUsableSpace = root.usableSpace
+                shotsSinceSpaceCheck = 0
+                bytesSinceSpaceCheck = 0L
+            }
+            if (lastUsableSpace < MIN_FREE) return null
             val path = SHOTS + "/" + (++shots).toString().padStart(4, '0') + ".jpg"
             File(dir, path).writeBytes(jpeg)
             size += jpeg.size
-            lastJpeg = jpeg
+            shotsSinceSpaceCheck++
+            bytesSinceSpaceCheck += jpeg.size
+            lastUsableSpace -= jpeg.size
+            lastShotSize = jpeg.size
+            lastShotCrc = crc
             lastShot = path
             return path
         }
@@ -220,14 +356,63 @@ class LogStore(
         }
     }
 
+    /** Wraps a [Writer] and tracks exact UTF-8 byte counts as characters stream through, avoiding rescans. */
+    private class CountingWriter(private val out: Writer) : Writer() {
+        var bytes = 0L
+            private set
+        private var pendingHighSurrogate = false
+
+        override fun write(c: Int) {
+            out.write(c)
+            bytes += countChar(c)
+        }
+
+        override fun write(cbuf: CharArray, off: Int, len: Int) {
+            out.write(cbuf, off, len)
+            var n = 0L
+            for (i in off until off + len) n += countChar(cbuf[i].code)
+            bytes += n
+        }
+
+        override fun write(str: String, off: Int, len: Int) {
+            out.write(str, off, len)
+            var n = 0L
+            for (i in off until off + len) n += countChar(str[i].code)
+            bytes += n
+        }
+
+        private fun countChar(code: Int): Long {
+            if (pendingHighSurrogate) {
+                pendingHighSurrogate = false
+                if (code in 0xDC00..0xDFFF) return 1L // 3 (high) + 1 (low) = 4 UTF-8 bytes for the pair.
+            }
+            return when {
+                code < 0x80 -> 1L
+                code < 0x800 -> 2L
+                code in 0xD800..0xDBFF -> {
+                    pendingHighSurrogate = true
+                    3L
+                }
+                else -> 3L
+            }
+        }
+
+        override fun flush() = out.flush()
+        override fun close() = out.close()
+    }
+
     companion object {
         const val TEXT = "log.txt"
         const val PAGE = "log.html"
         const val SHOTS = "shots"
         private const val MAX_QUEUED = 20_000
+        private const val MAX_QUEUED_BYTES = 8L shl 20
         private const val MAX_TEXT = 400_000
         private const val MIN_FREE = 200L shl 20
         private const val RETRY_MS = 10_000L
+        private const val FLUSH_INTERVAL_MS = 500L
+        private const val SPACE_CHECK_SHOTS = 10
+        private const val SPACE_CHECK_BYTES = 5L shl 20
 
         // Locale.ROOT: ASCII digits whatever the phone's language, so names sort and can be searched.
         private val NAME = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss", Locale.ROOT)
@@ -240,10 +425,32 @@ class LogStore(
 
         /** [session] as one zip file: the page, the text and the screenshots, under the session's name. */
         fun zip(session: File, to: OutputStream) = ZipOutputStream(to.buffered()).use { out ->
-            for (f in session.walkTopDown().filter { it.isFile }) {
-                out.putNextEntry(ZipEntry("${session.name}/${f.relativeTo(session).invariantSeparatorsPath}"))
-                f.inputStream().use { it.copyTo(out) }
-                out.closeEntry()
+            val files = session.walkTopDown().filter { it.isFile }.toList()
+            for (f in files) {
+                if (!f.isFile) continue
+                val entryName = "${session.name}/${f.relativeTo(session).invariantSeparatorsPath}"
+                try {
+                    if (f.name.endsWith(".jpg", ignoreCase = true) || f.name.endsWith(".jpeg", ignoreCase = true)) {
+                        // JPEGs are already compressed: store without wasting CPU on DEFLATE.
+                        val bytes = f.readBytes()
+                        val crc = CRC32().apply { update(bytes) }.value
+                        val entry = ZipEntry(entryName).apply {
+                            method = ZipEntry.STORED
+                            size = bytes.size.toLong()
+                            compressedSize = bytes.size.toLong()
+                            this.crc = crc
+                        }
+                        out.putNextEntry(entry)
+                        out.write(bytes)
+                        out.closeEntry()
+                    } else {
+                        out.putNextEntry(ZipEntry(entryName))
+                        f.inputStream().use { it.copyTo(out) }
+                        out.closeEntry()
+                    }
+                } catch (_: FileNotFoundException) {
+                    // File pruned concurrently during zip.
+                }
             }
         }
 

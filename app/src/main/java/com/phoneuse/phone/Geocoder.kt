@@ -19,6 +19,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okio.Buffer
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
@@ -54,12 +55,12 @@ class Geocoder(
     private val boxes = Cache<BBox?>()
 
     private class Cache<T> {
-        private val map = LinkedHashMap<String, Pair<Long, T>>()
+        // Access-order LinkedHashMap so hot places stay cached while oldest unused entries evict.
+        private val map = LinkedHashMap<String, Pair<Long, T>>(16, 0.75f, true)
 
         fun get(key: String, now: Long): Pair<Long, T>? = map[key]?.takeIf { now - it.first < CACHE_MS }
 
         fun put(key: String, at: Long, value: T) {
-            map.remove(key)
             map[key] = at to value
             while (map.size > MAX_CACHE) map.remove(map.keys.first())
         }
@@ -168,7 +169,15 @@ class Geocoder(
                         val result = runCatching {
                             response.use {
                                 if (!it.isSuccessful) throw IOException("지오코딩 실패 (HTTP ${it.code})")
-                                it.body?.string() ?: throw IOException("지오코딩 응답이 비었어요")
+                                val sink = Buffer()
+                                val source = it.body.source()
+                                var remaining = MAX_RESPONSE_BYTES
+                                while (remaining > 0L) {
+                                    val read = source.read(sink, remaining)
+                                    if (read < 0L) break
+                                    remaining -= read
+                                }
+                                sink.readUtf8().ifEmpty { throw IOException("지오코딩 응답이 비었어요") }
                             }
                         }
                         if (cont.isActive) cont.resumeWith(result)
@@ -201,6 +210,7 @@ class Geocoder(
         const val CACHE_MS = 10 * 60 * 1000L
         private const val CALL_TIMEOUT_S = 20L
         private const val MAX_CACHE = 100
+        private const val MAX_RESPONSE_BYTES = 512L * 1024
         private const val LIMIT = 5
 
         /** Half the side of the preferred box around the centre, in degrees (about 5 km). */

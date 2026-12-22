@@ -66,7 +66,8 @@ object ChatExport {
     suspend fun saveToDownloads(context: Context, repo: ChatRepository, now: Long = System.currentTimeMillis()): String =
         // All of it off the main thread: reading every conversation and building the JSON can be large.
         withContext(Dispatchers.IO) {
-            val all = repo.conversations().first().map { it to repo.messages(it.id).first() }
+            val all = if (repo is SqliteChatRepository) repo.allForExport()
+            else repo.conversations().first().map { it to repo.messages(it.id).first() }
             val text = json(all, now)
             val name = fileName(now)
             val resolver = context.contentResolver

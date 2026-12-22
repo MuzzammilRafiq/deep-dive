@@ -17,7 +17,7 @@ interface ContactWriter {
 class ContactAdder(private val writer: ContactWriter, private val existing: ContactsSource? = null) {
     /** [confirm] gets the number that will be saved and the card's summary; nothing is saved unless it returns true. */
     suspend fun add(name: String, phone: String, email: String?, confirm: suspend (number: String, summary: String) -> Boolean): PhoneReply {
-        val who = name.replace(Regex("\\s+"), " ").trim()
+        val who = name.replace(WHITESPACE, " ").trim()
         if (who.isEmpty()) return PhoneReply.Failed("name required")
         if (who.length > MAX_NAME) return PhoneReply.Failed("이름이 너무 길어요 (최대 ${MAX_NAME}자)")
         val number = SmsTool.normalizeNumber(phone) ?: return PhoneReply.Failed("phone은 전화번호여야 해요 ($phone)")
@@ -80,5 +80,6 @@ class ContactAdder(private val writer: ContactWriter, private val existing: Cont
         }
 
         private const val MIN_NATIONAL = 7
+        private val WHITESPACE = Regex("\\s+")
     }
 }

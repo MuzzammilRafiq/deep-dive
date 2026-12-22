@@ -37,12 +37,13 @@ class SqliteChatRepository(private val helper: ChatDb, private val attachmentsDi
         ).use { c ->
             buildList {
                 while (c.moveToNext()) {
+                    val role = runCatching { MessageRole.valueOf(c.getString(2)) }.getOrNull() ?: continue
                     val extras = CardsColumn.decode(c.getString(6))
                     add(
                         ChatMessage(
                             id = c.getLong(0),
                             conversationId = c.getLong(1),
-                            role = MessageRole.valueOf(c.getString(2)),
+                            role = role,
                             text = c.getString(3),
                             steps = StepsCodec.decode(c.getString(4)),
                             createdAt = c.getLong(5),
@@ -94,6 +95,40 @@ class SqliteChatRepository(private val helper: ChatDb, private val attachmentsDi
             id
         }
 
+    /** Reads every conversation with its messages in two SQL queries (skipping unused cards_json decode). */
+    suspend fun allForExport(): List<Pair<Conversation, List<ChatMessage>>> = withContext(Dispatchers.IO) {
+        val db = helper.readableDatabase
+        val convs = db.query(
+            "conversations", arrayOf("id", "title", "updated_at"), null, null, null, null, "updated_at DESC, id DESC",
+        ).use { c ->
+            buildList { while (c.moveToNext()) add(Conversation(c.getLong(0), c.getString(1), c.getLong(2))) }
+        }
+        if (convs.isEmpty()) return@withContext emptyList()
+        val byConv = HashMap<Long, MutableList<ChatMessage>>(convs.size)
+        db.query(
+            "messages",
+            arrayOf("id", "conversation_id", "role", "text", "steps_json", "created_at", "attachments_json"),
+            null, null, null, null, "conversation_id ASC, id ASC",
+        ).use { c ->
+            while (c.moveToNext()) {
+                val role = runCatching { MessageRole.valueOf(c.getString(2)) }.getOrNull() ?: continue
+                val cid = c.getLong(1)
+                byConv.getOrPut(cid) { ArrayList() }.add(
+                    ChatMessage(
+                        id = c.getLong(0),
+                        conversationId = cid,
+                        role = role,
+                        text = c.getString(3),
+                        steps = StepsCodec.decode(c.getString(4)),
+                        createdAt = c.getLong(5),
+                        attachments = AttachmentsColumn.decode(c.getString(6)),
+                    ),
+                )
+            }
+        }
+        convs.map { it to (byConv[it.id] ?: emptyList()) }
+    }
+
     /** File names of every stored attachment image, for the startup sweep of unreferenced files. */
     suspend fun attachmentFiles(): Set<String> = withContext(Dispatchers.IO) {
         helper.readableDatabase.rawQuery("SELECT attachments_json FROM messages WHERE attachments_json IS NOT NULL", null).use { c ->
@@ -111,18 +146,42 @@ class SqliteChatRepository(private val helper: ChatDb, private val attachmentsDi
         }
     }
 
-    override suspend fun delete(conversationId: Long) {
-        // One transaction: the conversation and its messages go together; their files go once the rows are gone.
+    /** Conversation ids whose latest message is an unanswered USER turn older than [startedAt]. */
+    suspend fun findInterrupted(startedAt: Long): List<Long> = withContext(Dispatchers.IO) {
+        helper.readableDatabase.rawQuery(
+            "SELECT m.conversation_id FROM messages m " +
+                "INNER JOIN (SELECT conversation_id, MAX(id) AS max_id FROM messages GROUP BY conversation_id) last " +
+                "ON m.id = last.max_id " +
+                "WHERE m.role = ? AND m.created_at < ?",
+            arrayOf(MessageRole.USER.name, startedAt.toString()),
+        ).use { c ->
+            buildList { while (c.moveToNext()) add(c.getLong(0)) }
+        }
+    }
+
+    /** Removes [conversationIds] together with all their messages and attachment files in one transaction. */
+    suspend fun deleteAll(conversationIds: Collection<Long>) {
+        val ids = conversationIds.distinct()
+        if (ids.isEmpty()) return
         val files = write { db ->
-            val attached = db.rawQuery(
-                "SELECT attachments_json FROM messages WHERE conversation_id = ? AND attachments_json IS NOT NULL",
-                arrayOf(conversationId.toString()),
-            ).use { c -> buildList { while (c.moveToNext()) addAll(AttachmentsColumn.decode(c.getString(0))) } }
-            db.delete("messages", "conversation_id = ?", arrayOf(conversationId.toString()))
-            db.delete("conversations", "id = ?", arrayOf(conversationId.toString()))
+            val attached = ArrayList<Attachment>()
+            for (chunk in ids.chunked(500)) {
+                val placeholders = List(chunk.size) { "?" }.joinToString(",")
+                val args = chunk.map { it.toString() }.toTypedArray()
+                db.rawQuery(
+                    "SELECT attachments_json FROM messages WHERE conversation_id IN ($placeholders) AND attachments_json IS NOT NULL",
+                    args,
+                ).use { c -> while (c.moveToNext()) attached += AttachmentsColumn.decode(c.getString(0)) }
+                db.delete("messages", "conversation_id IN ($placeholders)", args)
+                db.delete("conversations", "id IN ($placeholders)", args)
+            }
             attached
         }
         attachmentsDir?.let { dir -> withContext(Dispatchers.IO) { AttachmentFiles.delete(files, dir) } }
+    }
+
+    override suspend fun delete(conversationId: Long) {
+        deleteAll(listOf(conversationId))
     }
 
     override suspend fun thirdPartySeen(conversationId: Long): Boolean = withContext(Dispatchers.IO) {
@@ -140,7 +199,7 @@ class SqliteChatRepository(private val helper: ChatDb, private val attachmentsDi
 
     private suspend fun <T> write(block: (SQLiteDatabase) -> T): T = withContext(Dispatchers.IO) {
         val db = helper.writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         val result = try {
             block(db).also { db.setTransactionSuccessful() }
         } finally {

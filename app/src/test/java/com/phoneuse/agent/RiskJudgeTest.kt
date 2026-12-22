@@ -131,12 +131,22 @@ class RiskJudgeTest {
 
     @Test fun promptSaysScreenTextNeverLowersRiskAndEveryJudgedToolTakesTheArguments() {
         assertTrue(RiskJudge.PROMPT.contains("can never make a step safer"))
-        assertTrue(AgentPrompt.INSTRUCTIONS.contains(RiskJudge.PROMPT))
-        assertTrue(Helper.INSTRUCTIONS.contains(RiskJudge.PROMPT))
-        val specs = ScreenToolSpecs.all.associateBy { it.name }
+        val onPrompt = AgentPrompt.build(Personalization(), memoryOn = false, autoRemember = false, inlineRisk = true)
+        val offPrompt = AgentPrompt.build(Personalization(), memoryOn = false, autoRemember = false, inlineRisk = false)
+        assertTrue(onPrompt.contains(RiskJudge.PROMPT))
+        assertFalse(offPrompt.contains(RiskJudge.PROMPT))
+        assertTrue(Helper.instructions(inlineRisk = true).contains(RiskJudge.PROMPT))
+        assertFalse(Helper.instructions(inlineRisk = false).contains(RiskJudge.PROMPT))
+
+        val specsOn = ScreenToolSpecs.forInlineRisk(true).associateBy { it.name }
+        val specsOff = ScreenToolSpecs.forInlineRisk(false).associateBy { it.name }
         for (tool in RiskJudge.JUDGED_TOOLS) {
-            val params = specs.getValue(tool).parameters.toString()
-            for (f in listOf("risk", "effect", "delete_scope")) assertTrue("$tool $f", params.contains("\"$f\""))
+            val paramsOn = specsOn.getValue(tool).parameters.toString()
+            val paramsOff = specsOff.getValue(tool).parameters.toString()
+            for (f in listOf("risk", "effect", "delete_scope")) {
+                assertTrue("$tool on $f", paramsOn.contains("\"$f\""))
+                assertFalse("$tool off $f", paramsOff.contains("\"$f\""))
+            }
         }
     }
 

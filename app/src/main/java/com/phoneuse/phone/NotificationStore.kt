@@ -82,23 +82,29 @@ class NotificationStore(private val db: ChatDb, private val clock: () -> Long = 
         val w = db.writable
         val title = n.title.take(MAX_TITLE)
         val text = n.text.take(MAX_TEXT)
-        w.insertWithOnConflict(
-            "notifications", null,
-            ContentValues().apply {
-                put("key", n.key)
-                put("package", n.packageName)
-                put("app_label", n.appLabel.take(MAX_LABEL))
-                put("title", title)
-                put("text", text)
-                put("posted_at", n.postedAt)
-                put("is_group", if (n.group) 1 else 0)
-            },
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
         val now = clock()
-        if (now - lastPrune > PRUNE_EVERY_MS) {
-            lastPrune = now
-            w.execSQL(NotificationSql.PRUNE, arrayOf<Any>(cutoff(now)))
+        w.beginTransactionNonExclusive()
+        try {
+            w.insertWithOnConflict(
+                "notifications", null,
+                ContentValues().apply {
+                    put("key", n.key)
+                    put("package", n.packageName)
+                    put("app_label", n.appLabel.take(MAX_LABEL))
+                    put("title", title)
+                    put("text", text)
+                    put("posted_at", n.postedAt)
+                    put("is_group", if (n.group) 1 else 0)
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            if (now - lastPrune > PRUNE_EVERY_MS) {
+                lastPrune = now
+                w.execSQL(NotificationSql.PRUNE, arrayOf<Any>(cutoff(now)))
+            }
+            w.setTransactionSuccessful()
+        } finally {
+            w.endTransaction()
         }
         _changes.update { it + 1 }
     }
@@ -129,7 +135,14 @@ class NotificationStore(private val db: ChatDb, private val clock: () -> Long = 
 
     suspend fun remove(keys: Collection<String>) = withContext(Dispatchers.IO) {
         if (keys.isEmpty()) return@withContext
-        for (chunk in keys.distinct().chunked(MAX_ARGS)) db.writable.execSQL(NotificationSql.deleteKeys(chunk.size), chunk.toTypedArray())
+        val w = db.writable
+        w.beginTransactionNonExclusive()
+        try {
+            for (chunk in keys.distinct().chunked(MAX_ARGS)) w.execSQL(NotificationSql.deleteKeys(chunk.size), chunk.toTypedArray())
+            w.setTransactionSuccessful()
+        } finally {
+            w.endTransaction()
+        }
         _changes.update { it + 1 }
     }
 
@@ -137,8 +150,15 @@ class NotificationStore(private val db: ChatDb, private val clock: () -> Long = 
     suspend fun markRemoved(keys: Collection<String>) = withContext(Dispatchers.IO) {
         if (keys.isEmpty()) return@withContext
         val at = clock()
-        for (chunk in keys.distinct().chunked(MAX_ARGS)) {
-            db.writable.execSQL(NotificationSql.markRemoved(chunk.size), (listOf<Any>(at) + chunk).toTypedArray())
+        val w = db.writable
+        w.beginTransactionNonExclusive()
+        try {
+            for (chunk in keys.distinct().chunked(MAX_ARGS)) {
+                w.execSQL(NotificationSql.markRemoved(chunk.size), (listOf<Any>(at) + chunk).toTypedArray())
+            }
+            w.setTransactionSuccessful()
+        } finally {
+            w.endTransaction()
         }
         _changes.update { it + 1 }
     }

@@ -45,7 +45,7 @@ internal class ControlsModule(private val controls: ControlsTool?) : ToolModule 
                         is MediaRequest.Rejected -> reply(request.reply)
                         is MediaRequest.Sent -> {
                             context.recordFact(ActionFact.Dispatched(name, canObserve = false))
-                            reply(io { c.readMedia(request) })
+                            reply(c.readMediaSuspending(request))
                         }
                     }
                 }

@@ -129,4 +129,11 @@ class AgentPromptTest {
         assertFalse("가".repeat(501) in prompt)
         assertTrue("가".repeat(500) in prompt)
     }
+
+    @Test fun answerFormatTargetsPlainTextVoicePipeline() {
+        val i = AgentPrompt.INSTRUCTIONS
+        assertTrue("plain text only" in i)
+        assertFalse("the app renders Markdown" in i)
+        assertFalse("### Subheadings" in i)
+    }
 }

@@ -1,16 +1,11 @@
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 import java.util.Properties
 
-val isReleaseBuild = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
-
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
-}
-
-if (isReleaseBuild) {
-    apply(plugin = libs.plugins.aboutlibraries.get().pluginId)
+    alias(libs.plugins.aboutlibraries)
 }
 
 android {
@@ -19,49 +14,40 @@ android {
 
     defaultConfig {
         applicationId = "com.vd.agent"
-        // S24 Ultra debug builds target API 34+ (Android 14+) and arm64-v8a / English only for faster D8 & packaging.
-        minSdk = if (isReleaseBuild) 30 else 34
+        minSdk = 30
         targetSdk = 36
-        versionCode = 13
-        versionName = "0.0.13-drag"
-
-        if (!isReleaseBuild) {
-            ndk {
-                abiFilters += "arm64-v8a"
-            }
-        }
-    }
-
-    if (!isReleaseBuild) {
-        androidResources {
-            localeFilters += "en"
-        }
+        versionCode = 15
+        versionName = "0.0.15-perf"
     }
 
     // The release key stays outside the repository: in ~/.vd/keystore.properties on the maintainer's
     // machine, or in RELEASE_* environment variables in the release workflow. A build without either stays unsigned.
-    if (isReleaseBuild) {
-        val releaseKeys = Properties().apply {
-            val file = File(System.getProperty("user.home"), ".vd/keystore.properties")
-            if (file.isFile) file.inputStream().use { load(it) }
-            mapOf(
-                "storeFile" to "RELEASE_STORE_FILE",
-                "storePassword" to "RELEASE_STORE_PASSWORD",
-                "keyAlias" to "RELEASE_KEY_ALIAS",
-                "keyPassword" to "RELEASE_KEY_PASSWORD",
-            ).forEach { (key, env) -> System.getenv(env)?.takeIf { it.isNotEmpty() }?.let { setProperty(key, it) } }
-        }
-        signingConfigs {
-            if (releaseKeys.isNotEmpty()) create("release") {
-                storeFile = file(releaseKeys.getProperty("storeFile"))
-                storePassword = releaseKeys.getProperty("storePassword")
-                keyAlias = releaseKeys.getProperty("keyAlias")
-                keyPassword = releaseKeys.getProperty("keyPassword")
-            }
+    val releaseKeys = Properties().apply {
+        val file = File(System.getProperty("user.home"), ".vd/keystore.properties")
+        if (file.isFile) file.inputStream().use { load(it) }
+        mapOf(
+            "storeFile" to "RELEASE_STORE_FILE",
+            "storePassword" to "RELEASE_STORE_PASSWORD",
+            "keyAlias" to "RELEASE_KEY_ALIAS",
+            "keyPassword" to "RELEASE_KEY_PASSWORD",
+        ).forEach { (key, env) -> providers.environmentVariable(env).orNull?.takeIf { it.isNotEmpty() }?.let { setProperty(key, it) } }
+    }
+    signingConfigs {
+        if (releaseKeys.isNotEmpty()) create("release") {
+            storeFile = file(releaseKeys.getProperty("storeFile"))
+            storePassword = releaseKeys.getProperty("storePassword")
+            keyAlias = releaseKeys.getProperty("keyAlias")
+            keyPassword = releaseKeys.getProperty("keyPassword")
         }
     }
 
     buildTypes {
+        debug {
+            // S24 Ultra debug builds target arm64-v8a only for faster packaging.
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -80,12 +66,8 @@ android {
         unitTests.all {
             it.systemProperty("user.language", "ko")
             it.systemProperty("user.country", "KR")
+            it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
         }
-    }
-
-    // Only compress dex on release builds; uncompressed dex speeds up debug packaging & ART mmap on Android 14+.
-    packaging {
-        dex { useLegacyPackaging = isReleaseBuild }
     }
 
     buildFeatures {
@@ -94,11 +76,30 @@ android {
     }
 }
 
-composeCompiler {
-    if (!isReleaseBuild) {
-        includeSourceInformation = false
-        includeTraceMarkers = false
+androidComponents {
+    // S24 Ultra debug builds target API 34+ (Android 14+), English resources, and uncompressed DEX for faster D8 & ART mmap.
+    beforeVariants(selector().withBuildType("debug")) { variant ->
+        variant.minSdk = 34
     }
+    onVariants(selector().withBuildType("debug")) { variant ->
+        variant.androidResources.localeFilters.add("en")
+        variant.packaging.dex.useLegacyPackaging.set(false)
+    }
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.packaging.dex.useLegacyPackaging.set(true)
+    }
+}
+
+// Keep AboutLibraries generation release-only so debug builds use the empty debug stub without extra task cost.
+tasks.configureEach {
+    if (name.contains("LibraryDefinitions", ignoreCase = true) && name.contains("Debug", ignoreCase = true)) {
+        enabled = false
+    }
+}
+
+composeCompiler {
+    includeSourceInformation = false
+    includeTraceMarkers = false
 }
 
 tasks.withType<KotlinCompile>().configureEach {
@@ -120,7 +121,6 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.datastore.preferences)
     implementation(libs.lifecycle.runtime)
-    implementation(libs.lifecycle.service)
     implementation(libs.savedstate)
     implementation(libs.exifinterface)
 

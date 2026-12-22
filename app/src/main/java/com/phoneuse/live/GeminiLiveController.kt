@@ -10,9 +10,11 @@ import com.phoneuse.app.AgentRunner
 import com.phoneuse.app.AuthMode
 import com.phoneuse.app.ModelProviders
 import com.phoneuse.app.SettingsStore
+import com.phoneuse.chat.ChatMessage
 import com.phoneuse.chat.ChatRepository
 import com.phoneuse.chat.MessageRole
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -21,8 +23,11 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,12 +39,89 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonPrimitive
 import java.net.InetAddress
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Collections
 import java.util.Locale
+
+/** Platform/settings dependencies of [GeminiLiveController], abstracted so controller flows run in JVM tests. */
+internal interface LiveControllerEnv {
+    val liveTaskMode: Flow<LiveTaskMode>
+    val liveModel: Flow<String>
+    val liveVoice: Flow<String>
+    val authMode: Flow<AuthMode>
+    val model: Flow<String>
+    suspend fun geminiApiKey(): String
+    suspend fun setLiveTaskMode(mode: LiveTaskMode)
+    fun hasMicPermission(): Boolean
+    fun stopFromLive()
+    fun phoneStateSummary(): String
+    suspend fun warmDns()
+    suspend fun chatMessages(conversationId: Long): List<ChatMessage>
+    fun createDelegatePort(): DelegateRunnerPort
+    fun createDirectDriver(
+        scope: CoroutineScope,
+        conversationId: Long?,
+        onApprovalChanged: (String?) -> Unit,
+        onActivity: (String?) -> Unit,
+        onLateResult: (DirectToolOutcome, String?) -> Unit,
+        onStop: () -> Unit,
+        onSteer: (String) -> Boolean,
+        tightBudget: () -> Boolean,
+    ): LiveDirectDriver
+}
+
+private class AndroidLiveControllerEnv(
+    context: Context,
+    private val settings: SettingsStore,
+    private val runner: AgentRunner,
+    private val chats: ChatRepository,
+    private val now: () -> Long,
+) : LiveControllerEnv {
+    private val appContext = context.applicationContext
+    override val liveTaskMode: Flow<LiveTaskMode> get() = settings.liveTaskMode
+    override val liveModel: Flow<String> get() = settings.liveModel
+    override val liveVoice: Flow<String> get() = settings.liveVoice
+    override val authMode: Flow<AuthMode> get() = settings.authMode
+    override val model: Flow<String> get() = settings.model
+    override suspend fun geminiApiKey(): String = settings.providerKey(AuthMode.GEMINI).first().trim()
+    override suspend fun setLiveTaskMode(mode: LiveTaskMode) = settings.setLiveTaskMode(mode)
+    override fun hasMicPermission(): Boolean =
+        appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    override fun stopFromLive() = runner.stopFromLive()
+    override fun phoneStateSummary(): String = LogSetup.phoneState(appContext)
+    override suspend fun warmDns() {
+        try { InetAddress.getAllByName(LIVE_HOST) } catch (_: Exception) { }
+    }
+    override suspend fun chatMessages(conversationId: Long): List<ChatMessage> = chats.messages(conversationId).first()
+    override fun createDelegatePort(): DelegateRunnerPort = AgentRunnerPort(runner, chats, now)
+    override fun createDirectDriver(
+        scope: CoroutineScope,
+        conversationId: Long?,
+        onApprovalChanged: (String?) -> Unit,
+        onActivity: (String?) -> Unit,
+        onLateResult: (DirectToolOutcome, String?) -> Unit,
+        onStop: () -> Unit,
+        onSteer: (String) -> Boolean,
+        tightBudget: () -> Boolean,
+    ): LiveDirectDriver = LiveDirectExecutor(
+        appContext, settings, scope, conversationId,
+        phoneBusy = { runner.running.value },
+        onApprovalChanged = onApprovalChanged,
+        onActivity = onActivity,
+        onLateResult = onLateResult,
+        onStop = onStop,
+        onSteer = onSteer,
+        tightBudget = tightBudget,
+    )
+
+    private companion object {
+        const val LIVE_HOST = "generativelanguage.googleapis.com"
+    }
+}
 
 /**
  * One Gemini Live voice call at a time. The user talks, Gemini answers in text on the screen (Live only generates
@@ -49,20 +131,34 @@ import java.util.Locale
  *
  * All call state belongs to [scope], whose dispatcher runs one thing at a time; the public functions only post to it.
  */
-class GeminiLiveController(
-    context: Context,
-    private val settings: SettingsStore,
-    private val runner: AgentRunner,
-    private val chats: ChatRepository,
+class GeminiLiveController internal constructor(
+    private val env: LiveControllerEnv,
     private val transportFactory: () -> LiveTransport,
     private val audioFactory: () -> LiveAudioIO,
     private val foregroundHost: LiveForegroundHost,
+    dispatcher: CoroutineDispatcher = defaultDispatcher(),
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val now: () -> Long = System::currentTimeMillis,
+    private val vadRejectedModels: MutableSet<String> = sharedVadRejectedModels,
+    private val blockingRejectedModels: MutableSet<String> = sharedBlockingRejectedModels,
 ) : LiveSessionController {
-    private val context = context.applicationContext
+    constructor(
+        context: Context,
+        settings: SettingsStore,
+        runner: AgentRunner,
+        chats: ChatRepository,
+        transportFactory: () -> LiveTransport,
+        audioFactory: () -> LiveAudioIO,
+        foregroundHost: LiveForegroundHost,
+    ) : this(
+        env = AndroidLiveControllerEnv(context, settings, runner, chats, System::currentTimeMillis),
+        transportFactory = transportFactory,
+        audioFactory = audioFactory,
+        foregroundHost = foregroundHost,
+    )
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     private val scope = CoroutineScope(
-        SupervisorJob() + Dispatchers.Default.limitedParallelism(1) +
+        SupervisorJob() + dispatcher +
             CoroutineExceptionHandler { _, e ->
                 Log.e(TAG, "uncaught error in the call", e)
                 call?.let { fail(it, "Something went wrong in the call. Try again.") }
@@ -72,6 +168,9 @@ class GeminiLiveController(
     private val _state = MutableStateFlow(LiveUiState())
     override val state: StateFlow<LiveUiState> = _state.asStateFlow()
 
+    private val _micLevel = MutableStateFlow(0f)
+    override val micLevel: StateFlow<Float> = _micLevel.asStateFlow()
+
     @Volatile private var call: Call? = null
 
     /** The backend agent's short name, for what it is doing. */
@@ -80,7 +179,7 @@ class GeminiLiveController(
     init {
         scope.launch {
             combine(
-                settings.liveTaskMode, settings.liveModel, settings.liveVoice, settings.authMode, settings.model,
+                env.liveTaskMode, env.liveModel, env.liveVoice, env.authMode, env.model,
             ) { mode, liveModel, voice, auth, model ->
                 // The subscription's full label is too long for the activity line.
                 backendName = if (auth == AuthMode.CHATGPT) "ChatGPT" else ModelProviders.label(auth)
@@ -112,7 +211,7 @@ class GeminiLiveController(
         var audio: LiveAudioIO? = null
         @Volatile var transport: LiveTransport? = null
         var bridge: LiveDelegateBridge? = null
-        var direct: LiveDirectExecutor? = null
+        var direct: LiveDirectDriver? = null
 
         /** The coroutines of the current connection. */
         var connection: Job? = null
@@ -124,11 +223,46 @@ class GeminiLiveController(
         /** When Gemini will end this session; it is replaced before that. 0: not announced. */
         var replaceBy = 0L
 
+        /** When this connection was set up, and when the last audio went out over it. */
+        var setUpAt = 0L
+        @Volatile var lastAudioAt = 0L
+        val retries = RetrySchedule()
+
+        /** What the user wants that Gemini has not answered yet, for a session that did not hear it. */
+        val request = OpenRequest()
+        val tokens = TokenMinute()
+        var lastPromptTokens = 0
+
+        /** Event-driven wakeup signal for [tick] (replaces 50 ms / 200 ms perpetual polling). */
+        val wakeups = Channel<Unit>(Channel.CONFLATED)
+        var lowLatencyWifi = true
+        var lowLatencyHoldUntil = 0L
+
+        fun isTightBudget(nowMs: Long): Boolean {
+            val minute = tokens.recent(nowMs)
+            return minute >= TOKENS_TRIM || (minute > 0 && minute + lastPromptTokens >= TOKENS_PREDICTIVE_TRIM)
+        }
+
+        /** Tells Gemini that the mic is closed, once the silence after the last word is out. */
+        var endOfStream: Job? = null
+
+        /** Timeout clearing [replying] after a prompt sent by the app if Gemini stays silent. */
+        var replyWait: Job? = null
+
+        /** True once VAD tuning succeeded on this call, preventing 1007 BLOCKING rejections from blaming VAD. */
+        var vadConfirmed = false
+
         /** True when the current connection's setup included explicit VAD tuning (for automatic 1007 fallback). */
         var sentVadConfig = false
 
         /** True while retrying without VAD tuning after a 1007 close; cached only once the retry connects. */
         var vadFallbackTried = false
+
+        /** True when the current connection's setup declared Direct tools BLOCKING (for automatic 1007 fallback). */
+        var sentBlockingTools = false
+
+        /** True while retrying without BLOCKING after a 1007 close; cached only once the retry connects. */
+        var blockingFallbackTried = false
 
         /** Opener message preserved across an automatic setup retry (e.g. stale handle or VAD fallback). */
         var pendingOpener: String? = null
@@ -153,6 +287,11 @@ class GeminiLiveController(
         /** Gemini called a function in this turn: it is not done yet, whatever it says beside it. */
         var acting = false
 
+        /** Functions called and not answered yet, and whether Gemini has spoken since the last answer. */
+        var openCalls = 0
+        var spokeSinceResult = false
+        var turnEndedWhileActing = false
+
         /** The user is talking, as far as Gemini tells. */
         var speaking = false
 
@@ -165,6 +304,10 @@ class GeminiLiveController(
         /** Results of steps the user approved, waiting until nobody is talking. */
         val lateResults = ArrayDeque<DirectToolOutcome>()
 
+        /** Something may change or be due any moment. */
+        val working: Boolean
+            get() = !connected || replying || acting || lateResults.isNotEmpty() || bridge?.busy == true || direct?.holdsPhone == true
+
         val talking: Boolean get() = replying || (audio?.let { it.isSpeaking || it.remainingPlaybackMs > 0 } == true)
         val idle: Boolean get() = connected && greeted && !talking && now() - lastHeardAt > SPEECH_TAIL_MS
     }
@@ -174,15 +317,16 @@ class GeminiLiveController(
     override fun start(conversationId: Long?) {
         scope.launch {
             if (call != null) return@launch
-            AppLog.section(LOG) { "☎ Live call, conversation ${conversationId ?: "none"}\n${LogSetup.phoneState(context)}" }
+            AppLog.section(LOG) { "☎ Live call, conversation ${conversationId ?: "none"}\n${env.phoneStateSummary()}" }
             val c = Call(conversationId)
             call = c
             _state.update {
                 it.copy(
                     status = LiveStatus.CONNECTING, error = null, transcript = emptyList(), activity = null,
-                    pendingApproval = null, elapsedSeconds = 0, micLevel = 0f, speakerLevel = 0f, connected = false,
+                    pendingApproval = null, elapsedSeconds = 0, connectedAtMs = 0L, connected = false,
                 )
             }
+            _micLevel.value = 0f
             c.scope.launch { dial(c) }
         }
     }
@@ -192,7 +336,7 @@ class GeminiLiveController(
         scope.launch {
             call?.let {
                 // Also a task handed over before the call switched to Direct mode. One whose connection drops goes on.
-                runner.stopFromLive()
+                env.stopFromLive()
                 hangUp(it)
             }
             _state.update { it.copy(status = LiveStatus.IDLE, error = null) }
@@ -201,8 +345,28 @@ class GeminiLiveController(
 
     override fun setMuted(muted: Boolean) {
         AppLog.i(LOG) { "muted=$muted" }
-        _state.update { it.copy(muted = muted, micLevel = if (muted) 0f else it.micLevel) }
-        scope.launch { call?.audio?.setMuted(_state.value.muted) }
+        val changed = _state.value.muted != muted
+        _state.update { it.copy(muted = muted) }
+        if (muted) _micLevel.value = 0f
+        if (!changed) return
+        scope.launch {
+            val c = call ?: return@launch
+            val nowMuted = _state.value.muted
+            c.audio?.setMuted(nowMuted)
+            c.endOfStream?.cancel()
+            c.endOfStream = null
+            if (nowMuted) {
+                val transport = c.transport
+                c.endOfStream = c.scope.launch {
+                    delay(MUTE_TAIL_MS)
+                    if (c.transport === transport && transport?.isOpen == true && _state.value.muted) {
+                        transport.sendAudioStreamEnd()
+                    }
+                }
+            }
+            syncLowLatency(c)
+            wake(c)
+        }
     }
 
     override fun toggleMute() = setMuted(!_state.value.muted)
@@ -212,11 +376,19 @@ class GeminiLiveController(
         scope.launch {
             val c = call ?: return@launch
             // Only a turn still arriving has a rest to drop; otherwise this would swallow the next one.
-            c.dropTurn = c.replying
+            val wasReplying = c.replying
+            c.dropTurn = wasReplying
             c.replying = false
+            c.replyWait?.cancel()
+            c.replyWait = null
             c.assistantLine = null
+            if (wasReplying && c.openCalls == 0) {
+                c.request.done()
+                c.direct?.handBack()
+            }
             c.audio?.flushPlayback()
             refresh(c)
+            wake(c)
         }
     }
 
@@ -231,8 +403,12 @@ class GeminiLiveController(
             addLine(LiveTranscriptLine.Role.USER, said)
             c.lastHeardAt = now()
             c.reminders = 0
-            c.direct?.gate?.hear(said, typed = true)
+            c.direct?.onUserHeard(said, typed = true)
+            c.request.heard(" $said", now())
+            c.lowLatencyHoldUntil = now() + REPLY_WAIT_MS
+            syncLowLatency(c)
             c.transport?.sendClientText(said, turnComplete = true)
+            wake(c)
         }
     }
 
@@ -240,7 +416,7 @@ class GeminiLiveController(
         AppLog.i(LOG) { "answered on the screen: approved=$approved" }
         scope.launch {
             val c = call ?: return@launch
-            if (c.direct?.gate?.answerApproval(approved) != true) c.bridge?.answerApprovalFromUi(approved)
+            if (c.direct?.answerApproval(approved) != true) c.bridge?.answerApprovalFromUi(approved)
         }
     }
 
@@ -248,7 +424,7 @@ class GeminiLiveController(
     override fun setTaskMode(mode: LiveTaskMode) {
         scope.launch {
             try {
-                settings.setLiveTaskMode(mode)
+                env.setLiveTaskMode(mode)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -261,29 +437,46 @@ class GeminiLiveController(
 
     private suspend fun dial(c: Call) {
         try {
-            // Warm DNS for Gemini Live while settings and audio initialize in parallel.
-            c.scope.launch(Dispatchers.IO) {
-                try { InetAddress.getAllByName(LIVE_HOST) } catch (_: Exception) { }
+            if (!env.hasMicPermission()) {
+                return fail(c, "Allow microphone access to talk with Gemini Live.")
             }
-            val (apiKey, model) = coroutineScope {
-                val keyJob = async(Dispatchers.IO) { settings.providerKey(AuthMode.GEMINI).first().trim() }
-                val modelJob = async { settings.liveModel.first() }
-                keyJob.await() to modelJob.await()
+            // Start the foreground mic service immediately while VD is on screen (before async key/settings I/O)
+            // so minimizing right after tapping Start never hits BackgroundServiceStartNotAllowedException.
+            foregroundHost.start(onHangUp = { stop() })
+            foregroundHost.updateStatus("Connecting…")
+            // Warm DNS and fetch API key, model, mode, voice, and history in one parallel fan-out.
+            c.scope.launch(ioDispatcher) { env.warmDns() }
+            val (apiKey, model, initialMode, initialVoice, initialHistory) = coroutineScope {
+                val keyJob = async(ioDispatcher) { env.geminiApiKey() }
+                val modelJob = async { env.liveModel.first() }
+                val modeJob = async { env.liveTaskMode.first() }
+                val voiceJob = async { env.liveVoice.first() }
+                val historyJob = async { history(c) }
+                DialSetup(keyJob.await(), modelJob.await(), modeJob.await(), voiceJob.await(), historyJob.await())
             }
             c.apiKey = apiKey
             if (c.apiKey.isEmpty()) return fail(c, "Add your Gemini API key in Settings to use Gemini Live.")
-            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                return fail(c, "Allow microphone access to talk with Gemini Live.")
-            }
             c.model = model
-            foregroundHost.start(onHangUp = { stop() })
-            foregroundHost.updateStatus("Connecting…")
             val audio = audioFactory()
             c.audio = audio
             audio.setMuted(_state.value.muted)
-            audio.start { pcm, level -> onMic(c, pcm, level) }
-            // Read the latest task mode right before connecting so a toggle during slow key/audio init is never lost.
-            connect(c, settings.liveTaskMode.first(), opener = null)
+            // Open AudioRecord concurrently on ioDispatcher while the TLS/WebSocket handshake dials Gemini Live.
+            c.scope.launch(ioDispatcher) {
+                try {
+                    audio.start(
+                        onMicPcm16k = { pcm, level -> onMic(c, pcm, level) },
+                        onAudioError = { message -> scope.launch { if (call === c) fail(c, message) } },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "opening call audio failed", e)
+                    scope.launch { if (call === c) fail(c, e.message ?: "Couldn't open the microphone for the call.") }
+                }
+            }
+            // Re-check latest task mode in case user toggled while key loaded.
+            val latestMode = env.liveTaskMode.first()
+            connect(c, latestMode, opener = null, preloadedVoice = initialVoice, preloadedHistory = if (latestMode == initialMode) initialHistory else null)
             c.scope.launch { tick(c) }
         } catch (e: CancellationException) {
             throw e
@@ -293,29 +486,59 @@ class GeminiLiveController(
         }
     }
 
+    private data class DialSetup(
+        val apiKey: String,
+        val model: String,
+        val mode: LiveTaskMode,
+        val voice: String,
+        val history: String,
+    )
+
     /** Opens a (new) connection for [mode]. [opener] is sent once it is up, for Gemini to answer. */
-    private suspend fun connect(c: Call, mode: LiveTaskMode, opener: String?) {
+    private suspend fun connect(
+        c: Call,
+        mode: LiveTaskMode,
+        opener: String?,
+        preloadedVoice: String? = null,
+        preloadedHistory: String? = null,
+    ) {
         val attempt = ++c.attempt
         AppLog.i(LOG) { "connecting, attempt $attempt, mode $mode" }
         c.mode = mode
         c.connection?.cancel()
+        c.endOfStream?.cancel()
+        c.endOfStream = null
+        c.replyWait?.cancel()
+        c.replyWait = null
         c.direct?.invalidateScreen()
         c.transport?.close()
         c.connected = false
+        c.greeted = false
         c.replying = false
         c.dropTurn = false
         c.speaking = false
+        c.openCalls = 0
+        c.spokeSinceResult = false
+        c.turnEndedWhileActing = false
         c.replaceBy = 0
         c.sentVadConfig = false
+        c.sentBlockingTools = false
         c.pendingOpener = opener
         // Nothing may reach the old one during the reads below.
         c.transport = null
         refresh(c)
 
-        val (voice, history) = coroutineScope {
-            val voiceJob = async { settings.liveVoice.first() }
-            val historyJob = async { history(c) }
-            voiceJob.await() to historyJob.await()
+        val (voice, history) = if (preloadedVoice != null && preloadedHistory != null) {
+            preloadedVoice to preloadedHistory
+        } else {
+            coroutineScope {
+                val voiceJob = async { preloadedVoice ?: env.liveVoice.first() }
+                // Resumed sessions keep context on Gemini; skip redundant chat.db history reads/tokens when resuming.
+                val historyJob = async {
+                    if (c.handle != null) "" else preloadedHistory ?: history(c)
+                }
+                voiceJob.await() to historyJob.await()
+            }
         }
         // From here to the dialing nothing suspends, so an attempt that is still the newest stays it.
         if (c.attempt != attempt || call !== c) return
@@ -323,7 +546,10 @@ class GeminiLiveController(
         prepareTools(c, mode, asyncTools = !thinking)
         val now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy, h:mm a", Locale.US))
         val vadSilenceMs = if (c.vadFallbackTried || c.model in vadRejectedModels) null else LIVE_VAD_SILENCE_MS
+        val blockingTools = mode == LiveTaskMode.DIRECT && !thinking &&
+            !c.blockingFallbackTried && c.model !in blockingRejectedModels
         c.sentVadConfig = vadSilenceMs != null
+        c.sentBlockingTools = blockingTools
         val config = LiveSetupConfig(
             model = c.model,
             voiceName = voice,
@@ -333,7 +559,7 @@ class GeminiLiveController(
             },
             tools = when (mode) {
                 LiveTaskMode.DELEGATE -> delegateToolDeclarations(nonBlocking = !thinking)
-                LiveTaskMode.DIRECT -> directToolDeclarations()
+                LiveTaskMode.DIRECT -> directToolDeclarations(blocking = blockingTools)
             },
             thinkingLevel = if (thinking) "LOW" else null,
             resumptionHandle = c.handle,
@@ -351,8 +577,10 @@ class GeminiLiveController(
             transport.events.collect { event -> if (c.transport === transport) onEvent(c, event, opener) }
         }
         connectionScope.launch {
-            delay(CONNECT_TIMEOUT_MS)
-            if (!c.connected) fail(c, "Couldn't connect the call; the connection is too slow or down. Try again.")
+            delay(if (c.everConnected) RECONNECT_TIMEOUT_MS else CONNECT_TIMEOUT_MS)
+            if (c.connected) return@launch
+            val slow = "Couldn't connect the call; the connection is too slow or down. Try again."
+            if (c.everConnected) onClosed(c, LiveServerEvent.Closed(1006, "no answer", slow)) else fail(c, slow)
         }
         transport.connect(c.apiKey, config)
     }
@@ -378,8 +606,11 @@ class GeminiLiveController(
         val old = c.mode ?: return // Still dialing: it reads the setting itself.
         if (old == mode) return
         Log.i(TAG, "switching the call to $mode")
+        // Close the old mode's bridge/driver immediately instead of leaving it active while the new session reads settings.
+        closeTools(c)
         // Other tools and instructions: a fresh session, told what was said so far.
         c.handle = null
+        c.request.done()
         c.audio?.flushPlayback()
         reconnect(
             c, mode,
@@ -400,7 +631,7 @@ class GeminiLiveController(
         closeTools(c)
         when (mode) {
             LiveTaskMode.DELEGATE -> c.bridge = LiveDelegateBridge(
-                AgentRunnerPort(runner, chats, ::now),
+                env.createDelegatePort(),
                 c.conversationId,
                 asyncTools,
                 respond = { c.transport?.sendToolResponse(it) },
@@ -409,22 +640,34 @@ class GeminiLiveController(
                 lastHeardAt = { c.lastHeardAt },
                 onActivity = { activity -> showActivity(c, activity) },
                 onApprovalChanged = { question -> showApproval(c, question) },
+                now = now,
                 backendName = { backendName },
                 recentContext = { recentContext(c) },
                 onConversation = { c.conversationId = it },
                 onResult = { line -> if (call === c) addLine(LiveTranscriptLine.Role.TOOL, line) },
-            )
-            LiveTaskMode.DIRECT -> c.direct = LiveDirectExecutor(
-                context, settings, c.scope, c.conversationId,
-                phoneBusy = { runner.running.value },
+                tryRespond = { c.transport?.sendToolResponse(it) == true },
+                tryTell = { text ->
+                    val ok = c.transport?.sendClientText(text) == true
+                    if (ok) awaitReply(c)
+                    ok
+                },
+            ).also { bridge -> bridge.attachObserver(c.scope) { wake(c) } }
+            LiveTaskMode.DIRECT -> c.direct = env.createDirectDriver(
+                scope = c.scope,
+                conversationId = c.conversationId,
                 onApprovalChanged = { question -> showApproval(c, question) },
                 onActivity = { activity -> showActivity(c, activity) },
-                onLateResult = { c.lateResults += it },
+                onLateResult = { outcome, note ->
+                    note?.let { c.request.did(it, now()) }
+                    c.lateResults += outcome
+                    wake(c)
+                },
                 onStop = { stop() },
                 onSteer = { text ->
                     sendText(text)
                     true
                 },
+                tightBudget = { c.isTightBudget(now()) },
             )
         }
     }
@@ -444,34 +687,80 @@ class GeminiLiveController(
             LiveServerEvent.SetupComplete -> onConnected(c, opener)
             is LiveServerEvent.AudioDelta -> {
                 if (c.dropTurn) return
+                val wasReplying = c.replying
+                val wasGreeted = c.greeted
                 c.greeted = true
                 c.replying = true
-                c.direct?.gate?.assistantSpoke()
-                refresh(c)
+                c.speaking = false
+                c.replyWait?.cancel()
+                c.replyWait = null
+                if (c.openCalls == 0) c.spokeSinceResult = true
+                c.direct?.onAssistantSpoke()
+                if (!wasReplying || !wasGreeted) {
+                    refresh(c)
+                    wake(c)
+                }
             }
             is LiveServerEvent.UserVoice -> {
                 c.speaking = event.speaking
                 c.speechGeneration++
-                if (event.speaking) showScreenAsItIs(c) else c.direct?.cancelRefresh()
+                if (event.speaking) {
+                    showScreenAsItIs(c)
+                } else if (c.direct?.isObservingInFlight() != true) {
+                    // Let an in-flight screenshot finish so get_screen can reuse it without hitting 333 ms cooldown.
+                    c.direct?.cancelRefresh()
+                }
             }
             is LiveServerEvent.InputTranscript -> {
                 c.lastHeardAt = now()
                 c.reminders = 0
-                c.direct?.gate?.hear(event.text)
+                c.direct?.onUserHeard(event.text)
+                c.request.heard(event.text, c.lastHeardAt)
                 c.userLine = grow(c.userLine, LiveTranscriptLine.Role.USER, event.text)
             }
-            is LiveServerEvent.OutputTranscript ->
-                if (!c.dropTurn) c.assistantLine = grow(c.assistantLine, LiveTranscriptLine.Role.ASSISTANT, event.text)
+            is LiveServerEvent.OutputTranscript -> if (!c.dropTurn) {
+                c.replyWait?.cancel()
+                c.replyWait = null
+                c.spokeSinceResult = true
+                c.assistantLine = grow(c.assistantLine, LiveTranscriptLine.Role.ASSISTANT, event.text)
+            }
             is LiveServerEvent.ThoughtDelta -> Unit
             LiveServerEvent.Interrupted -> {
                 c.audio?.flushPlayback()
+                val open = c.openCalls
                 endTurn(c)
+                if (open == 0) {
+                    c.request.done()
+                    c.direct?.handBack()
+                }
             }
             LiveServerEvent.TurnComplete -> {
-                val answer = if (c.acting) null else lineText(c.assistantLine)
+                val open = c.openCalls
+                val spoke = c.spokeSinceResult
+                val dropped = c.dropTurn
+                val answer = lineText(c.assistantLine)
+                c.speaking = false
                 endTurn(c)
-                if (answer != null && !remindOfStep(c, answer)) c.direct?.handBack()
+                if (open == 0) {
+                    when {
+                        dropped -> {
+                            c.request.done()
+                            c.direct?.handBack()
+                        }
+                        answer != null -> if (!remindOfStep(c, answer)) {
+                            c.request.done()
+                            c.direct?.handBack()
+                        }
+                        spoke -> {
+                            c.request.done()
+                            c.direct?.handBack()
+                        }
+                    }
+                } else {
+                    c.turnEndedWhileActing = true
+                }
             }
+            is LiveServerEvent.Usage -> onUsage(c, event)
             is LiveServerEvent.ToolCalls -> onToolCalls(c, event.calls)
             is LiveServerEvent.ToolCallCancellation -> {
                 c.direct?.cancelCalls(event.ids)
@@ -483,6 +772,7 @@ class GeminiLiveController(
                 Log.i(TAG, "Gemini ends this session in ${event.timeLeft}")
                 val left = event.timeLeft?.removeSuffix("s")?.toDoubleOrNull() ?: DEFAULT_GO_AWAY_SECONDS
                 c.replaceBy = now() + ((left * 1000).toLong() - GO_AWAY_MARGIN_MS).coerceAtLeast(0)
+                wake(c)
             }
             is LiveServerEvent.Closed -> onClosed(c, event)
         }
@@ -492,45 +782,130 @@ class GeminiLiveController(
         AppLog.i(LOG) { "the session is set up; the user can talk" }
         c.connected = true
         c.everConnected = true
+        c.setUpAt = now()
+        c.lastAudioAt = c.setUpAt
+        c.retries.connected(c.setUpAt)
         c.greeted = true // No greeting: the user can talk at once.
         c.pendingOpener = null
-        // Cache VAD rejection only after a retry without VAD actually succeeded on this model.
+        // Cache setup rejections only after a fallback retry actually succeeded on this model.
+        if (c.sentVadConfig) c.vadConfirmed = true
         if (c.vadFallbackTried && !c.sentVadConfig) vadRejectedModels.add(c.model)
+        if (c.blockingFallbackTried && !c.sentBlockingTools) blockingRejectedModels.add(c.model)
         if (c.connectedAt == 0L) c.connectedAt = now()
         refresh(c)
-        if (opener != null) c.transport?.sendClientText(opener, turnComplete = true)
+        syncLowLatency(c)
+        wake(c)
+        if (opener != null) c.transport?.sendClientText(opener, turnComplete = true) else resumeRequest(c)
+    }
+
+    /** Tells a new connection what the user still waits for; see [OpenRequest]. */
+    private fun resumeRequest(c: Call) {
+        val transport = c.transport ?: return
+        if (c.direct?.busy != true && c.request.note(now(), direct = c.direct != null) == null) return
+        c.scope.launch {
+            // A step that was under way when the connection broke belongs in the note.
+            withTimeoutOrNull(STEP_WAIT_MS) { while (c.direct?.busy == true) delay(TICK_MS) }
+            // A task already handed over goes on by itself, and its result is told when it comes.
+            if (c.transport !== transport || !c.connected || c.bridge?.busy == true) return@launch
+            val note = c.request.note(now(), direct = c.direct != null) ?: return@launch
+            // Already captured in the recovery note; drop duplicate stale pre-reconnect lateResults.
+            c.lateResults.clear()
+            // The user talks again: Gemini gets to know it, but answers them.
+            val spoken = c.speaking || c.talking || c.acting || c.lastHeardAt > c.setUpAt
+            if (transport.sendClientText(note, turnComplete = !spoken) && !spoken) awaitReply(c)
+        }
     }
 
     private fun onClosed(c: Call, event: LiveServerEvent.Closed) {
         Log.w(TAG, "Gemini Live closed (${event.code} ${event.reason})")
         val mode = c.mode
         val opener = c.pendingOpener
-        val announced = c.connected && c.replaceBy > 0
-        // Handle a stale resumption handle BEFORE blaming VAD tuning.
-        val staleHandle = !c.connected && c.everConnected && c.handle != null
+        val fatal = GeminiLiveClient.isFatal(event.code, event.reason)
+        val announced = c.connected && c.replaceBy > 0 && !fatal
+        // Handle a stale resumption handle BEFORE blaming VAD/blocking setup.
+        val staleHandle = !c.connected && c.everConnected && c.handle != null &&
+            !fatal && !GeminiLiveClient.isUnreachable(event.code, event.reason)
         if (mode != null && (announced || staleHandle)) {
             if (staleHandle) c.handle = null
             return reconnect(c, mode, opener)
         }
-        // If a Live model rejects explicit VAD setup with 1007 (not an API-key error), retry once without VAD
-        // and only blacklist the model if that fallback connection succeeds.
+        // If a Live model rejects explicit VAD or BLOCKING setup with 1007 (not a fatal/key error),
+        // retry once without each in turn and blacklist only what that fallback proved rejected.
         val looksLikeKeyError = event.reason.contains("api", ignoreCase = true) || event.reason.contains("key", ignoreCase = true)
-        if (mode != null && !c.connected && event.code == 1007 && c.sentVadConfig && !c.vadFallbackTried && !looksLikeKeyError) {
-            Log.i(TAG, "Model ${c.model} rejected setup with 1007 while VAD tuning was active; retrying once with server defaults")
-            c.vadFallbackTried = true
-            return reconnect(c, mode, opener)
+        if (mode != null && !c.connected && event.code == 1007 && !fatal && !looksLikeKeyError) {
+            val blamesBlocking = (event.reason.contains("blocking", ignoreCase = true) || event.reason.contains("behavior", ignoreCase = true)) &&
+                !event.reason.contains("activity", ignoreCase = true) && !event.reason.contains("vad", ignoreCase = true)
+            if (c.sentBlockingTools && !c.blockingFallbackTried && (c.vadConfirmed || blamesBlocking)) {
+                Log.i(TAG, "Model ${c.model} rejected setup with 1007 while BLOCKING tools were active; retrying without BLOCKING")
+                c.blockingFallbackTried = true
+                return reconnect(c, mode, opener)
+            }
+            if (c.sentVadConfig && !c.vadFallbackTried) {
+                Log.i(TAG, "Model ${c.model} rejected setup with 1007 while VAD tuning was active; retrying without VAD")
+                c.vadFallbackTried = true
+                return reconnect(c, mode, opener)
+            }
+            if (c.sentBlockingTools && !c.blockingFallbackTried) {
+                Log.i(TAG, "Model ${c.model} rejected setup with 1007 while BLOCKING tools were active; retrying without BLOCKING")
+                c.blockingFallbackTried = true
+                return reconnect(c, mode, opener)
+            }
+        }
+        if (mode != null && c.everConnected && GeminiLiveClient.isTemporary(event.code, event.reason)) {
+            val wait = c.retries.next(now())
+            if (wait != null) return retry(c, mode, opener, wait)
         }
         fail(c, event.explanation.ifBlank { event.reason }.ifBlank { "Gemini closed the connection (${event.code})." })
+    }
+
+    /** The connection broke under the call: the same session goes on over a new one in [wait] ms. */
+    private fun retry(c: Call, mode: LiveTaskMode, opener: String?, wait: Long) {
+        Log.i(TAG, "dialing again in $wait ms")
+        val attempt = c.attempt
+        val old = c.connection
+        c.endOfStream?.cancel()
+        c.endOfStream = null
+        c.transport?.close()
+        c.transport = null
+        c.connected = false
+        c.speaking = false
+        c.openCalls = 0
+        c.spokeSinceResult = false
+        c.audio?.flushPlayback()
+        endTurn(c)
+        // The session that is resumed may be from before the call that started the task.
+        c.bridge?.onSessionReplaced()
+        c.scope.launch {
+            delay(wait)
+            // A mode switch may have dialed meanwhile.
+            if (call === c && c.attempt == attempt) reconnect(c, mode, opener)
+        }
+        old?.cancel()
+    }
+
+    private fun onUsage(c: Call, usage: LiveServerEvent.Usage) {
+        val nowMs = now()
+        c.lastPromptTokens = usage.promptTokens
+        val minute = c.tokens.add(nowMs, usage.totalTokens)
+        val trim = if (c.isTightBudget(nowMs)) " (trimming screens)" else ""
+        val text = { "tokens: ${usage.promptTokens} read, ${usage.responseTokens} written; $minute in the last minute$trim" }
+        if (minute >= TOKENS_WARN) AppLog.w(LOG, text = text) else AppLog.d(LOG, text = text)
     }
 
     private fun endTurn(c: Call) {
         c.speechGeneration++
         c.replying = false
+        c.replyWait?.cancel()
+        c.replyWait = null
         c.dropTurn = false
         c.userLine = null
         c.assistantLine = null
         c.acting = false
+        c.spokeSinceResult = false
+        c.lowLatencyHoldUntil = 0L
         refresh(c)
+        syncLowLatency(c)
+        wake(c)
     }
 
     private fun onToolCalls(c: Call, calls: List<LiveToolCall>) {
@@ -539,15 +914,32 @@ class GeminiLiveController(
         val reuseInFlightScreen = calls.size == 1 && calls[0].name == "get_screen" && c.direct?.isObservingInFlight() == true
         if (!reuseInFlightScreen) c.direct?.cancelRefresh()
         c.acting = true
+        c.turnEndedWhileActing = false
+        syncLowLatency(c, forceActive = true)
+        c.assistantLine = null
+        c.openCalls += calls.size
+        c.spokeSinceResult = false
+        var allRepeated = calls.isNotEmpty()
         for (call in calls) {
             // One by one: whether a call repeats another depends on what became of that one.
-            if (c.bridge?.repeats(call) != true) addLine(
-                LiveTranscriptLine.Role.TOOL,
-                if (call.name == STEER_PHONE_TASK) "Updating the task: ${clip((call.args["instruction"] as? JsonPrimitive)?.content.orEmpty(), 200)}" else describe(call),
-            )
+            val repeated = c.bridge?.repeats(call) == true
+            if (!repeated) {
+                allRepeated = false
+                addLine(
+                    LiveTranscriptLine.Role.TOOL,
+                    if (call.name == STEER_PHONE_TASK) "Updating the task: ${clip((call.args["instruction"] as? JsonPrimitive)?.content.orEmpty(), 200)}" else describe(call),
+                )
+            }
             c.bridge?.handle(call)
         }
-        val direct = c.direct ?: return
+        val direct = c.direct
+        if (direct == null) {
+            c.openCalls = 0 // The bridge has answered.
+            if (allRepeated) c.acting = false // SILENT repeat responses produce no TurnComplete.
+            wake(c)
+            return
+        }
+        val expectedScreenVersion = direct.currentScreenVersion()
         c.scope.launch {
             var readScreen = false
             for (call in calls) {
@@ -558,19 +950,40 @@ class GeminiLiveController(
                     transport.sendToolResponse(LiveToolResponse(call.id, call.name, kotlinx.serialization.json.buildJsonObject {
                         put("error", JsonPrimitive("Nothing done. Choose again after reviewing the latest screen."))
                     }))
+                    c.answeredCall(transport)
                     continue
                 }
-                val outcome = direct.execute(call) ?: continue
+                val outcome = direct.execute(call, expectedScreenVersion)
+                if (outcome == null) {
+                    c.answeredCall(transport)
+                    continue
+                }
+                // Before the check below: a step whose result nobody takes any more was still done.
+                stepNote(call, outcome)?.let { c.request.did(it, now()) }
                 readScreen = readScreen || outcome.changesScreen
                 // A session replaced meanwhile does not know this call; its model looks at the screen again.
                 if (c.transport !== transport) return@launch
+                c.answeredCall(transport)
                 // The picture first: the response is what makes the model go on.
                 if (!transport.sendDirectResult(call, outcome)) {
                     direct.invalidateScreen()
                 } else if (outcome.changesScreen) {
-                    direct.watchScreen(idle = { c.mayUpdate(transport) }) { sendScreenUpdate(transport, it) }
+                    direct.watchScreen(idle = { c.mayUpdate(transport) }, acting = { c.acting }) { sendScreenUpdate(transport, it) }
                 }
+                wake(c)
             }
+        }
+    }
+
+    private fun Call.answeredCall(over: LiveTransport) {
+        if (transport !== over) return
+        openCalls = (openCalls - 1).coerceAtLeast(0)
+        spokeSinceResult = false
+        assistantLine = null
+        if (openCalls == 0 && turnEndedWhileActing) {
+            turnEndedWhileActing = false
+            request.done()
+            direct?.handBack()
         }
     }
 
@@ -579,8 +992,7 @@ class GeminiLiveController(
     /** Adds the new screen to what Gemini knows; it does not answer that. */
     private fun sendScreenUpdate(transport: LiveTransport, update: DirectToolOutcome): Boolean {
         if (update.screenshotJpeg != null && !transport.sendImageJpeg(update.screenshotJpeg)) return false
-        transport.sendClientText("[screen update] ${update.responseJson}", turnComplete = false)
-        return true
+        return transport.sendClientText("[screen update] ${update.responseJson}", turnComplete = false)
     }
 
     /** The user starts to talk, and may have used the phone since Gemini last saw it. */
@@ -605,10 +1017,11 @@ class GeminiLiveController(
         if (c.direct == null || c.speaking || c.reminders >= MAX_REMINDERS || !announcesStep(answer)) return false
         c.reminders++
         Log.w(TAG, "Gemini said \"$answer\" but called nothing; reminding it (${c.reminders})")
-        transport.sendClientText(
+        val sent = transport.sendClientText(
             "[app] You said \"$answer\" but called no tool, so nothing happened on the phone after the last tool result. If the " +
                 "request is not finished, make the next tool call now. If it is, say what was done.",
         )
+        if (!sent) return false
         awaitReply(c)
         return true
     }
@@ -616,49 +1029,127 @@ class GeminiLiveController(
     // ---- while the call runs ------------------------------------------------------------------------
 
     private fun onMic(c: Call, pcm: ByteArray, level: Float) {
-        val open = c.greeted && !_state.value.muted
-        if (open) c.transport?.takeIf { it.isOpen }?.sendAudioPcm16(pcm)
-        val shown = if (open && !_state.value.muted) level else 0f
-        if (call === c && kotlin.math.abs(_state.value.micLevel - shown) >= MIC_LEVEL_EPSILON) {
-            _state.update { if (call === c) it.copy(micLevel = shown) else it }
+        if (!c.greeted) return
+        val muted = _state.value.muted
+        c.transport?.takeIf { it.isOpen }?.let {
+            // Once muted, nothing of the room goes out, only the silence that ends the last sentence.
+            val out = when {
+                !muted -> pcm
+                pcm.size == ZERO_SILENCE.size -> ZERO_SILENCE
+                else -> ByteArray(pcm.size)
+            }
+            it.sendAudioPcm16(out)
+            c.lastAudioAt = now()
         }
+        val shown = if (muted) 0f else level
+        if (call === c && kotlin.math.abs(_micLevel.value - shown) >= MIC_LEVEL_EPSILON) _micLevel.value = shown
+    }
+
+    private fun wake(c: Call) {
+        c.wakeups.trySend(Unit)
+    }
+
+    private fun syncLowLatency(c: Call, forceActive: Boolean = false) {
+        val want = forceActive || !_state.value.muted || c.working || now() < c.lowLatencyHoldUntil
+        if (want == c.lowLatencyWifi) return
+        c.lowLatencyWifi = want
+        foregroundHost.setLowLatency(want)
     }
 
     private suspend fun tick(c: Call) {
         while (c.scope.isActive) {
             c.bridge?.tick()
             c.direct?.releaseIfIdle()
-            if (c.idle) c.lateResults.removeFirstOrNull()?.let { tellLateResult(c, it) }
+            if (c.idle) {
+                val late = c.lateResults.firstOrNull()
+                if (late != null && tellLateResult(c, late)) c.lateResults.removeFirst()
+            }
             val mode = c.mode
             if (mode != null && c.connected && c.replaceBy > 0) {
                 val quiet = c.idle && c.direct?.busy != true
                 if (quiet || now() >= c.replaceBy) reconnect(c, mode, null)
             }
+            keepAlive(c)
             refresh(c)
-            delay(TICK_MS)
+            syncLowLatency(c)
+            val waitMs = nextTickWaitMs(c)
+            if (waitMs != null) {
+                withTimeoutOrNull(waitMs) { c.wakeups.receive() }
+            } else {
+                c.wakeups.receive()
+            }
         }
     }
 
-    private fun tellLateResult(c: Call, outcome: DirectToolOutcome) {
-        val transport = c.transport ?: return
+    /** Computes the exact next deadline for [tick] so idle calls sleep until keepAlive instead of waking at 5 Hz. */
+    private fun nextTickWaitMs(c: Call): Long? {
+        val t = now()
+        var minWait = Long.MAX_VALUE
+        fun consider(ms: Long) {
+            val d = ms.coerceAtLeast(1L)
+            if (d < minWait) minWait = d
+        }
+        if (c.connected) consider(KEEP_ALIVE_MS - (t - c.lastAudioAt))
+        if (c.lowLatencyHoldUntil > t) consider(c.lowLatencyHoldUntil - t)
+        val remPlay = c.audio?.remainingPlaybackMs ?: 0L
+        if (remPlay > 0L) consider(remPlay)
+        c.direct?.idleReleaseRemainingMs(t)?.let { consider(it) }
+        val hasGoAway = c.connected && c.replaceBy > 0
+        if (hasGoAway) consider(c.replaceBy - t)
+        if (c.lateResults.isNotEmpty() || hasGoAway) {
+            if (c.connected && c.greeted && !c.talking) {
+                val speechTail = SPEECH_TAIL_MS + 1L - (t - c.lastHeardAt)
+                if (speechTail > 0L) consider(speechTail) else consider(TICK_MS)
+            }
+        }
+        val bridge = c.bridge
+        if (bridge != null && bridge.busy) {
+            val flushDelay = bridge.nextFlushDelayMs()
+            if (flushDelay != null) {
+                val speechTail = SPEECH_TAIL_MS + 1L - (t - c.lastHeardAt)
+                consider(maxOf(flushDelay, speechTail.coerceAtLeast(0L)))
+            }
+            consider(if (bridge.isPushObserved) DELEGATE_SAFETY_TICK_MS else TICK_MS)
+        }
+        return if (minWait == Long.MAX_VALUE) null else minWait
+    }
+
+    /** Gemini ends a session it hears nothing from for two minutes, as on a muted call: a moment of silence will do. */
+    private fun keepAlive(c: Call) {
+        if (!c.connected || now() - c.lastAudioAt < KEEP_ALIVE_MS) return
+        val transport = c.transport?.takeIf { it.isOpen } ?: return
+        c.lastAudioAt = now()
+        transport.sendAudioPcm16(ZERO_SILENCE)
+        if (_state.value.muted) transport.sendAudioStreamEnd()
+    }
+
+    private fun tellLateResult(c: Call, outcome: DirectToolOutcome): Boolean {
+        val transport = c.transport ?: return false
         val result = if (outcome.screenshotJpeg != null && !transport.sendImageJpeg(outcome.screenshotJpeg)) {
             c.direct?.invalidateScreen()
             IMAGE_FAILED
         } else outcome.responseJson
-        transport.sendClientText("[action result] $result")
-        awaitReply(c)
+        val sent = transport.sendClientText("[action result] $result")
+        if (sent) awaitReply(c)
+        return sent
     }
 
     /** Gemini was told something it answers: it counts as replying already, so that nothing else is told into the gap. */
     private fun awaitReply(c: Call) {
         c.replying = true
-        c.scope.launch {
+        c.replyWait?.cancel()
+        c.replyWait = c.scope.launch {
             delay(REPLY_WAIT_MS)
-            if (c.audio?.isSpeaking != true && c.assistantLine == null) c.replying = false
+            if (c.audio?.isSpeaking != true && c.assistantLine == null) {
+                c.replying = false
+                refresh(c)
+                syncLowLatency(c)
+                wake(c)
+            }
         }
     }
 
-    /** Re-derives what the screen shows from the call's state. */
+    /** Re-derives what the screen shows from the call's state (no 1 Hz timer churn). */
     private fun refresh(c: Call) {
         if (call !== c) return
         val status = when {
@@ -666,13 +1157,14 @@ class GeminiLiveController(
             c.talking -> LiveStatus.SPEAKING
             else -> LiveStatus.LISTENING
         }
-        val before = _state.value.status
+        val cur = _state.value
+        if (cur.status == status && cur.connected == c.connected && cur.connectedAtMs == c.connectedAt) return
+        val before = cur.status
         _state.update {
             it.copy(
                 status = status,
                 connected = c.connected,
-                speakerLevel = c.audio?.speakerLevel ?: 0f,
-                elapsedSeconds = if (c.connectedAt == 0L) 0 else ((now() - c.connectedAt) / 1000).toInt(),
+                connectedAtMs = c.connectedAt,
             )
         }
         if (status != before) {
@@ -712,6 +1204,12 @@ class GeminiLiveController(
         _state.update { it.copy(status = LiveStatus.ERROR, error = message) }
     }
 
+    /** Stops any active call and cancels the controller's background collectors (for JVM tests). */
+    internal fun shutdown() {
+        call?.let { hangUp(it) }
+        scope.cancel()
+    }
+
     /** Ends the call and frees everything it held; the transcript stays on screen until the next one. */
     private fun hangUp(c: Call) {
         if (call !== c) return
@@ -725,8 +1223,9 @@ class GeminiLiveController(
         quietly("the call service") { foregroundHost.stop() }
         c.job.cancel()
         _state.update {
-            it.copy(activity = null, pendingApproval = null, micLevel = 0f, speakerLevel = 0f, connected = false, elapsedSeconds = 0)
+            it.copy(activity = null, pendingApproval = null, connected = false, elapsedSeconds = 0, connectedAtMs = 0L)
         }
+        _micLevel.value = 0f
     }
 
     private inline fun quietly(what: String, block: () -> Unit) {
@@ -751,10 +1250,17 @@ class GeminiLiveController(
 
     /** Adds [piece] to the line [id], or starts one; returns its id. Pieces come with their own spaces. */
     private fun grow(id: String?, role: LiveTranscriptLine.Role, piece: String): String? {
-        if (id == null || _state.value.transcript.none { it.id == id }) {
-            return if (piece.isBlank()) null else addLine(role, piece.trimStart())
+        if (id == null) return if (piece.isBlank()) null else addLine(role, piece.trimStart())
+        val current = _state.value.transcript
+        val exists = current.lastOrNull()?.id == id || current.indexOfLast { it.id == id } >= 0
+        if (!exists) return if (piece.isBlank()) null else addLine(role, piece.trimStart())
+        _state.update { s ->
+            val list = s.transcript
+            val at = if (list.lastOrNull()?.id == id) list.lastIndex else list.indexOfLast { it.id == id }
+            if (at < 0) s else s.copy(
+                transcript = list.toMutableList().apply { this[at] = this[at].copy(text = this[at].text + piece) },
+            )
         }
-        _state.update { s -> s.copy(transcript = s.transcript.map { if (it.id == id) it.copy(text = it.text + piece) else it }) }
         return id
     }
 
@@ -766,10 +1272,10 @@ class GeminiLiveController(
         return liveContext(fresh)
     }
 
-    /** The chat so far and, after a reconnect, what was said in this call. */
+    /** The chat so far and, after a reconnect, what was said in this call (deduplicated and capped for 65K TPM). */
     private suspend fun history(c: Call): String {
         val chat = try {
-            c.conversationId?.let { id -> withContext(Dispatchers.IO) { chats.messages(id).first() } }.orEmpty()
+            c.conversationId?.let { id -> withContext(ioDispatcher) { env.chatMessages(id) } }.orEmpty()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -784,38 +1290,85 @@ class GeminiLiveController(
                 LiveTranscriptLine.Role.TOOL, LiveTranscriptLine.Role.SYSTEM -> null
             }
         }
-        return (written + spoken).filter { it.second.isNotBlank() }.joinToString("\n") { (who, text) -> "$who: ${clip(text, HISTORY_CHARS)}" }
+        val formatted = ArrayList<String>(MAX_HISTORY)
+        var prevClipped: String? = null
+        for ((who, raw) in (written + spoken)) {
+            if (raw.isBlank()) continue
+            val clipped = clip(raw, HISTORY_CHARS)
+            if (clipped == prevClipped) continue
+            prevClipped = clipped
+            formatted += "$who: $clipped"
+        }
+        val recent = formatted.takeLast(MAX_HISTORY)
+        if (recent.isEmpty()) return ""
+        val kept = ArrayDeque<String>(recent.size)
+        var total = 0
+        for (i in recent.lastIndex downTo 0) {
+            val line = recent[i]
+            val add = line.length + if (kept.isEmpty()) 0 else 1
+            if (total + add > MAX_HISTORY_TOTAL_CHARS) {
+                if (kept.isEmpty()) kept.addFirst(line.take(MAX_HISTORY_TOTAL_CHARS))
+                break
+            }
+            kept.addFirst(line)
+            total += add
+        }
+        return kept.joinToString("\n")
     }
 
-    private companion object {
+    internal companion object {
         const val TAG = "GeminiLive"
         const val LOG = "live"
         const val TICK_MS = 50L
+        /** Safety fallback poll for overlay dock approvals while a push-backed delegate run is active. */
+        const val DELEGATE_SAFETY_TICK_MS = 400L
+
+        /** While the call only listens: for the clock on screen, and a result that just came in. */
+        const val IDLE_TICK_MS = 200L
         const val CONNECT_TIMEOUT_MS = 20_000L
+        const val RECONNECT_TIMEOUT_MS = 8_000L
+
+        /** How long a step under way is waited for before a new connection is told what was done. */
+        const val STEP_WAIT_MS = 10_000L
+
+        /** A little over the silence tail the audio engine sends when muted (600 ms > 480 ms VAD silence). */
+        const val MUTE_TAIL_MS = 700L
+
+        /** Well within the 120 s after which Gemini closes a silent session. */
+        const val KEEP_ALIVE_MS = 45_000L
+        const val SILENCE_BYTES = 1_280
+        private val ZERO_SILENCE = ByteArray(SILENCE_BYTES)
+
+        /** Of the free tier's 65K a minute: trim proactively before the next turn exceeds 45K or once minute hits 30K. */
+        const val TOKENS_TRIM = 30_000
+        const val TOKENS_PREDICTIVE_TRIM = 45_000
+        const val TOKENS_WARN = 50_000
         const val MIC_LEVEL_EPSILON = 0.015f
 
         /** The user counts as still talking this long after the last piece of their transcript. */
         const val SPEECH_TAIL_MS = 250L
 
-        /** How long Gemini gets to start its answer to a late result before something else is told. */
-        const val REPLY_WAIT_MS = 1_500L
+        /** How long Gemini gets to start its answer to a late result or prompt before another note/GoAway interrupts. */
+        const val REPLY_WAIT_MS = 4_000L
 
         /** More than this and Gemini is not going to take the step; the user had better hear nothing more of it. */
         const val MAX_REMINDERS = 2
         const val DEFAULT_GO_AWAY_SECONDS = 5.0
         const val GO_AWAY_MARGIN_MS = 2_000L
         const val MAX_LINES = 200
-        const val MAX_HISTORY = 20
-        const val HISTORY_CHARS = 400
-        const val LIVE_HOST = "generativelanguage.googleapis.com"
+        const val MAX_HISTORY = 8
+        const val HISTORY_CHARS = 300
+        const val MAX_HISTORY_TOTAL_CHARS = 2_000
         /** Shorter server-side silence boundary (~480 ms) so Gemini begins tool calls sooner without cutting off pauses. */
         const val LIVE_VAD_SILENCE_MS = 480
-        /** Sliding-window compression keeps TTFT fast while retaining ~13-15 steps and the active user request. */
-        const val LIVE_COMPRESS_TRIGGER_TOKENS = "40000"
-        const val LIVE_COMPRESS_TARGET_TOKENS = "20000"
-        private val vadRejectedModels = Collections.synchronizedSet(HashSet<String>())
+        /** Sliding-window compression keeps 4-6 turns/min safely under the 65K TPM ceiling and lowers TTFT. */
+        const val LIVE_COMPRESS_TRIGGER_TOKENS = "22000"
+        const val LIVE_COMPRESS_TARGET_TOKENS = "10000"
+        private val sharedVadRejectedModels = Collections.synchronizedSet(HashSet<String>())
+        private val sharedBlockingRejectedModels = Collections.synchronizedSet(HashSet<String>())
 
-        fun now(): Long = System.currentTimeMillis()
+        @OptIn(ExperimentalCoroutinesApi::class)
+        private fun defaultDispatcher(): CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1)
     }
 }
 
@@ -826,6 +1379,5 @@ private val IMAGE_FAILED = kotlinx.serialization.json.buildJsonObject {
 /** Only release the matching tree to Gemini after the WebSocket has accepted the picture. */
 internal fun LiveTransport.sendDirectResult(call: LiveToolCall, outcome: DirectToolOutcome): Boolean {
     val sent = outcome.screenshotJpeg == null || sendImageJpeg(outcome.screenshotJpeg)
-    sendToolResponse(LiveToolResponse(call.id, call.name, if (sent) outcome.responseJson else IMAGE_FAILED))
-    return sent
+    return sendToolResponse(LiveToolResponse(call.id, call.name, if (sent) outcome.responseJson else IMAGE_FAILED)) && sent
 }

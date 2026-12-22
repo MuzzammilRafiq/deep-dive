@@ -6,7 +6,7 @@ package com.phoneuse.chat
  * [create] (as v3 does), so a new and an upgraded database end up with the same schema.
  */
 object ChatDbSchema {
-    const val VERSION = 10
+    const val VERSION = 12
 
     /** Version 2 as created: conversations and messages, with cards_json. */
     private val v2: List<String> = listOf(
@@ -114,6 +114,17 @@ object ChatDbSchema {
         "DROP TABLE IF EXISTS understand_calls",
     )
 
+    /** v11: covering/lookup indexes for conversation ordering, interrupted-run lookup, attachment sweep and memory dedup. */
+    private val v11: List<String> = listOf(
+        "CREATE INDEX idx_conversations_updated ON conversations(updated_at DESC, id DESC)",
+        "CREATE INDEX idx_messages_conv_id ON messages(conversation_id, id)",
+        "CREATE INDEX idx_messages_attachments ON messages(attachments_json) WHERE attachments_json IS NOT NULL",
+        "CREATE INDEX idx_memories_text_lower ON memories(lower(text))",
+    )
+
+    /** v12: drop idx_messages_conversation, a redundant left-prefix duplicate of v11's idx_messages_conv_id. */
+    private val v12: List<String> = listOf("DROP INDEX IF EXISTS idx_messages_conversation")
+
     /** On upgrade only: notifications from the last 48 hours wait for analysis, older ones are skipped. */
     private val v8Seed: List<String> = listOf(
         "INSERT INTO notification_facts (key, posted_at, status, ready_at) SELECT key, posted_at, " +
@@ -121,8 +132,8 @@ object ChatDbSchema {
             "FROM notifications",
     )
 
-    /** The current schema, for a fresh install: the same statements an upgrade runs, so both end up equal. */
-    val create: List<String> = v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10
+    /** The current schema, for a fresh install: omits retired v8/v10 tables and duplicate v2 index while ending equal to a migrated DB. */
+    val create: List<String> = v2.filterNot { "idx_messages_conversation" in it } + v3 + v4 + v5 + v6 + v7 + v9 + v11
 
     /**
      * After deleting everything (Settings "모든 데이터 지우기"): merges the full-text segments so deleted text
@@ -146,6 +157,8 @@ object ChatDbSchema {
         8 to v8 + v8Seed,
         9 to v9,
         10 to v10,
+        11 to v11,
+        12 to v12,
     )
 
     /** The statements that take a database from [from] to [to], in order. */

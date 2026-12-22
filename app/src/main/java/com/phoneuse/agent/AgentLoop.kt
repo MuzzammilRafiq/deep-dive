@@ -16,6 +16,8 @@ import com.phoneuse.model.ModelTurn
 import com.phoneuse.model.WebSearchCall
 import com.phoneuse.screen.CompressedScreen
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
@@ -35,7 +37,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URI
 import java.net.URISyntaxException
 import java.util.Base64
+import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 sealed interface AgentEvent {
     data object Thinking : AgentEvent
@@ -154,6 +159,8 @@ class AgentLoop(
      * run that finishes well hands its own route to the runner with [AgentEvent.DeviceTaskDone].
      */
     private val routes: com.phoneuse.memory.AppRouteStore? = null,
+    /** Preloaded matching routes for this request (loaded in parallel with run setup); null falls back to querying [routes]. */
+    private val preloadedRoutes: List<com.phoneuse.memory.AppRoute>? = null,
 ) {
     private val helper = helperModel?.let { Helper(it, executor) }
 
@@ -254,7 +261,7 @@ class AgentLoop(
         note?.takeIf { it.isNotBlank() }?.let { input += InputItem.DeveloperText(it) }
         // Routes that match the request, listed once before it.
         routes?.let { r ->
-            val offered = runCatching { r.topRoutes(message, ROUTES_OFFERED) }.getOrDefault(emptyList())
+            val offered = preloadedRoutes ?: runCatching { r.topRoutes(message, ROUTES_OFFERED) }.getOrDefault(emptyList())
             // Its labels come from apps' screens: the user role, like app tips, never the developer's.
             com.phoneuse.memory.AppRoutes.note(offered)?.let { input += InputItem.UserText(it) }
         }
@@ -348,17 +355,16 @@ class AgentLoop(
         fun trimToBudget() {
             if (inputSize(input) <= inputBudgetChars) return
             var keep = KEEP_STEPS
-            while (keep >= MIN_KEEP_STEPS) {
+            while (true) {
                 compact(keep)
-                if (inputSize(input) <= inputBudgetChars * TRIM_TARGET) return
-                keep /= 2
+                if (inputSize(input) <= inputBudgetChars * TRIM_TARGET || keep <= MIN_KEEP_STEPS) return
+                keep = maxOf(MIN_KEEP_STEPS, keep / 2)
             }
         }
 
         var step = 0
         // The screen of the last step may still change (see Speculation); the next model call watches it.
         var watch: ScreenWatch? = null
-        var overflowRetried = false
         while (true) {
             addSteering(input)
             if (step >= maxSteps) throw Fail(tr("Step limit exceeded", "단계 한도 초과"))
@@ -369,6 +375,7 @@ class AgentLoop(
 
             val started = System.nanoTime()
             var restarts = 0
+            var overflowRetried = false
             var turn: ModelTurn
             val acceptedInputChars: Int
             while (true) {
@@ -452,106 +459,154 @@ class AgentLoop(
                 input += InputItem.AssistantText(turn.text)
             }
             var ended = false
-            for (call in turn.calls) {
-                // Parallel calls exist so a plan update or data lookups can ride along with the action; any other
-                // screen action after the first is sent back unrun, since it was chosen on a screen that is gone.
-                // After a finish that the user's new instruction overrode, the rest of the turn is not run either.
-                if (ended || runs.none { it === call }) {
-                    input += call
-                    logNotRun(call, if (ended) AFTER_FINISH else ONE_ACTION)
-                    addOutput(InputItem.FunctionOutput(call.callId, if (ended) AFTER_FINISH else ONE_ACTION), null)
-                    continue
-                }
-                if (!deviceUsed && (call.name in ToolExecutor.DEVICE_TOOLS || call.name == "delegate")) {
-                    // Before the helper's first look as well: the touch blocker and the service check come first.
-                    emit(AgentEvent.DeviceUse)
-                    deviceUsed = true
-                }
-                if (call.name in WORK_TOOLS) worked = true
-                // finish is reported once, by the Finished event below; a card shows itself.
-                val description = describe(call, current)
-                val tipDescription = if (Lang.korean) description else describe(call, current, korean = true)
-                // The same step on the same screen that already went round twice is not run a third time.
-                // A link's row shows its label and host, which different links share and one link can vary. The
-                // loop check and the journal name the link itself.
-                val journalAction = if (call.name == "open_uri") describe(call, current, chatLabel = false) else description
-                if (call.name in LOOP_GUARDED) {
-                    journal.loopRefusal(journalAction, current)?.let { refusal ->
-                        recorder.loopSeen()
-                        logNotRun(call, refusal)
-                        input += call
-                        addOutput(InputItem.FunctionOutput(call.callId, refusal), null)
-                        continue
-                    }
-                }
-                // A refused call did nothing, so it gets no row.
-                val actionId = if (call.name !in QUIET_TOOLS) progress.start(description) else null
-
-                val screenBefore = current
-                val before = current?.packageName
-                toolNames += call.name
-                if (call.name == "delegate" && helper != null) {
-                    input += call
-                    if (!helper.available) {
-                        addOutput(InputItem.FunctionOutput(call.callId, HELPER_DOWN), null)
-                        continue
-                    }
-                    val r = runHelper(helper, call, step, progress, observations)
-                    recorder.step(call, screenBefore, Helper.output(r))
-                    addOutput(InputItem.FunctionOutput(call.callId, annotate(Helper.output(r), step, description, r.screen)), r.screen)
-                    r.screenshot?.let { addImage(input, it) }
-                    r.screen?.let { current = it }
-                    continue
-                }
-                val onFact: suspend (ActionFact) -> Unit = { progress.recordFact(actionId, it) }
-                val result = if (call.name == RouteReplay.TOOL && routes != null) {
-                    withActionFacts(onFact) { record -> RouteReplay.run(call, current, routes, executor, recorder, record) }
-                } else {
-                    executor.execute(call, current, onFact = onFact)
-                        .also { recorder.step(call, screenBefore, it.output) }
-                }
-                progress.complete(actionId, call.name, result, observations)
-                result.plan?.let { emit(AgentEvent.PlanUpdated(it)) }
-                // Debug builds only: arguments and outputs carry typed text, messages and screen contents.
-                if (BuildConfig.DEBUG) {
-                    TRACE.info("step=$step call=${call.name} args=${call.argumentsJson.take(300)} -> ${result.output.take(1500).replace('\n', '|')}")
-                }
-                // The user wrote while the run was finishing: it goes on with the new instruction instead.
-                val overridden = result.finishedSummary != null && !steering.closeIfEmpty()
-                val output = if (overridden) NOT_FINISHED else result.output
-                input += call
-                val from = screenBefore.takeIf { call.name in LOOP_GUARDED }
-                addOutput(InputItem.FunctionOutput(call.callId, annotate(output, step, journalAction, result.screen, from)), result.screen)
-                result.screenshot?.let { addImage(input, it) }
-                result.screen?.let { current = it }
-                result.remembered?.let { emit(AgentEvent.Remembered(it)) }
-                result.forgotten?.let { emit(AgentEvent.Forgot(it)) }
-                if (appTips != null && call.name in TIP_ACTIONS &&
-                    !result.output.startsWith("ERROR") && !result.output.startsWith("CANCELLED")
-                ) {
-                    // Opening an app counts for the app it opened; other actions for the app they acted in.
-                    val pkg = if (call.name == "open_app" || call.name == "open_uri") current?.packageName else before
-                    val stepText = tipStep(call, screenBefore, tipDescription)
-                    if (pkg != null && pkg !in NO_TIP_PACKAGES && stepText != null) actions.getOrPut(pkg) { ArrayList() } += stepText
-                }
-                addTips(input, result.screen, tipped)
-                if (appTips != null && result.finishedSummary != null && result.finishedOk && !overridden) {
-                    // The app with the most actions; the later one on a tie.
-                    actions.entries.toList().asReversed().maxWithOrNull(compareBy { it.value.size })
-                        ?.let { (pkg, list) ->
-                            emit(AgentEvent.DeviceTaskDone(pkg, list.toList(), result.finishedSummary, route = recorder.route().takeIf { routes != null }))
+            var finishedTurn = false
+            var blockParallelFinish = false
+            // Fan out independent read-only data tool calls concurrently when a turn asks for several lookups at once.
+            val parallelReads = runs.filter { it.name in PARALLEL_READ_TOOLS }
+            val prefetched: IdentityHashMap<InputItem.FunctionCall, Pair<Int?, Deferred<ToolResult>>>? =
+                if (parallelReads.size >= 2) {
+                    IdentityHashMap<InputItem.FunctionCall, Pair<Int?, Deferred<ToolResult>>>(parallelReads.size)
+                } else null
+            coroutineScope {
+                if (prefetched != null) {
+                    for (readCall in parallelReads) {
+                        val desc = describe(readCall, current)
+                        val id = if (readCall.name !in QUIET_TOOLS) progress.start(desc) else null
+                        val deferred = async {
+                            executor.execute(readCall, current, onFact = { progress.recordFact(id, it) })
                         }
+                        prefetched[readCall] = id to deferred
+                    }
                 }
-                if (result.finishedSummary != null) {
-                    if (overridden) {
-                        ended = true
+                for (call in turn.calls) {
+                    // Parallel calls exist so a plan update or data lookups can ride along with the action; any other
+                    // screen action after the first is sent back unrun, since it was chosen on a screen that is gone.
+                    // After a finish that the user's new instruction overrode, the rest of the turn is not run either.
+                    if (ended || runs.none { it === call }) {
+                        input += call
+                        logNotRun(call, if (ended) AFTER_FINISH else ONE_ACTION)
+                        addOutput(InputItem.FunctionOutput(call.callId, if (ended) AFTER_FINISH else ONE_ACTION), null)
                         continue
                     }
-                    reportTimings()
-                    emit(AgentEvent.Finished(result.finishedSummary))
-                    return
+                    // Never execute finish blindly in the same turn as a failed or unverified mutating tool call.
+                    if (call.name == "finish" && blockParallelFinish) {
+                        input += call
+                        logNotRun(call, REVIEW_BEFORE_FINISH)
+                        addOutput(InputItem.FunctionOutput(call.callId, REVIEW_BEFORE_FINISH), null)
+                        continue
+                    }
+                    if (!deviceUsed && (call.name in ToolExecutor.DEVICE_TOOLS || call.name == "delegate")) {
+                        // Before the helper's first look as well: the touch blocker and the service check come first.
+                        emit(AgentEvent.DeviceUse)
+                        deviceUsed = true
+                    }
+                    if (call.name in WORK_TOOLS) worked = true
+                    // finish is reported once, by the Finished event below; a card shows itself.
+                    val description = describe(call, current)
+                    val tipDescription = if (Lang.korean) description else describe(call, current, korean = true)
+                    // The same step on the same screen that already went round twice is not run a third time.
+                    // Disambiguate unlabeled or duplicate-label indices in journalAction so distinct buttons never collide.
+                    val journalAction = when {
+                        call.name == "open_uri" -> describe(call, current, chatLabel = false)
+                        call.name in LOOP_GUARDED -> journalActionFor(call, current, description)
+                        else -> description
+                    }
+                    if (call.name in LOOP_GUARDED) {
+                        journal.loopRefusal(journalAction, current)?.let { refusal ->
+                            recorder.loopSeen()
+                            logNotRun(call, refusal)
+                            input += call
+                            addOutput(InputItem.FunctionOutput(call.callId, refusal), null)
+                            continue
+                        }
+                    }
+                    val pre = prefetched?.get(call)
+                    // A refused call did nothing, so it gets no row.
+                    val actionId = if (pre != null) pre.first else if (call.name !in QUIET_TOOLS) progress.start(description) else null
+
+                    val screenBefore = current
+                    val before = current?.packageName
+                    toolNames += call.name
+                    if (call.name == "delegate" && helper != null) {
+                        input += call
+                        if (!helper.available) {
+                            addOutput(InputItem.FunctionOutput(call.callId, HELPER_DOWN), null)
+                            continue
+                        }
+                        val r = runHelper(helper, call, step, progress, observations, current)
+                        recorder.step(call, screenBefore, Helper.output(r))
+                        addOutput(InputItem.FunctionOutput(call.callId, annotate(Helper.output(r), step, description, r.screen)), r.screen)
+                        r.screenshot?.let { addImage(input, it) }
+                        r.screen?.let { current = it }
+                        continue
+                    }
+                    val onFact: suspend (ActionFact) -> Unit = { progress.recordFact(actionId, it) }
+                    val result = when {
+                        pre != null -> pre.second.await().also { recorder.step(call, screenBefore, it.output) }
+                        call.name == RouteReplay.TOOL && routes != null ->
+                            withActionFacts(onFact) { record -> RouteReplay.run(call, current, routes, executor, recorder, record) }
+                        else ->
+                            executor.execute(call, current, onFact = onFact)
+                                .also { recorder.step(call, screenBefore, it.output) }
+                    }
+                    if (call.name != "finish" && call.name != "update_plan" && call.name !in QUIET_TOOLS) {
+                        val failedOrBlocked = result.output.startsWith("ERROR") || result.output.startsWith("CANCELLED") ||
+                            result.output.startsWith("DECLINED") || result.output.startsWith("STOPPED") ||
+                            result.fact == ActionFact.Failed || result.fact == ActionFact.Permission ||
+                            result.fact == ActionFact.Declined
+                        if (failedOrBlocked || call.name in MUTATING_NON_SINGLE_TOOLS) {
+                            blockParallelFinish = true
+                        }
+                    }
+                    progress.complete(actionId, call.name, result, observations)
+                    result.plan?.let { emit(AgentEvent.PlanUpdated(it)) }
+                    // Debug builds only: arguments and outputs carry typed text, messages and screen contents.
+                    if (BuildConfig.DEBUG) {
+                        TRACE.info("step=$step call=${call.name} args=${call.argumentsJson.take(300)} -> ${result.output.take(1500).replace('\n', '|')}")
+                    }
+                    // The user wrote while the run was finishing: it goes on with the new instruction instead.
+                    val overridden = result.finishedSummary != null && !steering.closeIfEmpty()
+                    val output = if (overridden) NOT_FINISHED else result.output
+                    input += call
+                    val from = screenBefore.takeIf { call.name in LOOP_GUARDED }
+                    addOutput(InputItem.FunctionOutput(call.callId, annotate(output, step, journalAction, result.screen, from)), result.screen)
+                    result.screenshot?.let { addImage(input, it) }
+                    result.screen?.let { current = it }
+                    result.remembered?.let { emit(AgentEvent.Remembered(it)) }
+                    result.forgotten?.let { emit(AgentEvent.Forgot(it)) }
+                    if (appTips != null && call.name in TIP_ACTIONS &&
+                        !result.output.startsWith("ERROR") && !result.output.startsWith("CANCELLED")
+                    ) {
+                        // Opening an app (or a batch that opened an app) counts for the app it opened; others for before.
+                        val pkg = when {
+                            call.name == "open_app" || call.name == "open_uri" -> current?.packageName
+                            call.name == "batch" && (before == null || "\"open_app\"" in call.argumentsJson) -> current?.packageName ?: before
+                            else -> before
+                        }
+                        val stepText = tipStep(call, screenBefore, tipDescription)
+                        if (pkg != null && pkg !in NO_TIP_PACKAGES && stepText != null) actions.getOrPut(pkg) { ArrayList() } += stepText
+                    }
+                    addTips(input, result.screen, tipped)
+                    if (appTips != null && result.finishedSummary != null && result.finishedOk && !overridden) {
+                        // The app with the most actions; the later one on a tie.
+                        actions.entries.toList().asReversed().maxWithOrNull(compareBy { it.value.size })
+                            ?.let { (pkg, list) ->
+                                emit(AgentEvent.DeviceTaskDone(pkg, list.toList(), result.finishedSummary, route = recorder.route().takeIf { routes != null }))
+                            }
+                    }
+                    if (result.finishedSummary != null) {
+                        if (overridden) {
+                            ended = true
+                            continue
+                        }
+                        reportTimings()
+                        emit(AgentEvent.Finished(result.finishedSummary))
+                        finishedTurn = true
+                        break
+                    }
                 }
             }
+            if (finishedTurn) return
             watch = executor.takeWatch()
             reportTimings()
         }
@@ -579,6 +634,7 @@ class AgentLoop(
     /** Runs [call] (a delegate) on [helper], showing each helper action as a progress line. */
     private suspend fun FlowCollector<AgentEvent>.runHelper(
         helper: Helper, call: InputItem.FunctionCall, step: Int, progress: StepProgress, observations: StepObservations,
+        current: CompressedScreen?,
     ): Helper.Result {
         val args = try {
             Json.parseToJsonElement(call.argumentsJson) as? JsonObject
@@ -598,9 +654,10 @@ class AgentLoop(
             task, doneWhen, steps,
             onAction = { c, screen -> progress.start("⚡ " + describe(c, screen)) },
             progress = progress, observations = helperObservations,
-            onUsage = { u -> emit(AgentEvent.Usage(step, u.inputTokens, u.outputTokens, 0)) },
+            onUsage = { u -> emit(AgentEvent.Usage(step, u.inputTokens, u.outputTokens, 0, u.cachedTokens)) },
             interrupted = { steering.pending() },
             random = random,
+            initialScreen = current,
         )
         val handedOff = helperObservations.transferTo(observations, result.screen)
         emit(AgentEvent.StepDetail(parent, if (result.ok) tr("The helper handed the task back to the main assistant.", "도우미가 메인 AI에 작업을 다시 넘겼어요.")
@@ -679,14 +736,18 @@ class AgentLoop(
             }
         }
         // The live text's hash last found to match the shown screen apart from digits (a ticking clock).
-        var same = watch?.hash
+        val same = AtomicReference(watch?.hash)
+        val eventDriven = executor.hasEventWaiter()
+        val lastCheckedRev = AtomicLong(if (eventDriven && watch != null) watch.revision else Long.MIN_VALUE)
         /** Whether the live screen differs from the one shown, digits aside; null when it cannot be read. */
         suspend fun differs(w: ScreenWatch): Boolean? {
             val live = executor.liveScreenHash() ?: return null
-            if (live == w.hash || live == same) return false
+            if (live == w.hash || live == same.get()) return false
             val print = w.print ?: return true
-            if (executor.liveFingerprint() != print) return true
-            same = live
+            val (livePrint, compressedHash) = executor.liveFingerprintAndHash()
+            if (livePrint != print) return true
+            same.set(live)
+            if (compressedHash != live) same.set(compressedHash)
             return false
         }
         val watcher = watch?.let { w ->
@@ -716,6 +777,7 @@ class AgentLoop(
                             turn.cancel()
                             break
                         }
+                        if (eventDriven) lastCheckedRev.set(rev)
                     }
                 }
                 watching.set(false)
@@ -729,11 +791,12 @@ class AgentLoop(
             if (!changed.get() || !isActive) throw e
             null
         } finally {
-            watcher?.cancel()
+            watcher?.cancelAndJoin()
         }
         // Still inside the window: one last look before acting on what the model decided.
         if (result != null && watch != null && watching.get()) {
-            if (differs(watch) == true) changed.set(true)
+            val alreadyVerified = eventDriven && executor.liveScreenRevision() == lastCheckedRev.get()
+            if (!alreadyVerified && differs(watch) == true) changed.set(true)
         }
         if (changed.get()) {
             if (streamed.get()) emit(AgentEvent.TextReset)
@@ -754,7 +817,7 @@ class AgentLoop(
     } catch (e: ModelException) {
         val status = e.status
         when {
-            status == 401 || status == 403 -> throw Fail(e.message ?: tr("Authentication failed", "인증에 실패했어요"))
+            status == 401 || status == 403 -> throw Fail(e.message ?: tr("Authentication failed", "인증에 실패했어요"), e.code)
             ModelRetry.contextOverflow(e) -> throw Overflow(e)
             else -> throw Fail(ModelRetry.message(e), e.code)
         }
@@ -890,15 +953,45 @@ class AgentLoop(
         return if (target != null) "$verb: ${target.removePrefix("/storage/emulated/0/")}" else verb
     }
 
-    private companion object {
+    /** Disambiguates unlabeled or duplicate-label indices so distinct buttons never collide in loop detection. */
+    private fun journalActionFor(call: InputItem.FunctionCall, current: CompressedScreen?, description: String): String {
+        if (current == null || call.name !in setOf("tap", "long_press", "type_text")) return description
+        val args = try {
+            Json.parseToJsonElement(call.argumentsJson) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return description
+        val idx = (args["index"] as? JsonPrimitive)?.intOrNull ?: return description
+        val label = current.labels[idx]
+        val ambiguous = label.isNullOrBlank() || current.labels.values.count { it == label } > 1
+        return if (ambiguous) "$description [$idx]" else description
+    }
+
+    internal companion object {
         private const val LOG = "agent"
         private const val LOG_EVENT_CHARS = 4_000
         private val LINK_IN_LABEL = Regex("""(?i)(?:^[a-z][a-z\d+.-]*:\S*$|\b[a-z][a-z\d+.-]*://|\bandroid\.settings\.)""")
 
         const val ONE_ACTION = "NOT RUN: one phone action per turn (update_plan and data tools may go along with it). Call it again if it is still needed on the screen above."
         const val AFTER_FINISH = "NOT RUN: the user sent a new instruction before the task finished."
+        const val REVIEW_BEFORE_FINISH = "NOT RUN: review the tool result above before calling finish."
         const val NOT_FINISHED = "NOT FINISHED: the user sent a new instruction (below) while you were finishing. Follow it, then finish again."
         const val HELPER_DOWN = "ERROR: the helper is unavailable for the rest of this task; do this yourself."
+
+        /** Independent read-only data tools safe to fan out in parallel within a single turn. */
+        private val PARALLEL_READ_TOOLS = setOf(
+            "recall", "search_conversations", "get_location", "geocode", "find_contact",
+            "calendar_list", "next_alarm", "photos_find", "device_status", "recent_calls",
+            "notifications_recent", "sms_recent", "sms_search", "list_dir", "search_files",
+            "file_info", "list_apps",
+        )
+
+        /** Non-SINGLE tools that mutate phone/file state: never let a parallel finish claim success before seeing their result. */
+        private val MUTATING_NON_SINGLE_TOOLS = setOf(
+            "send_sms", "call", "set_alarm", "set_timer", "calendar_add", "mkdir", "move_file",
+            "move_files", "copy_file", "rename_file", "trash_files", "flashlight", "set_volume",
+            "media_control", "add_contact", "dismiss_notifications", "photos_album", "set_wallpaper",
+        )
 
         /**
          * Calls that act on the phone or end the turn's work: only the first of them in a turn runs, since the
@@ -944,7 +1037,7 @@ class AgentLoop(
         val LOOP_GUARDED = TIP_ACTIONS - "batch"
 
         /** How many saved routes are listed at the start of a run. */
-        const val ROUTES_OFFERED = 3
+        internal const val ROUTES_OFFERED = 3
 
         /** Actions that work inside an app, as opposed to only opening one. */
         val WORK_TOOLS = TIP_ACTIONS - setOf("open_app", "open_uri") + "delegate" + RouteReplay.TOOL
@@ -979,6 +1072,17 @@ class AgentLoop(
             "move_file" to ("Move file" to "파일 옮기기"), "move_files" to ("Move files" to "파일 여러 개 옮기기"),
             "copy_file" to ("Copy file" to "파일 복사"), "rename_file" to ("Rename file" to "이름 바꾸기"),
             "trash_files" to ("Move to trash" to "휴지통으로 옮기기"),
+            "call" to ("Call" to "전화 걸기"), "send_sms" to ("Send text" to "문자 보내기"),
+            "set_alarm" to ("Set alarm" to "알람 설정"), "set_timer" to ("Set timer" to "타이머 설정"),
+            "next_alarm" to ("Check alarm" to "알람 확인"), "calendar_list" to ("Check calendar" to "일정 확인"),
+            "calendar_add" to ("Add event" to "일정 추가"), "find_contact" to ("Find contact" to "연락처 찾기"),
+            "add_contact" to ("Add contact" to "연락처 추가"), "recent_calls" to ("Check call log" to "통화 기록 확인"),
+            "flashlight" to ("Flashlight" to "손전등"), "media_control" to ("Media control" to "미디어 제어"),
+            "device_status" to ("Device status" to "기기 상태"), "notifications_recent" to ("Check notifications" to "알림 확인"),
+            "dismiss_notifications" to ("Dismiss notifications" to "알림 지우기"),
+            "sms_recent" to ("Check texts" to "문자 확인"), "sms_search" to ("Search texts" to "문자 검색"),
+            "photos_find" to ("Find photos" to "사진 찾기"), "photos_look" to ("Inspect photos" to "사진 보기"),
+            "photos_album" to ("Create album" to "앨범 만들기"), "set_wallpaper" to ("Set wallpaper" to "배경화면 설정"),
             RouteReplay.TOOL to ("Saved route" to "저장된 경로"),
         )
     }

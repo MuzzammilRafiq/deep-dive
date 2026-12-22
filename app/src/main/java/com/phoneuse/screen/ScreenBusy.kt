@@ -26,15 +26,16 @@ object ScreenBusy {
         !snapshot.activeIsSystem && snapshot.appRoots.none { hasContent(it, snapshot.displayWidth, snapshot.displayHeight) }
 
     private fun hasContent(node: UiNode, width: Int, height: Int): Boolean {
-        if (node.covered || !node.visibleToUser) return false
-        val shown = visible(node.bounds, width, height) &&
+        if (!node.visibleToUser) return false
+        // A floating dialog or PiP covering a container's centre marks the container covered, not its visible children.
+        val shown = !node.covered && visible(node.bounds, width, height) &&
             (node.isActionable || !node.text.isNullOrBlank() || !node.contentDescription.isNullOrBlank())
         return shown || node.children.any { hasContent(it, width, height) }
     }
 
     private fun busy(node: UiNode, width: Int, height: Int): Boolean {
-        if (!node.visibleToUser || node.covered) return false
-        if (visible(node.bounds, width, height) && looksLoading(node)) return true
+        if (!node.visibleToUser) return false
+        if (!node.covered && visible(node.bounds, width, height) && looksLoading(node)) return true
         return node.children.any { busy(it, width, height) }
     }
 

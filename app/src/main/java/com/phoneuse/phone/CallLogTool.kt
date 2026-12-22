@@ -61,7 +61,7 @@ class CallLogTool(private val source: CallLogSource, private val now: () -> Zone
                 for (c in calls.take(max)) {
                     add(
                         buildJsonObject {
-                            c.name?.replace(Regex("\\s+"), " ")?.trim()?.take(MAX_NAME)?.takeIf { it.isNotEmpty() }?.let { put("name", it) }
+                            c.name?.replace(WHITESPACE, " ")?.trim()?.take(MAX_NAME)?.takeIf { it.isNotEmpty() }?.let { put("name", it) }
                             put("number", shownNumber(c.number))
                             put("type", c.kind.wire)
                             put("at", AT.format(Instant.ofEpochMilli(c.at).atZone(clock.zone)))
@@ -98,6 +98,7 @@ class CallLogTool(private val source: CallLogSource, private val now: () -> Zone
         )
         private val EMPTY = mapOf(ALL to "통화 기록이", "missed" to "부재중 전화가", "incoming" to "걸려 온 전화가", "outgoing" to "건 전화가")
         private val AT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm")
+        private val WHITESPACE = Regex("\\s+")
 
         /**
          * [number] as the model reads it. Only dialling characters are kept: a caller can put a SIP address there,

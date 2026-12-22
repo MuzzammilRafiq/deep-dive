@@ -36,18 +36,21 @@ class LogStoreTest {
     @Test fun keepsScreenshotsAndDrawsTheNextTouchOnTheNewestOne() {
         val store = LogStore(tmp.root)
         val one = byteArrayOf(1, 2, 3)
+        val sameLenDifferent = byteArrayOf(1, 2, 9)
         store.add(LogEntry('D', "phone", "shot", jpeg = one))
         store.add(LogEntry('D', "phone", "the same shot", jpeg = one.copyOf()))
+        store.add(LogEntry('D', "phone", "same length different bytes", jpeg = sameLenDifferent))
         store.add(LogEntry('D', "phone", "another", jpeg = byteArrayOf(4)))
         store.add(LogEntry('D', "phone", "swipe", touch = LogTouch(10, 20, 30, 40, 1080, 2400)))
         assertTrue(store.flush())
 
         val shots = File(only(), LogStore.SHOTS)
-        assertEquals(listOf("0001.jpg", "0002.jpg"), shots.list()!!.sorted())
+        assertEquals(listOf("0001.jpg", "0002.jpg", "0003.jpg"), shots.list()!!.sorted())
         assertArrayEquals(one, File(shots, "0001.jpg").readBytes())
+        assertArrayEquals(sameLenDifferent, File(shots, "0002.jpg").readBytes())
         assertTrue(text(only()).contains("the same shot\n    [screenshot: shots/0001.jpg]"))
         val swipe = page(only()).lines().single { "<span>swipe</span>" in it }
-        assertTrue(swipe, swipe.contains("src=\"shots/0002.jpg\"") && swipe.contains("M10 20L30 40") && swipe.contains("viewBox=\"0 0 1080 2400\""))
+        assertTrue(swipe, swipe.contains("src=\"shots/0003.jpg\"") && swipe.contains("M10 20L30 40") && swipe.contains("viewBox=\"0 0 1080 2400\""))
     }
 
     @Test fun nothingLoggedCanBecomeMarkupOrAScriptInThePage() {

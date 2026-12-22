@@ -211,10 +211,16 @@ class SpeedOptimizationTest {
         val tiles = PictureTiles(IntArray(PictureTiles.SIDE * PictureTiles.SIDE))
         var revision = 0L
         var visualChecks = 0
+        var secureRejections = 0
         val device = object : DeviceController by inner, VisualOnlyCapture {
             override fun screenRevision(): Long = revision
-            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage =
-                ScreenImage(byteArrayOf(1), 42L, tiles)
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage? {
+                if (switched) {
+                    secureRejections++
+                    return null // Simulate secure PIN screen rejecting capture.
+                }
+                return ScreenImage(byteArrayOf(1), 42L, tiles)
+            }
             override suspend fun screenVisual(width: Int, height: Int): ScreenImage? {
                 visualChecks++
                 return null // Simulate secure PIN screen rejecting capture.
@@ -225,8 +231,9 @@ class SpeedOptimizationTest {
         switched = true
         revision++
         val res = executor.execute(InputItem.FunctionCall("c1", "tap", """{"index":1}"""), seen)
-        assertTrue("secure replacement view must be re-checked via capture", visualChecks >= 1)
+        assertTrue("secure replacement view must be re-checked via capture", visualChecks + secureRejections >= 1)
         assertTrue("tapping on a protected replacement view must be withheld", res.screen!!.captureBlocked)
+        assertTrue("must never tap a protected replacement view", inner.calls.none { it.startsWith("click(") || it.startsWith("tap(") })
     }
 
     @Test fun liveDirectTapAndTypeCompletesInOneTurnAndWaitsForFocusedField() = runTest {
@@ -705,5 +712,491 @@ class SpeedOptimizationTest {
         assertTrue("text-only tap must re-probe when page changes during probe", probes >= 3)
         assertTrue("transition to protected page during probe must block tap", res.screen!!.captureBlocked)
         assertTrue(inner.calls.none { it.startsWith("click(") || it.startsWith("tap(") })
+    }
+
+    @Test fun transientCaptureFailureDoesNotPoisonProtectedApps() = runTest {
+        val inner = FakeDeviceController(listOf(snap("com.normal", "Play")))
+        var failOnce = true
+        val device = object : DeviceController by inner, CaptureFailureDetail {
+            override fun lastCaptureWasSecureWindow(): Boolean = false
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage? =
+                if (failOnce) null else inner.screenImage(marks, width, height)
+            override suspend fun canCaptureScreen(): Boolean = !failOnce
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = true)
+        val first = executor.observe()
+        assertTrue("failed capture is still withheld for that read", first.screen!!.captureBlocked)
+        failOnce = false
+        val second = executor.observe()
+        assertFalse("transient failure must not permanently mark app protected", second.screen!!.captureBlocked)
+    }
+
+    @Test fun instantAutoApprovedConfirmSkipsRedundantReCapture() = runTest {
+        val inner = FakeDeviceController(listOf(snap("com.shop", "결제하기"))).apply { clickWorks = true }
+        val tiles = PictureTiles(IntArray(PictureTiles.SIDE * PictureTiles.SIDE))
+        var visualChecks = 0
+        var fullEncodes = 0
+        val device = object : DeviceController by inner, VisualOnlyCapture {
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage {
+                fullEncodes++
+                return ScreenImage(byteArrayOf(1), 42L, tiles)
+            }
+            override suspend fun screenVisual(width: Int, height: Int): ScreenImage {
+                visualChecks++
+                return ScreenImage(ByteArray(0), 42L, tiles)
+            }
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = true, speculate = false, liveDirect = true)
+        val seen = executor.observe().screen!!
+        assertEquals(1, fullEncodes)
+        val res = executor.execute(InputItem.FunctionCall("c14", "tap", """{"index":1}"""), seen)
+        assertTrue(res.output, res.output.startsWith("OK"))
+        assertEquals("instant auto-approved confirm should skip redundant re-capture", 0, visualChecks)
+        assertEquals("only observe + post-tap capture should encode", 2, fullEncodes)
+    }
+
+    @Test fun parallelFinishIsBlockedAfterFailedToolInSameTurn() = runTest {
+        val turns = listOf(
+            com.phoneuse.model.ModelTurn(
+                null,
+                listOf(
+                    InputItem.FunctionCall("c1", "tap", """{"index":99}"""),
+                    InputItem.FunctionCall("c2", "finish", """{"summary":"Done"}"""),
+                ),
+                null,
+            ),
+            com.phoneuse.model.ModelTurn(
+                null,
+                listOf(InputItem.FunctionCall("c3", "finish", """{"summary":"Recovered"}""")),
+                null,
+            ),
+        )
+        var calls = 0
+        val model = object : com.phoneuse.model.ModelClient {
+            override suspend fun next(
+                instructions: String,
+                input: List<InputItem>,
+                tools: List<com.phoneuse.model.ToolSpec>,
+                onTextDelta: (String) -> Unit,
+            ): com.phoneuse.model.ModelTurn = turns[calls++]
+        }
+        val dev = FakeDeviceController(listOf(snap("com.app", "Only")))
+        val events = mutableListOf<AgentEvent>()
+        AgentLoop(model, ToolExecutor(dev, FakeUserGate()), SteeringQueue())
+            .run(emptyList(), "tap item 99", observeFirst = true)
+            .collect { events += it }
+        assertEquals(AgentEvent.Finished("Recovered"), events.last())
+        assertEquals("model must review the failed tap before finishing", 2, calls)
+    }
+
+    @Test fun edgeClippedMovedElementStillMatchesWithoutLooseningMiddleResize() = runTest {
+        val cardOld = UiNode(
+            windowId = 1, path = listOf(1), className = "android.widget.Button", text = "Minecraft, But Mobs Have Bounties",
+            contentDescription = null, hint = null, viewId = null,
+            bounds = Bounds(0, 1947, 1080, 2340), clickable = true,
+        )
+        val preview = UiNode(
+            windowId = 1, path = listOf(0), className = "android.widget.ImageView", text = "Mute",
+            contentDescription = null, hint = null, viewId = null,
+            bounds = Bounds(900, 80, 1020, 180), clickable = true,
+        )
+        // Autoplay preview inserted a node above and shifted the bottom-edge card up, growing its clipped height.
+        val cardShifted = cardOld.copy(path = listOf(2), bounds = Bounds(0, 1858, 1080, 2340))
+        val seenSnap = ScreenSnapshot("com.yt", 1080, 2340, listOf(cardOld))
+        val shiftedSnap = ScreenSnapshot("com.yt", 1080, 2340, listOf(preview, cardShifted))
+        val inner = FakeDeviceController(listOf(seenSnap, shiftedSnap)).apply { clickWorks = true }
+        val executor = ToolExecutor(inner, FakeUserGate(), screenshots = false)
+        val seen = executor.observe().screen!!
+        val res = executor.execute(InputItem.FunctionCall("c15", "tap", """{"index":1}"""), seen)
+        assertTrue(res.output, res.output.startsWith("OK"))
+        assertTrue("shifted edge-clipped card should be clicked", inner.calls.any { it.startsWith("click(") })
+
+        // A middle-of-screen control whose height changes must still stop.
+        val midOld = cardOld.copy(bounds = Bounds(0, 800, 1080, 1100))
+        val midResized = cardOld.copy(bounds = Bounds(0, 760, 1080, 1150))
+        val innerMid = FakeDeviceController(
+            listOf(ScreenSnapshot("com.yt", 1080, 2340, listOf(midOld)), ScreenSnapshot("com.yt", 1080, 2340, listOf(midResized))),
+        )
+        val execMid = ToolExecutor(innerMid, FakeUserGate(), screenshots = false)
+        val midSeen = execMid.observe().screen!!
+        val midRes = execMid.execute(InputItem.FunctionCall("c16", "tap", """{"index":1}"""), midSeen)
+        assertTrue(midRes.output, midRes.output.startsWith("STOPPED"))
+        assertTrue(innerMid.calls.none { it.startsWith("click(") || it.startsWith("tap(") })
+    }
+
+    @Test fun resyncWaitsOutCaptureCooldownBeforeReadingFreshTree() = runTest {
+        val closing1 = ScreenSnapshot("com.yt", 1080, 2400, listOf(node("Minimized player", 100), node("Search", 300)))
+        // During capture #1, the miniplayer slides down (marks shifted -> triggers resync).
+        val closing2 = ScreenSnapshot("com.yt", 1080, 2400, listOf(node("Minimized player", 160), node("Search", 300)))
+        val closed = ScreenSnapshot("com.yt", 1080, 2400, listOf(node("Search", 300)))
+        var revision = 0L
+        var lastShotAt = -1L
+        var shots = 0
+        val inner = FakeDeviceController(listOf(closing1))
+        inner.snapshotHook = {
+            when {
+                lastShotAt < 0L -> closing1
+                currentTime - lastShotAt >= 150L -> closed
+                else -> closing2
+            }
+        }
+        val device = object : DeviceController by inner, CaptureFailureDetail {
+            override fun screenRevision(): Long = revision
+            override fun lastCaptureWasSecureWindow(): Boolean = false
+            override fun captureCooldownRemainingMs(): Long =
+                if (lastShotAt < 0L) 0L else (340L - (currentTime - lastShotAt)).coerceAtLeast(0L)
+
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage {
+                shots++
+                if (shots == 1) {
+                    lastShotAt = currentTime
+                    revision++ // Screen moved during capture #1, triggering resync.
+                }
+                return ScreenImage(byteArrayOf(shots.toByte()), shots.toLong())
+            }
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = true)
+        val observed = executor.observe()
+        assertEquals(2, shots)
+        assertFalse(
+            "resync should read the closed tree after waiting out cooldown, not the stale miniplayer tree: ${observed.output}",
+            "Minimized player" in observed.output,
+        )
+        assertTrue(observed.output, "Search" in observed.output)
+    }
+
+    @Test fun indexedScrollAndDragUseLightweightCaptureProbeInsteadOfVisualCapture() = runTest {
+        val seek = UiNode(
+            windowId = 1, path = listOf(0), className = "android.widget.SeekBar", text = null,
+            contentDescription = "10 minutes", hint = null, viewId = "seek",
+            bounds = Bounds(100, 1800, 980, 1900), clickable = true, scrollable = true,
+        )
+        val page1 = ScreenSnapshot("com.yt", 1080, 2340, listOf(seek, node("Caption A", 400)))
+        val page2 = ScreenSnapshot("com.yt", 1080, 2340, listOf(seek, node("Caption B", 400)))
+        var currentSnap = page1
+        var revision = 0L
+        var visualCalls = 0
+        var probeCalls = 0
+        val tiles = PictureTiles(IntArray(PictureTiles.SIDE * PictureTiles.SIDE))
+        val inner = FakeDeviceController(listOf(page1))
+        inner.snapshotHook = { currentSnap }
+        val device = object : DeviceController by inner, VisualOnlyCapture {
+            override fun screenRevision(): Long = revision
+            override suspend fun canCaptureScreen(): Boolean {
+                probeCalls++
+                return true
+            }
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage =
+                ScreenImage(byteArrayOf(1), 42L, tiles)
+            override suspend fun screenVisual(width: Int, height: Int): ScreenImage {
+                visualCalls++
+                return ScreenImage(ByteArray(0), 42L, tiles)
+            }
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = true, speculate = false, liveDirect = true)
+        val seen = executor.observe().screen!!
+
+        // Caption changes fingerprint before indexed scroll.
+        currentSnap = page2
+        revision++
+        val scrollRes = executor.execute(InputItem.FunctionCall("c17", "scroll", """{"index":1,"direction":"down"}"""), seen)
+        assertTrue(scrollRes.output, scrollRes.output.startsWith("OK"))
+        assertEquals("indexed scroll should not call screenVisual", 0, visualCalls)
+        assertTrue("indexed scroll should verify capture via lightweight probe", probeCalls >= 1)
+
+        // Caption changes again before drag.
+        val seen2 = scrollRes.screen!!
+        currentSnap = page1
+        revision++
+        val probesBeforeDrag = probeCalls
+        val dragRes = executor.execute(
+            InputItem.FunctionCall("c18", "drag", """{"x1":200,"y1":790,"x2":700,"y2":790}"""),
+            seen2,
+        )
+        assertTrue(dragRes.output, dragRes.output.startsWith("OK"))
+        assertEquals("drag should not call screenVisual", 0, visualCalls)
+        assertTrue("drag should verify capture via lightweight probe", probeCalls > probesBeforeDrag)
+    }
+
+    @Test fun typeTextSubmitUsesLinkSettleKindInStandaloneAndTapAndType() = runTest {
+        val searchBtn = UiNode(
+            windowId = 1, path = listOf(0), className = "android.widget.ImageView", text = null,
+            contentDescription = "Search", hint = null, viewId = "search_btn",
+            bounds = Bounds(900, 100, 1020, 200), clickable = true,
+        )
+        val editor = UiNode(
+            windowId = 1, path = listOf(1), className = "android.widget.EditText", text = null,
+            contentDescription = null, hint = "Search YouTube", viewId = "search_edit",
+            bounds = Bounds(80, 100, 880, 200), clickable = true, editable = true, focused = true,
+        )
+        val home = ScreenSnapshot("com.yt", 1080, 2400, listOf(searchBtn))
+        val searchOpen = ScreenSnapshot("com.yt", 1080, 2400, listOf(editor))
+        val kinds = mutableListOf<SettleKind>()
+        var opened = false
+        val inner = FakeDeviceController(listOf(searchOpen)).apply { clickWorks = true; quickWindowMs = 3000L }
+        val device = object : DeviceController by inner {
+            override suspend fun settleQuick(baseline: String?, kind: SettleKind): QuickSettle {
+                kinds += kind
+                return inner.settleQuick(baseline, kind)
+            }
+            override suspend fun click(node: UiNode, long: Boolean): Boolean {
+                opened = true
+                return inner.click(node, long)
+            }
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = false, speculate = false, liveDirect = true)
+        val seen = executor.observe().screen!!
+
+        executor.execute(InputItem.FunctionCall("c19", "type_text", """{"index":1,"text":"hi","submit":false}"""), seen)
+        assertEquals(listOf(SettleKind.ACTION), kinds)
+
+        kinds.clear()
+        executor.execute(InputItem.FunctionCall("c20", "type_text", """{"index":1,"text":"hi","submit":true}"""), seen)
+        assertEquals(listOf(SettleKind.LINK), kinds)
+
+        // tap_and_type (batch) settles step 1 (tap) as ACTION and step 2 (type_text submit=true) as LINK.
+        kinds.clear()
+        inner.snapshotHook = { if (opened) searchOpen else home }
+        val seenHome = executor.observe().screen!!
+        val mapped = toExecutorCall(
+            LiveToolCall("c21", "tap_and_type", buildJsonObject { put("index", 1); put("text", "Minecraft"); put("submit", true) }),
+        )!!
+        val res = executeDirect(executor, mapped, seenHome)
+        assertTrue(res.output, res.output.contains("2. type_text: OK"))
+        assertEquals(listOf(SettleKind.ACTION, SettleKind.LINK), kinds)
+    }
+
+    @Test fun pressBackUsesActiveDisplayProbeWithoutFullTreeDump() = runTest {
+        val inner = FakeDeviceController(listOf(snap("com.yt", "Video")))
+        var snapshots = 0
+        var displayProbes = 0
+        var foregroundPkg = "com.yt"
+        val device = object : DeviceController by inner, ActiveDisplayProbe {
+            override suspend fun snapshot(): ScreenSnapshot {
+                snapshots++
+                return inner.snapshot()
+            }
+            override suspend fun activeDisplay(): DisplayInfo {
+                displayProbes++
+                return DisplayInfo(foregroundPkg, 1080, 2400)
+            }
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = false, speculate = false, liveDirect = true)
+        val seen = executor.observe().screen!!
+        snapshots = 0
+        val ok = executeDirect(executor, InputItem.FunctionCall("c22", "press_key", """{"key":"back"}"""), seen)
+        assertTrue(ok.output, ok.output.startsWith("OK"))
+        assertEquals(1, displayProbes)
+        // Only the single post-action snapshot should run (no pre-action peek snapshot).
+        assertEquals(1, snapshots)
+
+        foregroundPkg = "com.other"
+        inner.calls.clear()
+        val stopped = executeDirect(executor, InputItem.FunctionCall("c23", "press_key", """{"key":"back"}"""), seen)
+        assertTrue(stopped.output, stopped.output.startsWith("STOPPED: another app"))
+        assertTrue(inner.calls.none { it.startsWith("globalAction(") })
+    }
+
+    @Test fun failedBatchStepOneOnUnchangedScreenSkipsDuplicateScreenshot() = runTest {
+        val inner = FakeDeviceController(listOf(snap("com.yt", "Search")))
+        var captures = 0
+        val device = object : DeviceController by inner {
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage? {
+                captures++
+                return inner.screenImage(marks, width, height)
+            }
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = true, speculate = false, liveDirect = true)
+        val seen = executor.observe().screen!!
+        assertEquals(1, captures)
+
+        val mapped = toExecutorCall(
+            LiveToolCall("c24", "tap_and_type", buildJsonObject { put("index", 37); put("text", "Minecraft"); put("submit", true) }),
+        )!!
+        val res = executeDirect(executor, mapped, seen)
+        assertTrue(res.output, res.output.contains("1. tap: ERROR: no element [37]"))
+        assertTrue(res.output, res.output.contains("Search"))
+        assertEquals("unchanged failed batch step 1 must not capture a duplicate screenshot", 1, captures)
+        assertEquals(null, res.screenshot)
+    }
+
+    @Test fun longPressUsesLightweightProbeInsteadOfVisualCapture() = runTest {
+        val before = snap("com.app", "Item", "Banner A")
+        val shifted = snap("com.app", "Item", "Banner B")
+        var step = 0
+        val inner = FakeDeviceController(listOf(before))
+        inner.snapshotHook = { if (step++ == 0) before else shifted }
+        val tiles = PictureTiles(IntArray(PictureTiles.SIDE * PictureTiles.SIDE))
+        var revision = 0L
+        var visualChecks = 0
+        var probes = 0
+        val device = object : DeviceController by inner, VisualOnlyCapture {
+            override fun screenRevision(): Long = revision
+            override suspend fun canCaptureScreen(): Boolean {
+                probes++
+                return true
+            }
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage =
+                ScreenImage(byteArrayOf(1), 42L, tiles)
+            override suspend fun screenVisual(width: Int, height: Int): ScreenImage {
+                visualChecks++
+                return ScreenImage(ByteArray(0), 42L, tiles)
+            }
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = true, speculate = false)
+        val seen = executor.observe().screen!!
+        revision++
+        val res = executor.execute(InputItem.FunctionCall("c25", "long_press", """{"index":1}"""), seen)
+        assertTrue(res.output, res.output.startsWith("OK"))
+        assertEquals("long_press should never need screenVisual pixel copy", 0, visualChecks)
+        assertEquals("long_press should use lightweight canCaptureScreen probe", 1, probes)
+    }
+
+    @Test fun staleTapSkipsPreActionVisualCaptureAndCapturesOnce() = runTest {
+        val page1 = snap("com.app", "OldButton")
+        val page2 = snap("com.app", "NewButton")
+        var switched = false
+        val inner = FakeDeviceController(listOf(page1))
+        inner.snapshotHook = { if (switched) page2 else page1 }
+        val tiles = PictureTiles(IntArray(PictureTiles.SIDE * PictureTiles.SIDE))
+        var revision = 0L
+        var visualChecks = 0
+        var fullCaptures = 0
+        val device = object : DeviceController by inner, VisualOnlyCapture {
+            override fun screenRevision(): Long = revision
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage {
+                fullCaptures++
+                return ScreenImage(byteArrayOf(1), 42L, tiles)
+            }
+            override suspend fun screenVisual(width: Int, height: Int): ScreenImage {
+                visualChecks++
+                return ScreenImage(ByteArray(0), 42L, tiles)
+            }
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = true, speculate = false)
+        val seen = executor.observe().screen!!
+        assertEquals(1, fullCaptures)
+        switched = true
+        revision++
+        val res = executor.execute(InputItem.FunctionCall("c26", "tap", """{"index":1}"""), seen)
+        assertTrue(res.output, res.output.startsWith("STOPPED: the screen changed"))
+        assertEquals("stale tap must not pay pre-action screenVisual before StaleTarget capture", 0, visualChecks)
+        assertEquals("only initial observe + StaleTarget marked capture should run", 2, fullCaptures)
+    }
+
+    @Test fun batchRelocateMissSkipsIntermediateProbeBeforeFinalCapture() = runTest {
+        val page1 = snap("com.app", "First", "Second")
+        val page2 = snap("com.app", "OtherOnly")
+        var tapped = false
+        val inner = FakeDeviceController(listOf(page1)).apply { clickWorks = true }
+        inner.snapshotHook = { if (tapped) page2 else page1 }
+        val tiles = PictureTiles(IntArray(PictureTiles.SIDE * PictureTiles.SIDE))
+        var probes = 0
+        var fullCaptures = 0
+        val device = object : DeviceController by inner, VisualOnlyCapture {
+            override suspend fun click(node: UiNode, long: Boolean): Boolean {
+                tapped = true
+                return inner.click(node, long)
+            }
+            override suspend fun canCaptureScreen(): Boolean {
+                probes++
+                return true
+            }
+            override suspend fun screenImage(marks: List<ScreenMark>?, width: Int, height: Int): ScreenImage {
+                fullCaptures++
+                return ScreenImage(byteArrayOf(1), 42L, tiles)
+            }
+            override suspend fun screenVisual(width: Int, height: Int): ScreenImage =
+                ScreenImage(ByteArray(0), 42L, tiles)
+        }
+        val executor = ToolExecutor(device, FakeUserGate(), screenshots = true, speculate = false)
+        val seen = executor.observe().screen!!
+        val res = executor.execute(
+            InputItem.FunctionCall(
+                "c27",
+                "batch",
+                """{"actions":[{"tool":"tap","args":{"index":1}},{"tool":"tap","args":{"index":2}}]}""",
+            ),
+            seen,
+        )
+        assertTrue(res.output, res.output.contains("2. tap: STOPPED: screen changed at step 2"))
+        assertEquals("relocate miss in batch must skip intermediate probe before final capture", 0, probes)
+        assertEquals(2, fullCaptures)
+    }
+
+    @Test fun screenWatchSkipsRedundantPostTurnHashWhenEventRevisionAlreadyVerified() = runTest {
+        val page = snap("com.app", "Play")
+        val inner = FakeDeviceController(listOf(page)).apply { quickWindowMs = 3_000L }
+        var hashCalls = 0
+        val device = object : DeviceController by inner, ScreenEventWaiter {
+            override fun screenRevision(): Long = 7L
+            override suspend fun awaitScreenChange(afterRevision: Long, timeoutMs: Long): Boolean {
+                delay(timeoutMs)
+                return false
+            }
+            override suspend fun screenHash(): Int {
+                hashCalls++
+                return TreeCompressor.compress(page).text.hashCode()
+            }
+        }
+        var turnNum = 0
+        val model = object : com.phoneuse.model.ModelClient {
+            override suspend fun next(
+                instructions: String,
+                input: List<InputItem>,
+                tools: List<com.phoneuse.model.ToolSpec>,
+                onTextDelta: (String) -> Unit,
+            ): com.phoneuse.model.ModelTurn = when (turnNum++) {
+                0 -> com.phoneuse.model.ModelTurn(null, listOf(InputItem.FunctionCall("c1", "tap", """{"index":1}""")), null)
+                else -> com.phoneuse.model.ModelTurn(null, listOf(InputItem.FunctionCall("c2", "finish", """{"summary":"Done"}""")), null)
+            }
+        }
+        val events = mutableListOf<AgentEvent>()
+        AgentLoop(model, ToolExecutor(device, FakeUserGate(), screenshots = false, speculate = true), SteeringQueue())
+            .run(emptyList(), "tap play", observeFirst = true)
+            .collect { events += it }
+        assertEquals(AgentEvent.Finished("Done"), events.last())
+        assertEquals("unchanged event revision should skip redundant post-turn screenHash IPC", 0, hashCalls)
+    }
+
+    @Test fun helperReusesVerifiedCurrentScreenWithoutRedundantObserve() = runTest {
+        val page = snap("com.shop", "Item 1")
+        val inner = FakeDeviceController(listOf(page))
+        var probes = 0
+        val device = object : DeviceController by inner {
+            override fun screenRevision(): Long = 1L
+            override suspend fun canCaptureScreen(): Boolean {
+                probes++
+                return true
+            }
+        }
+        var mainTurn = 0
+        val main = object : com.phoneuse.model.ModelClient {
+            override suspend fun next(
+                instructions: String,
+                input: List<InputItem>,
+                tools: List<com.phoneuse.model.ToolSpec>,
+                onTextDelta: (String) -> Unit,
+            ): com.phoneuse.model.ModelTurn = when (mainTurn++) {
+                0 -> com.phoneuse.model.ModelTurn(null, listOf(InputItem.FunctionCall("d1", "delegate", """{"task":"read item"}""")), null)
+                else -> com.phoneuse.model.ModelTurn(null, listOf(InputItem.FunctionCall("f1", "finish", """{"summary":"Item 1"}""")), null)
+            }
+        }
+        val helper = object : com.phoneuse.model.ModelClient {
+            override suspend fun next(
+                instructions: String,
+                input: List<InputItem>,
+                tools: List<com.phoneuse.model.ToolSpec>,
+                onTextDelta: (String) -> Unit,
+            ): com.phoneuse.model.ModelTurn =
+                com.phoneuse.model.ModelTurn(null, listOf(InputItem.FunctionCall("r1", "report", """{"result":"Item 1","ok":true}""")), null)
+        }
+        val events = mutableListOf<AgentEvent>()
+        AgentLoop(main, ToolExecutor(device, FakeUserGate(), screenshots = false), SteeringQueue(), helperModel = helper)
+            .run(emptyList(), "check", observeFirst = true)
+            .collect { events += it }
+        assertEquals(AgentEvent.Finished("Item 1"), events.last())
+        // Only the main loop's initial observe() should probe capture; Helper entry reuses verified current screen.
+        assertEquals(1, probes)
     }
 }

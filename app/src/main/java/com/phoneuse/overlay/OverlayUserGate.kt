@@ -49,26 +49,23 @@ class OverlayUserGate(private val overlay: CardSink) : UserGate {
         request { DockCard.Ask(question, options, it) }
 
     override suspend fun handToUser(reason: String) {
-        overlay.setBlocking(false)
-        try {
-            request { DockCard.HandOff(reason, it) }
-        } finally {
-            overlay.setBlocking(true)
-        }
+        request(unblockTouches = true) { DockCard.HandOff(reason, it) }
     }
 
-    private suspend fun request(makeCard: (Long) -> DockCard): String = mutex.withLock {
+    private suspend fun request(unblockTouches: Boolean = false, makeCard: (Long) -> DockCard): String = mutex.withLock {
         if (overlay.isClosed) throw ServiceUnavailableException()
         val request = Pending(++nextId, CompletableDeferred())
         pending = request
         // The overlay may have closed between the check and publishing the request.
         if (overlay.isClosed) request.answer.completeExceptionally(ServiceUnavailableException())
+        if (unblockTouches) overlay.setBlocking(false)
         val previousPhase = overlay.state.value.phase
         overlay.state.update { it.copy(phase = AgentPhase.WAITING_USER, card = makeCard(request.id)) }
         try {
             request.answer.await()
         } finally {
             if (pending?.id == request.id) pending = null
+            if (unblockTouches) overlay.setBlocking(true)
             overlay.state.update {
                 // Restore only if nobody changed the phase while we waited.
                 it.copy(phase = if (it.phase == AgentPhase.WAITING_USER) previousPhase else it.phase, card = null)

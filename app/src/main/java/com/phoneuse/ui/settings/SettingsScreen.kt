@@ -164,8 +164,9 @@ fun SettingsScreen(
     val c = pu
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var permissions by remember { mutableStateOf(Permissions.check(context)) }
-    LaunchedEffect(resumeTick) { permissions = Permissions.check(context) }
+    val permissions by androidx.compose.runtime.produceState<List<PermissionStatus>?>(null, resumeTick) {
+        value = withContext(Dispatchers.IO) { Permissions.check(context) }
+    }
     var themeDialog by remember { mutableStateOf(false) }
     var deleteAllDialog by remember { mutableStateOf(false) }
     var styleDialog by remember { mutableStateOf(false) }
@@ -185,7 +186,7 @@ fun SettingsScreen(
 
     if (permissionsOpen) {
         BackHandler { permissionsOpen = false }
-        PermissionsPage(permissions, onBack = { permissionsOpen = false }, modifier = modifier)
+        PermissionsPage(permissions.orEmpty(), onBack = { permissionsOpen = false }, modifier = modifier)
         return
     }
     if (licensesOpen) {
@@ -256,14 +257,22 @@ fun SettingsScreen(
 
             Section(tr("Phone control", "폰 조작"))
             Group {
-                val missing = permissions.count { !it.granted }
+                val missing = permissions?.count { !it.granted }
                 ValueRow(
                     tr("Phone permissions", "폰 권한"),
-                    if (missing == 0) tr("All allowed", "모두 허용") else tr("$missing needed", "${missing}개 필요"),
+                    when (missing) {
+                        null -> ""
+                        0 -> tr("All allowed", "모두 허용")
+                        else -> tr("$missing needed", "${missing}개 필요")
+                    },
                     onClick = { permissionsOpen = true },
                     first = true,
                     sub = tr("Accessibility, files, notifications, location", "접근성, 파일, 알림, 위치"),
-                    dot = if (missing == 0) c.success else c.accentText,
+                    dot = when (missing) {
+                        null -> null
+                        0 -> c.success
+                        else -> c.accentText
+                    },
                 )
                 LockRow(tr("You enter passwords yourself", "비밀번호 입력은 직접"))
                 ValueRow(tr("Control speed", "조작 속도"), label(SPEED_LABELS, speed), onClick = { choice = Choice.SPEED })
@@ -288,7 +297,8 @@ fun SettingsScreen(
                             exporting = true
                             scope.launch {
                                 val message = try {
-                                    tr("Saved to Downloads · ${onExport()}", "다운로드 폴더에 저장했어요 · ${onExport()}")
+                                    val exported = onExport()
+                                    tr("Saved to Downloads · $exported", "다운로드 폴더에 저장했어요 · $exported")
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: Exception) {
@@ -451,6 +461,7 @@ fun SettingsScreen(
 @Composable
 private fun LogSettings() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var on by remember { mutableStateOf(LogSetup.enabled(context)) }
     Section(tr("Logs", "로그"))
     Group {
@@ -461,9 +472,9 @@ private fun LogSettings() {
                 "문제를 찾을 수 있게 모든 탭, 단계, 모델 호출과 오류를 스크린샷과 함께 기록해요. 화면에 있던 내용이 들어갈 수 있고, 공유하기 전에는 이 폰에만 있어요.",
             ),
             on, first = true,
-        ) {
-            LogSetup.setEnabled(context, it)
-            on = it
+        ) { enabled ->
+            on = enabled
+            scope.launch(Dispatchers.IO) { LogSetup.setEnabled(context, enabled) }
         }
         SubRow(
             tr("View logs", "로그 보기"),

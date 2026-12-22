@@ -9,24 +9,25 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.phoneuse.i18n.tr
+import com.phoneuse.model.ChunkedJsonBody.Companion.addDataUrlJson
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.Call
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.IdentityHashMap
 import java.util.concurrent.TimeUnit
@@ -39,9 +40,37 @@ class OpenAiResponsesClient(
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    private class CachedTools(val tools: List<ToolSpec>, val namespaced: Boolean, val webSearch: Boolean, val array: JsonArray)
+    private class CachedTools(val tools: List<ToolSpec>, val namespaced: Boolean, val webSearch: Boolean, val bytes: ByteArray)
     @Volatile private var cachedTools: CachedTools? = null
-    private val itemJsonCache = IdentityHashMap<InputItem, JsonElement>()
+    @Volatile private var cachedInstructions: Pair<String, ByteArray>? = null
+    private val itemBytesCache = IdentityHashMap<InputItem, ByteArray>()
+
+    @Serializable
+    private class CompletedEvent(val response: CompletedResponse? = null)
+
+    @Serializable
+    private class CompletedResponse(
+        val output: JsonArray? = null,
+        val usage: CompletedUsage? = null,
+        @SerialName("incomplete_details") val incompleteDetails: IncompleteDetails? = null,
+    )
+
+    @Serializable
+    private class CompletedUsage(
+        @SerialName("input_tokens") val inputTokens: Int? = null,
+        @SerialName("output_tokens") val outputTokens: Int? = null,
+        @SerialName("input_tokens_details") val inputTokensDetails: InputTokensDetails? = null,
+    )
+
+    @Serializable
+    private class InputTokensDetails(
+        @SerialName("cached_tokens") val cachedTokens: Int? = null,
+    )
+
+    @Serializable
+    private class IncompleteDetails(
+        val reason: String? = null,
+    )
 
     /**
      * The same client (and connection pool) without a total call timeout: a long research turn may stream for
@@ -124,49 +153,98 @@ class OpenAiResponsesClient(
         verbosity: String?,
         carryReasoning: Boolean,
         searchSources: Boolean,
-    ): String =
-        buildJsonObject {
-            put("model", options.model)
-            put("instructions", instructions)
-            put("input", buildJsonArray {
-                // Reasoning from another provider (the user switched mid-conversation) means nothing here.
-                input.forEach { if (it !is InputItem.Reasoning || (carryReasoning && it.raw.isOpenAiReasoning())) add(cachedItemJson(it)) }
-            })
-            if (!off("include") && (carryReasoning || searchSources)) put("include", buildJsonArray {
-                if (carryReasoning) add(JsonPrimitive(ENCRYPTED_REASONING))
-                if (searchSources) add(JsonPrimitive(SEARCH_SOURCES))
-            })
-            put("tools", toolsArray(tools))
-            put("store", false)
-            put("stream", true)
-            // Lets update_plan and data lookups go along with an action; the agent loop runs at most one phone action per turn.
-            if (!off("parallel_tool_calls")) put("parallel_tool_calls", true)
-            if (!off("reasoning")) put("reasoning", buildJsonObject { put("effort", options.effort) })
-            if (!off("prompt_cache_key")) options.promptCacheKey?.let { put("prompt_cache_key", it) }
-            if (!off("text")) verbosity?.let { v -> put("text", buildJsonObject { put("verbosity", v) }) }
-            if (options.fast && !off("service_tier")) put("service_tier", "priority")
-        }.toString()
+    ): RequestBody {
+        val chunks = ArrayList<JsonChunk>(input.size * 2 + 24)
+        chunks += FIELD_MODEL
+        chunks += JsonChunk.Bytes(ChunkedJsonBody.jsonStringBytes(options.model))
+        chunks += FIELD_INSTRUCTIONS
+        chunks += JsonChunk.Bytes(instructionsBytes(instructions))
+        chunks += FIELD_INPUT_OPEN
+        var firstItem = true
+        for (item in input) {
+            if (item is InputItem.Reasoning && !(carryReasoning && item.raw.isOpenAiReasoning())) continue
+            if (!firstItem) chunks += ChunkedJsonBody.COMMA
+            firstItem = false
+            appendItemChunks(chunks, item)
+        }
+        chunks += ChunkedJsonBody.CLOSE_ARRAY
+        if (!off("include") && (carryReasoning || searchSources)) {
+            chunks += when {
+                carryReasoning && searchSources -> FIELD_INCLUDE_BOTH
+                carryReasoning -> FIELD_INCLUDE_REASONING
+                else -> FIELD_INCLUDE_SOURCES
+            }
+        }
+        chunks += FIELD_TOOLS
+        chunks += JsonChunk.Bytes(toolsBytes(tools))
+        chunks += FIELD_STORE_STREAM
+        // Lets update_plan and data lookups go along with an action; the agent loop runs at most one phone action per turn.
+        if (!off("parallel_tool_calls")) chunks += FIELD_PARALLEL_TOOLS
+        if (!off("reasoning")) {
+            chunks += FIELD_REASONING_OPEN
+            chunks += JsonChunk.Bytes(ChunkedJsonBody.jsonStringBytes(options.effort))
+            chunks += ChunkedJsonBody.CLOSE_OBJECT
+        }
+        if (!off("prompt_cache_key")) {
+            options.promptCacheKey?.let {
+                chunks += FIELD_PROMPT_CACHE_KEY
+                chunks += JsonChunk.Bytes(ChunkedJsonBody.jsonStringBytes(it))
+            }
+        }
+        if (!off("text")) {
+            verbosity?.let { v ->
+                chunks += FIELD_TEXT_VERBOSITY_OPEN
+                chunks += JsonChunk.Bytes(ChunkedJsonBody.jsonStringBytes(v))
+                chunks += ChunkedJsonBody.CLOSE_OBJECT
+            }
+        }
+        if (options.fast && !off("service_tier")) chunks += FIELD_SERVICE_TIER_PRIORITY
+        chunks += ChunkedJsonBody.CLOSE_OBJECT
+        return ChunkedJsonBody(chunks, JSON_MEDIA_TYPE)
+    }
 
-    private fun toolsArray(tools: List<ToolSpec>): JsonArray {
+    private fun instructionsBytes(instructions: String): ByteArray {
+        cachedInstructions?.let { (cached, bytes) ->
+            if (cached === instructions || cached == instructions) return bytes
+        }
+        val encoded = ChunkedJsonBody.jsonStringBytes(instructions)
+        cachedInstructions = instructions to encoded
+        return encoded
+    }
+
+    private fun toolsBytes(tools: List<ToolSpec>): ByteArray {
         val namespaced = off("tools")
         val webSearch = options.webSearch
         val cached = cachedTools
         if (cached != null && cached.tools === tools && cached.namespaced == namespaced && cached.webSearch == webSearch) {
-            return cached.array
+            return cached.bytes
         }
-        val built = buildJsonArray {
-            if (namespaced) {
-                if (tools.isNotEmpty()) add(buildJsonObject {
-                    put("type", "namespace")
-                    put("name", NAMESPACE)
-                    put("description", "The assistant's tools.")
-                    put("tools", buildJsonArray { tools.forEach { add(it.toJson()) } })
-                })
-            } else {
-                tools.forEach { add(it.toJson()) }
+        val out = ByteArrayOutputStream(if (tools.isEmpty()) 64 else tools.size * 384)
+        out.write('['.code)
+        var first = true
+        if (namespaced) {
+            if (tools.isNotEmpty()) {
+                out.write(NAMESPACE_PREFIX)
+                for (i in tools.indices) {
+                    if (i > 0) out.write(','.code)
+                    out.write(cachedToolSpecBytes(tools[i]))
+                }
+                out.write(NAMESPACE_SUFFIX)
+                first = false
             }
-            if (webSearch) add(WebSearch.TOOL)
+        } else {
+            for (spec in tools) {
+                if (!first) out.write(','.code)
+                first = false
+                out.write(cachedToolSpecBytes(spec))
+            }
         }
+        if (webSearch) {
+            if (!first) out.write(','.code)
+            out.write(WEB_SEARCH_TOOL_BYTES)
+        }
+        out.write(']'.code)
+        val built = out.toByteArray()
         cachedTools = CachedTools(tools, namespaced, webSearch, built)
         return built
     }
@@ -217,7 +295,7 @@ class OpenAiResponsesClient(
     }
 
     private suspend fun send(
-        body: String,
+        body: RequestBody,
         onTextDelta: (String) -> Unit,
         onSearch: (WebSearchCall) -> Unit,
     ): ModelTurn {
@@ -225,7 +303,7 @@ class OpenAiResponsesClient(
         while (true) {
             val builder = Request.Builder()
                 .url(auth.baseUrl + "responses")
-                .post(body.toRequestBody(JSON_MEDIA_TYPE))
+                .post(body)
             val sent = auth.headers()
             sent.forEach { (k, v) -> builder.header(k, v) }
             try {
@@ -289,14 +367,14 @@ class OpenAiResponsesClient(
             call.execute().use { response ->
                 listener.firstByteNs = System.nanoTime()
                 if (!response.isSuccessful) {
-                    val text = try { response.body?.string().orEmpty() } catch (e: IOException) { "" }
+                    val text = try { readBoundedUtf8(response.body.source()) } catch (_: IOException) { "" }
                     val code = errorField(text, "type")?.takeIf { it in KNOWN_CODES } ?: errorField(text, "code") ?: errorField(text, "type")
                     throw ModelException(
                         response.code, text.take(ERROR_BODY_LIMIT),
                         retryAfterMs = retryAfterMs { response.header(it) }, code = code,
                     )
                 }
-                val source = response.body?.source() ?: throw ModelException(null, "stream ended early", failure = ModelFailure.STREAM_ENDED)
+                val source = response.body.source()
                 val parser = SseParser()
                 while (true) {
                     currentCoroutineContext().ensureActive()
@@ -318,36 +396,33 @@ class OpenAiResponsesClient(
 
     /** Returns the final turn on `response.completed`, throws on failure events, else null. */
     private fun handleEvent(event: SseEvent, listener: Listener): ModelTurn? {
-        val type = event.event ?: runCatching {
-            json.parseToJsonElement(event.data).jsonObject["type"]?.jsonPrimitive?.contentOrNull
-        }.getOrNull()
+        var parsed: JsonObject? = null
+        fun payload(): JsonObject? = parsed ?: runCatching {
+            json.parseToJsonElement(event.data).jsonObject
+        }.getOrNull().also { parsed = it }
+
+        val type = event.event ?: payload()?.get("type")?.jsonPrimitive?.contentOrNull
         when (type) {
             "response.output_text.delta" -> {
-                val delta = runCatching {
-                    json.parseToJsonElement(event.data).jsonObject["delta"]?.jsonPrimitive?.contentOrNull
-                }.getOrNull()
+                val delta = payload()?.get("delta")?.jsonPrimitive?.contentOrNull
                 listener.output()
                 if (!delta.isNullOrEmpty()) listener.onTextDelta(delta)
             }
             "response.output_item.added", "response.output_item.done" -> {
                 listener.output()
-                val item = runCatching {
-                    json.parseToJsonElement(event.data).jsonObject["item"] as? JsonObject
-                }.getOrNull()
+                val item = payload()?.get("item") as? JsonObject
                 item?.let(WebSearch::parseCall)?.let { listener.search(it, done = type == "response.output_item.done") }
                 if (item != null && type == "response.output_item.done") listener.doneItems += item
             }
             // A citation the model writes in a function call's arguments (the answer it passes to finish) is reported
             // only by this event: the call's item has no annotations.
-            "response.output_text.annotation.added" -> runCatching {
-                json.parseToJsonElement(event.data).jsonObject["annotation"] as? JsonObject
-            }.getOrNull()
+            "response.output_text.annotation.added" -> (payload()?.get("annotation") as? JsonObject)
                 ?.takeIf { (it["type"] as? JsonPrimitive)?.contentOrNull == "url_citation" }
                 ?.let(WebSearch::link)?.let { listener.cited += it }
-            "response.completed" -> return parse(event.data, listener.doneItems, listener.cited)
-            "response.incomplete" -> return incomplete(event.data, listener.doneItems, listener.cited)
+            "response.completed" -> return parse(event.data, listener.doneItems, listener.cited, parsed)
+            "response.incomplete" -> return incomplete(event.data, listener.doneItems, listener.cited, parsed)
             "response.failed", "error" -> {
-                val err = failureError(event.data)
+                val err = failureError(event.data, parsed)
                 val message = (err?.get("message") as? JsonPrimitive)?.contentOrNull ?: event.data.take(ERROR_BODY_LIMIT)
                 val code = (err?.get("code") as? JsonPrimitive)?.contentOrNull ?: (err?.get("type") as? JsonPrimitive)?.contentOrNull
                 throw ModelException(null, message, code = code, afterOutput = listener.firstOutputNs != 0L)
@@ -356,8 +431,8 @@ class OpenAiResponsesClient(
         return null
     }
 
-    private fun failureError(data: String): JsonObject? = try {
-        val root = json.parseToJsonElement(data).jsonObject
+    private fun failureError(data: String, parsed: JsonObject? = null): JsonObject? = try {
+        val root = parsed ?: json.parseToJsonElement(data).jsonObject
         (root["response"] as? JsonObject)?.get("error") as? JsonObject ?: root["error"] as? JsonObject ?: root
     } catch (e: Exception) {
         null
@@ -368,32 +443,45 @@ class OpenAiResponsesClient(
      * any other reason (a content filter, ...) or nothing usable is a final error: the same request would stop the
      * same way, so it is not retried.
      */
-    private fun incomplete(data: String, streamed: List<JsonElement>, cited: List<Citation>): ModelTurn {
-        val reason = try {
-            val response = json.parseToJsonElement(data).jsonObject["response"] as? JsonObject
-            ((response?.get("incomplete_details") as? JsonObject)?.get("reason") as? JsonPrimitive)?.contentOrNull
-        } catch (e: Exception) {
+    private fun incomplete(data: String, streamed: List<JsonElement>, cited: List<Citation>, parsed: JsonObject? = null): ModelTurn {
+        val response = try {
+            decodeCompleted(data, parsed)?.response
+        } catch (_: Exception) {
             null
-        } ?: "unknown"
-        if (reason == "max_output_tokens") {
-            val turn = try { parse(data, streamed, cited) } catch (e: ModelException) { null }
+        }
+        val reason = response?.incompleteDetails?.reason ?: "unknown"
+        if (reason == "max_output_tokens" && response != null) {
+            val turn = try { parseResponse(response, streamed, cited) } catch (e: ModelException) { null }
             if (turn != null && (turn.text != null || turn.calls.isNotEmpty())) return turn
         }
         throw ModelException(200, "The model stopped early ($reason)", code = "incomplete:$reason", retryable = false, failure = ModelFailure.STOPPED_EARLY)
     }
 
+    /** Decodes only `output`, `usage`, and `incomplete_details` so echoed `tools`/`instructions` are skipped by the lexer. */
+    private fun decodeCompleted(data: String, parsed: JsonObject?): CompletedEvent? =
+        if (parsed != null) json.decodeFromJsonElement(CompletedEvent.serializer(), parsed)
+        else json.decodeFromString(CompletedEvent.serializer(), data)
+
     /**
      * [data] is the `response.completed` event payload; [streamed] stands in when its `output` is empty. [cited] are
      * the pages the stream's annotation events named.
      */
-    private fun parse(data: String, streamed: List<JsonElement>, cited: List<Citation>): ModelTurn {
+    private fun parse(data: String, streamed: List<JsonElement>, cited: List<Citation>, parsed: JsonObject? = null): ModelTurn {
+        val response = try {
+            decodeCompleted(data, parsed)?.response ?: error("missing response")
+        } catch (e: Exception) {
+            throw ModelException(200, "Failed to parse response: ${e.message}", failure = ModelFailure.BAD_RESPONSE)
+        }
+        return parseResponse(response, streamed, cited)
+    }
+
+    private fun parseResponse(root: CompletedResponse, streamed: List<JsonElement>, cited: List<Citation>): ModelTurn {
         try {
-            val root = json.parseToJsonElement(data).jsonObject.getValue("response").jsonObject
             val text = StringBuilder()
             var hasText = false
             val calls = mutableListOf<InputItem.FunctionCall>()
             val reasoning = mutableListOf<InputItem.Reasoning>()
-            val output = root["output"]?.jsonArray?.takeIf { it.isNotEmpty() } ?: JsonArray(streamed)
+            val output = root.output?.takeIf { it.isNotEmpty() } ?: JsonArray(streamed)
             for (item in output) {
                 val obj = item.jsonObject
                 when (obj["type"]?.jsonPrimitive?.contentOrNull) {
@@ -414,10 +502,10 @@ class OpenAiResponsesClient(
                     )
                 }
             }
-            val usage = (root["usage"] as? JsonObject)?.let { u ->
-                val inTok = u["input_tokens"]?.jsonPrimitive?.intOrNull
-                val outTok = u["output_tokens"]?.jsonPrimitive?.intOrNull
-                val cached = (u["input_tokens_details"] as? JsonObject)?.get("cached_tokens")?.jsonPrimitive?.intOrNull ?: 0
+            val usage = root.usage?.let { u ->
+                val inTok = u.inputTokens
+                val outTok = u.outputTokens
+                val cached = u.inputTokensDetails?.cachedTokens ?: 0
                 if (inTok != null && outTok != null) Usage(inTok, outTok, cached) else null
             }
             // Each search item carries its result URLs when the request asked for them (SEARCH_SOURCES).
@@ -443,82 +531,117 @@ class OpenAiResponsesClient(
         }
     }
 
-    private fun cachedItemJson(item: InputItem): JsonElement {
+    private fun appendItemChunks(chunks: MutableList<JsonChunk>, item: InputItem) {
         // Never retain large base64 screenshots in the per-run cache after AgentLoop drops old images.
-        if (item is InputItem.UserImage || (item is InputItem.UserText && item.images.isNotEmpty())) {
-            return item.toJson()
+        when (item) {
+            is InputItem.UserImage -> {
+                chunks += ITEM_USER_IMAGE_PREFIX
+                chunks.addDataUrlJson(item.mime, item.base64)
+                chunks += ITEM_CONTENT_SUFFIX
+                return
+            }
+            is InputItem.UserText if item.images.isNotEmpty() -> {
+                chunks += ITEM_USER_CONTENT_OPEN
+                var first = true
+                if (item.text.isNotEmpty()) {
+                    chunks += PART_INPUT_TEXT_OPEN
+                    chunks += JsonChunk.Bytes(ChunkedJsonBody.jsonStringBytes(item.text))
+                    chunks += ChunkedJsonBody.CLOSE_OBJECT
+                    first = false
+                }
+                for (image in item.images) {
+                    if (!first) chunks += ChunkedJsonBody.COMMA
+                    first = false
+                    chunks += PART_INPUT_IMAGE_OPEN
+                    chunks.addDataUrlJson(image.mime, image.base64)
+                    chunks += ChunkedJsonBody.CLOSE_OBJECT
+                }
+                chunks += ITEM_ARRAY_CLOSE
+                return
+            }
+            else -> Unit
         }
-        return synchronized(itemJsonCache) {
-            itemJsonCache[item]?.let { return it }
-            if (itemJsonCache.size >= MAX_CACHED_ITEMS) itemJsonCache.clear()
-            item.toJson().also { itemJsonCache[item] = it }
+        val bytes = synchronized(itemBytesCache) {
+            itemBytesCache[item]?.let { return@synchronized it }
+            if (itemBytesCache.size >= MAX_CACHED_ITEMS) itemBytesCache.clear()
+            item.toJsonBytes().also { itemBytesCache[item] = it }
         }
+        chunks += JsonChunk.Bytes(bytes)
     }
 
-    private fun InputItem.toJson(): JsonElement = when (this) {
-        is InputItem.UserText -> if (images.isEmpty()) message("user", "input_text", "text", text) else userWithImages(text, images)
-        is InputItem.UserImage -> message("user", "input_image", "image_url", "data:$mime;base64,$base64")
-        is InputItem.AssistantText -> message("assistant", "output_text", "text", text)
-        is InputItem.DeveloperText -> message("developer", "input_text", "text", text)
+    private fun InputItem.toJsonBytes(): ByteArray = when (this) {
+        is InputItem.UserText -> message("user", "input_text", "text", text).toString().toByteArray(Charsets.UTF_8)
+        is InputItem.AssistantText -> message("assistant", "output_text", "text", text).toString().toByteArray(Charsets.UTF_8)
+        is InputItem.DeveloperText -> message("developer", "input_text", "text", text).toString().toByteArray(Charsets.UTF_8)
         is InputItem.FunctionCall -> buildJsonObject {
             put("type", "function_call")
             put("call_id", callId)
             put("name", name)
             (extra?.get("namespace") as? JsonPrimitive)?.let { put("namespace", it) }
             put("arguments", argumentsJson)
-        }
-        is InputItem.Reasoning -> raw
+        }.toString().toByteArray(Charsets.UTF_8)
+        is InputItem.Reasoning -> raw.toString().toByteArray(Charsets.UTF_8)
         is InputItem.FunctionOutput -> buildJsonObject {
             put("type", "function_call_output")
             put("call_id", callId)
             put("output", output)
-        }
-    }
-
-    /** One user message: the text part (left out when empty), then one input_image part per image. */
-    private fun userWithImages(text: String, images: List<InputItem.UserImage>) = buildJsonObject {
-        put("role", "user")
-        put("content", buildJsonArray {
-            if (text.isNotEmpty()) {
-                add(buildJsonObject {
-                    put("type", "input_text")
-                    put("text", text)
-                })
-            }
-            for (image in images) {
-                add(buildJsonObject {
-                    put("type", "input_image")
-                    put("image_url", "data:${image.mime};base64,${image.base64}")
-                })
-            }
-        })
+        }.toString().toByteArray(Charsets.UTF_8)
+        is InputItem.UserImage -> error("UserImage streams directly")
     }
 
     private fun message(role: String, partType: String, field: String, value: String) = buildJsonObject {
         put("role", role)
-        put("content", buildJsonArray {
-            add(buildJsonObject {
-                put("type", partType)
-                put(field, value)
-            })
-        })
+        put("content", JsonArray(listOf(buildJsonObject {
+            put("type", partType)
+            put(field, value)
+        })))
     }
 
     private fun JsonObject.isOpenAiReasoning() = (this["type"] as? JsonPrimitive)?.contentOrNull == "reasoning"
 
-    private fun ToolSpec.toJson() = buildJsonObject {
-        put("type", "function")
-        put("name", name)
-        put("description", description)
-        put("parameters", parameters)
-        // Our schemas are not strict-mode compatible (optional properties, free-form batch args).
-        put("strict", false)
-    }
-
     internal companion object {
-        val JSON_MEDIA_TYPE = "application/json".toMediaType()
+        val JSON_MEDIA_TYPE = ChunkedJsonBody.JSON_MEDIA_TYPE
         private const val ENCRYPTED_REASONING = "reasoning.encrypted_content"
         private const val SEARCH_SOURCES = "web_search_call.action.sources"
+
+        private val FIELD_MODEL = ChunkedJsonBody.bytes("""{"model":""")
+        private val FIELD_INSTRUCTIONS = ChunkedJsonBody.bytes(""","instructions":""")
+        private val FIELD_INPUT_OPEN = ChunkedJsonBody.bytes(""","input":[""")
+        private val FIELD_INCLUDE_BOTH = ChunkedJsonBody.bytes(""","include":["$ENCRYPTED_REASONING","$SEARCH_SOURCES"]""")
+        private val FIELD_INCLUDE_REASONING = ChunkedJsonBody.bytes(""","include":["$ENCRYPTED_REASONING"]""")
+        private val FIELD_INCLUDE_SOURCES = ChunkedJsonBody.bytes(""","include":["$SEARCH_SOURCES"]""")
+        private val FIELD_TOOLS = ChunkedJsonBody.bytes(""","tools":""")
+        private val FIELD_STORE_STREAM = ChunkedJsonBody.bytes(""","store":false,"stream":true""")
+        private val FIELD_PARALLEL_TOOLS = ChunkedJsonBody.bytes(""","parallel_tool_calls":true""")
+        private val FIELD_REASONING_OPEN = ChunkedJsonBody.bytes(""","reasoning":{"effort":""")
+        private val FIELD_PROMPT_CACHE_KEY = ChunkedJsonBody.bytes(""","prompt_cache_key":""")
+        private val FIELD_TEXT_VERBOSITY_OPEN = ChunkedJsonBody.bytes(""","text":{"verbosity":""")
+        private val FIELD_SERVICE_TIER_PRIORITY = ChunkedJsonBody.bytes(""","service_tier":"priority"""")
+        private val ITEM_USER_IMAGE_PREFIX = ChunkedJsonBody.bytes("""{"role":"user","content":[{"type":"input_image","image_url":""")
+        private val ITEM_CONTENT_SUFFIX = ChunkedJsonBody.bytes("""}]}""")
+        private val ITEM_USER_CONTENT_OPEN = ChunkedJsonBody.bytes("""{"role":"user","content":[""")
+        private val PART_INPUT_TEXT_OPEN = ChunkedJsonBody.bytes("""{"type":"input_text","text":""")
+        private val PART_INPUT_IMAGE_OPEN = ChunkedJsonBody.bytes("""{"type":"input_image","image_url":""")
+        private val ITEM_ARRAY_CLOSE = ChunkedJsonBody.bytes("""]}""")
+        private val WEB_SEARCH_TOOL_BYTES = WebSearch.TOOL.toString().toByteArray(Charsets.UTF_8)
+        private const val MAX_CACHED_TOOL_SPECS = 256
+        private val toolSpecBytesCache = IdentityHashMap<ToolSpec, ByteArray>()
+
+        private fun cachedToolSpecBytes(spec: ToolSpec): ByteArray = synchronized(toolSpecBytesCache) {
+            toolSpecBytesCache[spec]?.let { return it }
+            if (toolSpecBytesCache.size >= MAX_CACHED_TOOL_SPECS) toolSpecBytesCache.clear()
+            buildJsonObject {
+                put("type", "function")
+                put("name", spec.name)
+                put("description", spec.description)
+                put("parameters", spec.parameters)
+                // Our schemas are not strict-mode compatible (optional properties, free-form batch args).
+                put("strict", false)
+            }.toString().toByteArray(Charsets.UTF_8).also { toolSpecBytesCache[spec] = it }
+        }
+
+        private val NAMESPACE_PREFIX = """{"type":"namespace","name":"phone","description":"The assistant's tools.","tools":[""".toByteArray(Charsets.UTF_8)
+        private val NAMESPACE_SUFFIX = "]}".toByteArray(Charsets.UTF_8)
 
         /** Error types that name the case better than the code beside them. */
         private val KNOWN_CODES = setOf("usage_limit_reached", "usage_not_included", "insufficient_quota")

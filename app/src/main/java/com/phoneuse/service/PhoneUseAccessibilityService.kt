@@ -7,8 +7,15 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.view.Display
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityWindowInfo
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import com.phoneuse.overlay.DockCard
 import com.phoneuse.log.AppLog
@@ -34,6 +41,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class PhoneUseAccessibilityService : AccessibilityService() {
@@ -41,6 +49,17 @@ class PhoneUseAccessibilityService : AccessibilityService() {
     val idleWaiter = IdleWaiter { SystemClock.uptimeMillis() }
     private var debugReceiver: BroadcastReceiver? = null
     private var packageReceiver: BroadcastReceiver? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+    @Volatile
+    private var cachedDisplayBounds: Rect? = null
+    @Volatile
+    private var cachedEdgeGuardEdges: EdgeGuard.Edges? = null
+    private var lastDisplayRotation: Int = -1
+    private var lastDisplayPhysW: Int = -1
+    private var lastDisplayPhysH: Int = -1
+    private var knownWindowIds: Set<Int> = emptySet()
+    @Volatile
+    private var ignoredWindowsStale: Boolean = true
     private val probes by lazy { DebugProbes(this) }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -59,6 +78,8 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         _connected.value = true
+        refreshDisplayBounds()
+        registerDisplayListener()
         rebuildOverlay()
         debugReceiver?.let { runCatching { unregisterReceiver(it) } }
         debugReceiver = null
@@ -68,6 +89,64 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         refreshIgnoredWindows()
         connections.incrementAndGet()
         AppLog.i(LOG) { "the accessibility service connected (time ${connections.get()} in this process)" }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        refreshDisplayBounds()
+    }
+
+    /** Cached display bounds invalidated by DisplayListener/configuration changes, avoiding per-call WindowMetrics IPC. */
+    internal fun displayBounds(): Rect = cachedDisplayBounds ?: refreshDisplayBounds()
+
+    /** Cached system-gesture edge strips, invalidated alongside [displayBounds] to avoid per-gesture WindowMetrics IPC. */
+    internal fun edgeGuardEdges(): EdgeGuard.Edges = cachedEdgeGuardEdges ?: run {
+        refreshDisplayBounds()
+        cachedEdgeGuardEdges!!
+    }
+
+    private fun refreshDisplayBounds(): Rect {
+        val metrics = (getSystemService(Context.WINDOW_SERVICE) as WindowManager).currentWindowMetrics
+        val b = Rect(metrics.bounds)
+        cachedDisplayBounds = b
+        val gestures = metrics.windowInsets.getInsets(WindowInsets.Type.systemGestures())
+        val density = resources.displayMetrics.density
+        cachedEdgeGuardEdges = EdgeGuard.Edges(
+            b.width(),
+            b.height(),
+            side = maxOf(gestures.left, gestures.right, (EDGE_SIDE_DP * density).toInt()),
+            top = maxOf(gestures.top, (EDGE_TOP_DP * density).toInt()),
+            bottom = maxOf(gestures.bottom, (EDGE_BOTTOM_DP * density).toInt()),
+        )
+        return b
+    }
+
+    private fun registerDisplayListener() {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        displayListener?.let { runCatching { dm.unregisterDisplayListener(it) } }
+        val initial = dm.getDisplay(Display.DEFAULT_DISPLAY)
+        lastDisplayRotation = initial?.rotation ?: -1
+        lastDisplayPhysW = initial?.mode?.physicalWidth ?: -1
+        lastDisplayPhysH = initial?.mode?.physicalHeight ?: -1
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId != Display.DEFAULT_DISPLAY) return
+                val d = dm.getDisplay(Display.DEFAULT_DISPLAY)
+                val rot = d?.rotation ?: -1
+                val pw = d?.mode?.physicalWidth ?: -1
+                val ph = d?.mode?.physicalHeight ?: -1
+                // Ignore LTPO refresh-rate / brightness shifts where rotation and physical dimensions did not change.
+                if (rot == lastDisplayRotation && pw == lastDisplayPhysW && ph == lastDisplayPhysH && cachedDisplayBounds != null) return
+                lastDisplayRotation = rot
+                lastDisplayPhysW = pw
+                lastDisplayPhysH = ph
+                refreshDisplayBounds()
+            }
+        }
+        dm.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        displayListener = listener
     }
 
     /**
@@ -83,7 +162,8 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         liveBubbleJob = scope.launch {
             combine(AppGraph.live.state, AppGraph.liveScreenVisible) { state, visible ->
                 state.active to (state.active && !visible)
-            }.distinctUntilChanged().collect { (_, show) ->
+            }.distinctUntilChanged().collect { (active, show) ->
+                if (active) refreshIgnoredWindowsIfStale()
                 if (show) liveBubble?.show() else liveBubble?.hide()
                 overlay?.refreshLiveState()
             }
@@ -111,14 +191,36 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         if (instance === this) _connected.value = false
     }
 
+    private fun isAutomationActive(): Boolean = AppGraph.runner.running.value || AppGraph.live.state.value.active
+
+    internal fun refreshIgnoredWindowsIfStale() {
+        if (ignoredWindowsStale) refreshIgnoredWindows()
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val e = event ?: return
         val type = e.eventType
         logEvent(e)
-        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED && !(e.packageName == null && idleWaiter.isOwnWindowChange()))
-        ) {
-            refreshIgnoredWindows()
+        val ownPkg = e.packageName?.toString() == packageName
+        val isWindowTrigger = !ownPkg && (
+            type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED && !(e.packageName == null && idleWaiter.isOwnWindowChange()))
+            )
+        if (isWindowTrigger) {
+            if (!isAutomationActive()) {
+                ignoredWindowsStale = true
+            } else if (shouldRefreshIgnoredWindows(
+                    eventType = type,
+                    windowId = e.windowId,
+                    ownPackage = false,
+                    automationActive = true,
+                    handoffActive = overlay?.isHandoffActive == true,
+                    stale = ignoredWindowsStale,
+                    knownWindowIds = knownWindowIds,
+                )
+            ) {
+                refreshIgnoredWindows()
+            }
         }
         // IdleWaiter keeps only the event types that mean the app's screen changed.
         idleWaiter.onEvent(e.packageName, type, e.windowId, e.className)
@@ -192,8 +294,10 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         val screenArea = m.widthPixels.toLong() * m.heightPixels
         val r = Rect()
         val ignored = HashSet<Int>()
+        val known = HashSet<Int>(ws.size * 2)
         val keyboard = ArrayList<com.phoneuse.screen.Bounds>()
         for (w in ws) {
+            known.add(w.id)
             val noise = when (w.type) {
                 AccessibilityWindowInfo.TYPE_INPUT_METHOD -> {
                     w.getBoundsInScreen(r)
@@ -212,6 +316,8 @@ class PhoneUseAccessibilityService : AccessibilityService() {
             }
             if (noise) ignored.add(w.id)
         }
+        knownWindowIds = known
+        ignoredWindowsStale = false
         idleWaiter.ignoredWindows = ignored
         idleWaiter.keyboardChanged(keyboard)
         overlay?.onHandoffWindowsChanged(ws)
@@ -229,6 +335,8 @@ class PhoneUseAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         AppLog.i(LOG) { "the accessibility service is destroyed" }
         clear()
+        controller.close()
+        if (instance == null) GpuScaler.release()
         scope.cancel()
         super.onDestroy()
     }
@@ -245,6 +353,14 @@ class PhoneUseAccessibilityService : AccessibilityService() {
     private fun clear() {
         destroyOverlays()
         controller.overlay = null
+        displayListener?.let {
+            runCatching { (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(it) }
+        }
+        displayListener = null
+        cachedDisplayBounds = null
+        cachedEdgeGuardEdges = null
+        knownWindowIds = emptySet()
+        ignoredWindowsStale = true
         debugReceiver?.let { runCatching { unregisterReceiver(it) } }
         debugReceiver = null
         packageReceiver?.let { runCatching { unregisterReceiver(it) } }
@@ -361,7 +477,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
                     Log.w(TAG, "DEBUG_SHOT: screenshot failed")
                 } else {
                     val file = File(getExternalFilesDir(null), "pu_shot.jpg")
-                    file.writeBytes(bytes)
+                    withContext(Dispatchers.IO) { file.writeBytes(bytes) }
                     Log.d(TAG, "DEBUG_SHOT: wrote ${file.absolutePath} (${bytes.size} bytes)")
                 }
                 return
@@ -484,6 +600,28 @@ class PhoneUseAccessibilityService : AccessibilityService() {
 
         /** A system window under 1/this of the screen is a bar, not a panel the user looks at. */
         private const val SMALL_SYSTEM_WINDOW = 4
+
+        /** Minimum system gesture strip widths in dp (Samsung's back strip can be wide). */
+        internal const val EDGE_SIDE_DP = 40
+        internal const val EDGE_TOP_DP = 48
+        internal const val EDGE_BOTTOM_DP = 56
+
+        /** Pure gating decision for main-thread [refreshIgnoredWindows] Binder IPCs, unit-tested without Android. */
+        internal fun shouldRefreshIgnoredWindows(
+            eventType: Int,
+            windowId: Int,
+            ownPackage: Boolean,
+            automationActive: Boolean,
+            handoffActive: Boolean,
+            stale: Boolean,
+            knownWindowIds: Set<Int>,
+        ): Boolean {
+            if (ownPackage || !automationActive) return false
+            if (stale || handoffActive) return true
+            if (eventType == IdleWaiter.TYPE_WINDOWS_CHANGED) return true
+            if (eventType != IdleWaiter.TYPE_WINDOW_STATE_CHANGED) return false
+            return windowId == -1 || windowId !in knownWindowIds
+        }
 
         /** Times a connection came up (onServiceConnected on any instance); a change means a fresh token. */
         val connections = java.util.concurrent.atomic.AtomicInteger(0)

@@ -31,13 +31,13 @@ data class LiveUiState(
     val liveModel: String = DEFAULT_LIVE_MODEL,
     val liveVoice: String = DEFAULT_LIVE_VOICE,
     val muted: Boolean = false,
-    val micLevel: Float = 0f,
-    val speakerLevel: Float = 0f,
     val activity: String? = null,
     val pendingApproval: String? = null,
     val transcript: List<LiveTranscriptLine> = emptyList(),
     val error: String? = null,
     val elapsedSeconds: Int = 0,
+    /** Wall-clock ms when the current call first connected (0 while disconnected); drives leaf clock without 1 Hz state ticks. */
+    val connectedAtMs: Long = 0L,
     val connected: Boolean = false,
 ) {
     val active: Boolean
@@ -46,6 +46,9 @@ data class LiveUiState(
 
 interface LiveSessionController {
     val state: StateFlow<LiveUiState>
+
+    /** Loudness of the mic, 0..1. Apart from [state], as it moves many times a second and [state] redraws whole screens. */
+    val micLevel: StateFlow<Float>
     fun start(conversationId: Long? = null)
     fun stop()
     fun setMuted(muted: Boolean)
@@ -58,6 +61,7 @@ interface LiveSessionController {
 
 object NoOpLiveSessionController : LiveSessionController {
     override val state: StateFlow<LiveUiState> = MutableStateFlow(LiveUiState())
+    override val micLevel: StateFlow<Float> = MutableStateFlow(0f)
     override fun start(conversationId: Long?) = Unit
     override fun stop() = Unit
     override fun setMuted(muted: Boolean) = Unit
@@ -73,6 +77,8 @@ data class LiveToolDeclaration(
     val description: String,
     val parametersSchema: JsonObject,
     val nonBlocking: Boolean = false,
+    /** The model waits for the result. Has to be said: current Live models go on without it by default. */
+    val blocking: Boolean = false,
 )
 
 data class LiveSetupConfig(
@@ -123,6 +129,8 @@ sealed interface LiveServerEvent {
     data class ToolCallCancellation(val ids: List<String>) : LiveServerEvent
     data class GoAway(val timeLeft: String?) : LiveServerEvent
     data class SessionResumptionUpdate(val newHandle: String?, val resumable: Boolean) : LiveServerEvent
+    /** What Gemini counted for its last answer; [promptTokens] is everything it read for it, older turns included. */
+    data class Usage(val promptTokens: Int, val responseTokens: Int, val totalTokens: Int) : LiveServerEvent
     data class Closed(val code: Int, val reason: String, val explanation: String) : LiveServerEvent
 }
 
@@ -131,14 +139,24 @@ interface LiveTransport {
     val isOpen: Boolean
     suspend fun connect(apiKey: String, config: LiveSetupConfig)
     fun sendAudioPcm16(pcm16kMono: ByteArray)
+    fun sendAudioPcm16(pcm16kMono: ByteArray, length: Int) =
+        sendAudioPcm16(if (length == pcm16kMono.size) pcm16kMono else pcm16kMono.copyOf(length))
+
+    /** The mic pauses: Gemini takes what it has heard as finished. */
+    fun sendAudioStreamEnd()
+
+    /** These are false when the connection did not take it; true is no proof that it arrived. */
     fun sendImageJpeg(jpeg: ByteArray): Boolean
-    fun sendClientText(text: String, turnComplete: Boolean = true)
-    fun sendToolResponse(response: LiveToolResponse)
+    fun sendClientText(text: String, turnComplete: Boolean = true): Boolean
+    fun sendToolResponse(response: LiveToolResponse): Boolean
     fun close()
 }
 
 interface LiveAudioIO {
     fun start(onMicPcm16k: (pcm: ByteArray, level: Float) -> Unit)
+
+    /** Starts audio capture with an error callback fired if the microphone dies permanently mid-call. */
+    fun start(onMicPcm16k: (pcm: ByteArray, level: Float) -> Unit, onAudioError: (String) -> Unit) = start(onMicPcm16k)
     fun playPcm24k(pcm24kMono: ByteArray)
     fun flushPlayback()
     fun setMuted(muted: Boolean)
@@ -151,6 +169,8 @@ interface LiveAudioIO {
 interface LiveForegroundHost {
     fun start(onHangUp: () -> Unit)
     fun updateStatus(text: String)
+    /** Toggles Wi-Fi low-latency lock; default no-op for test doubles. */
+    fun setLowLatency(active: Boolean) = Unit
     fun stop()
 }
 

@@ -33,6 +33,32 @@ private const val TAG = "LiveCallService"
 class LiveCallService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var openIntent: PendingIntent? = null
+    private var hangUpIntent: PendingIntent? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(CHANNEL, tr("Live calls", "라이브 통화"), NotificationManager.IMPORTANCE_LOW).apply {
+                description = tr("Shown while you're on a call with VD Live", "VD Live와 통화하는 동안 표시돼요")
+                setShowBadge(false)
+            },
+        )
+        openIntent = PendingIntent.getActivity(
+            this,
+            OPEN_REQUEST,
+            Intent(this, MainActivity::class.java)
+                .setAction(ACTION_OPEN)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        hangUpIntent = PendingIntent.getBroadcast(
+            this,
+            HANG_UP_REQUEST,
+            Intent(this, LiveCallHangUpReceiver::class.java).setAction(LiveCallHangUpReceiver.ACTION_HANG_UP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -72,16 +98,25 @@ class LiveCallService : Service() {
                         acquire(MAX_CALL_MS)
                     }
             }
-            if (wifiLock == null) {
-                wifiLock = applicationContext.getSystemService(WifiManager::class.java)
-                    .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "vd:live-call")
-                    .apply {
-                        setReferenceCounted(false)
-                        acquire()
-                    }
-            }
+            applyLowLatency()
         } catch (e: Exception) {
             Log.w(TAG, "couldn't keep the phone awake: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun applyLowLatency() {
+        try {
+            if (lowLatency) {
+                val lock = wifiLock ?: applicationContext.getSystemService(WifiManager::class.java)
+                    .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "vd:live-call")
+                    .apply { setReferenceCounted(false) }
+                    .also { wifiLock = it }
+                if (!lock.isHeld) lock.acquire()
+            } else {
+                wifiLock?.takeIf { it.isHeld }?.release()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "couldn't update the Wi-Fi lock: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -94,13 +129,7 @@ class LiveCallService : Service() {
     }
 
     private fun notification(): Notification {
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, tr("Live calls", "라이브 통화"), NotificationManager.IMPORTANCE_LOW).apply {
-                description = tr("Shown while you're on a call with VD Live", "VD Live와 통화하는 동안 표시돼요")
-                setShowBadge(false)
-            },
-        )
-        val open = PendingIntent.getActivity(
+        val open = openIntent ?: PendingIntent.getActivity(
             this,
             OPEN_REQUEST,
             Intent(this, MainActivity::class.java)
@@ -108,7 +137,7 @@ class LiveCallService : Service() {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val hangUp = PendingIntent.getBroadcast(
+        val hangUp = hangUpIntent ?: PendingIntent.getBroadcast(
             this,
             HANG_UP_REQUEST,
             Intent(this, LiveCallHangUpReceiver::class.java).setAction(LiveCallHangUpReceiver.ACTION_HANG_UP),
@@ -148,11 +177,13 @@ class LiveCallService : Service() {
         @Volatile private var onHangUp: (() -> Unit)? = null
         @Volatile private var status = ""
         @Volatile private var startedAt = 0L
+        @Volatile private var lowLatency = true
 
         internal fun begin(context: Context, onHangUp: () -> Unit) {
             this.onHangUp = onHangUp
             status = tr("Connecting…", "연결 중…")
             startedAt = System.currentTimeMillis()
+            lowLatency = true
             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 Log.w(TAG, "no microphone permission, so no call service")
                 return
@@ -171,6 +202,12 @@ class LiveCallService : Service() {
             status = text
             // On the main thread, where the service also ends, so an update can't bring back a finished call's notification.
             main.post { instance?.showStatus() }
+        }
+
+        internal fun setLowLatency(active: Boolean) {
+            if (active == lowLatency) return
+            lowLatency = active
+            main.post { instance?.applyLowLatency() }
         }
 
         internal fun end(context: Context) {
@@ -202,5 +239,6 @@ class LiveCallHangUpReceiver : BroadcastReceiver() {
 class AndroidLiveForegroundHost(private val context: Context) : LiveForegroundHost {
     override fun start(onHangUp: () -> Unit) = LiveCallService.begin(context.applicationContext, onHangUp)
     override fun updateStatus(text: String) = LiveCallService.update(text)
+    override fun setLowLatency(active: Boolean) = LiveCallService.setLowLatency(active)
     override fun stop() = LiveCallService.end(context.applicationContext)
 }

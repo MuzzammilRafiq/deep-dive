@@ -30,6 +30,7 @@ import com.phoneuse.phone.SmsTool
 import com.phoneuse.screen.ScreenSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Proxy
 import java.security.MessageDigest
@@ -85,6 +86,18 @@ class ToolSpecsPinTest {
         assertEquals(BARE_HASH, hash(specs))
     }
 
+    @Test fun inlineRiskEnabledReattachesRiskPropsOnAllJudgedTools() {
+        val off = ToolExecutor(device(), FakeUserGate(), inlineRisk = false).specs.associateBy { it.name }
+        val on = ToolExecutor(device(), FakeUserGate(), inlineRisk = true).specs.associateBy { it.name }
+        assertEquals(off.keys, on.keys)
+        for (tool in RiskJudge.JUDGED_TOOLS) {
+            val offProps = off.getValue(tool).parameters.toString()
+            val onProps = on.getValue(tool).parameters.toString()
+            assertFalse("$tool off omits risk", "\"risk\"" in offProps)
+            assertTrue("$tool on includes risk", "\"risk\"" in onProps)
+        }
+    }
+
     private companion object {
         val BARE_NAMES = listOf(
             "tap", "long_press", "type_text", "scroll", "swipe", "drag", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "list_apps",
@@ -106,7 +119,7 @@ class ToolSpecsPinTest {
             "flashlight", "set_volume", "media_control", "device_status", "recent_calls", "add_contact",
             "note_outcome",
         )
-        const val BARE_HASH = "a16861adbf5be620c37002f5666dbadbea05f6439cdb08df6ab4c222a0a73c49"
-        const val FULL_HASH = "fba3dcb09833a3793534a9d88b53d1a17493debbc6542fd7282d28d0eadad947"
+        const val BARE_HASH = "6a03a71f7812d2eaa024ea6c8e558dc28054a08af839f7c09990adc3c57b109b"
+        const val FULL_HASH = "42f2a247528ac8a99e0c41fe53afe018da6196a05532ff4fcc07ad96df0e9391"
     }
 }

@@ -1,59 +1,100 @@
 package com.phoneuse.app
 
 import android.content.Context
+import com.phoneuse.chat.AttachmentFiles
+import com.phoneuse.chat.ChatDb
 import com.phoneuse.chat.ChatRepository
 import com.phoneuse.chat.Retention
-import com.phoneuse.service.SettleSpeed
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import com.phoneuse.chat.SqliteChatRepository
 import com.phoneuse.chat.SqliteConversationSearch
 import com.phoneuse.files.AttachmentStore
-import com.phoneuse.live.AndroidMediaSound
 import com.phoneuse.live.AndroidLiveForegroundHost
+import com.phoneuse.live.AndroidMediaSound
 import com.phoneuse.live.GeminiLiveClient
 import com.phoneuse.live.GeminiLiveController
 import com.phoneuse.live.LiveAudioEngine
 import com.phoneuse.live.LiveSessionController
-import com.phoneuse.live.NoOpLiveSessionController
 import com.phoneuse.live.MediaMute
+import com.phoneuse.live.NoOpLiveSessionController
 import com.phoneuse.log.AppLog
 import com.phoneuse.log.HttpLog
 import com.phoneuse.log.Log
 import com.phoneuse.memory.SqliteMemoryStore
+import com.phoneuse.service.SettleSpeed
 import com.phoneuse.usage.UsageStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 /** Process-wide singletons, initialised once from PhoneUseApp.onCreate. */
 object AppGraph {
+    private lateinit var appContext: Context
+    @Volatile private var initialized = false
+
     lateinit var settings: SettingsStore
         private set
-    lateinit var http: OkHttpClient
-        private set
-    lateinit var chats: ChatRepository
-        private set
-    lateinit var runner: AgentRunner
-        private set
-    var live: LiveSessionController = NoOpLiveSessionController
-        private set
-    lateinit var usage: UsageStore
-        private set
+
+    val http: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(180, TimeUnit.SECONDS)
+            .addInterceptor(HttpLog.interceptor)
+            .eventListenerFactory(HttpLog.events)
+            .build()
+    }
+
+    private val sqliteChats: SqliteChatRepository by lazy { SqliteChatRepository(appContext) }
+    val chats: ChatRepository get() = sqliteChats
+
+    val usage: UsageStore by lazy { UsageStore(appContext) }
 
     /** User memories and app tips, in chat.db. */
-    lateinit var memories: SqliteMemoryStore
-        private set
+    val memories: SqliteMemoryStore by lazy { SqliteMemoryStore(appContext) }
+
+    val runner: AgentRunner by lazy {
+        AgentRunner(
+            appContext,
+            settings,
+            http,
+            chats,
+            uiVisible,
+            usage,
+            memories,
+            memories,
+            SqliteConversationSearch(appContext),
+            routes = memories,
+        )
+    }
+
+    private val liveController: LiveSessionController by lazy {
+        GeminiLiveController(
+            context = appContext,
+            settings = settings,
+            runner = runner,
+            chats = chats,
+            // Speaker playback defaults to off (silent text-only replies), so skip Base64-decoding incoming audio PCM.
+            transportFactory = { GeminiLiveClient(http, decodeAudio = false) },
+            audioFactory = { LiveAudioEngine(appContext) },
+            foregroundHost = AndroidLiveForegroundHost(appContext),
+        )
+    }
+
+    val live: LiveSessionController
+        get() = if (initialized) liveController else NoOpLiveSessionController
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -76,28 +117,26 @@ object AppGraph {
 
     fun init(context: Context) {
         val app = context.applicationContext
+        appContext = app
         settings = SettingsStore(app)
-        scope.launch { logSettings() }
-        // Runs at every start and does nothing once they are gone; a failure just tries again next start.
-        scope.launch { runCatching { settings.dropRetiredSecrets() } }
-        scope.launch { runCatching { settings.dropRetiredPrefs() } }
-        scope.launch { runCatching { dropRetiredFiles(app) } }
+        initialized = true
         // A failed read falls back to the system theme, and so does a read that takes too long: the activity holds
         // its first frame until this is known, so it must never stay null.
         val theme = MutableStateFlow<ThemeMode?>(null)
-        themeMode = theme
-        scope.launch {
-            settings.themeMode
-                .catch { e ->
-                    Log.w("AppGraph", "reading the theme failed", e)
-                    emit(ThemeMode.SYSTEM)
-                }
-                .collect { theme.value = it }
-        }
         val size = MutableStateFlow<FontSize?>(null)
+        themeMode = theme
         fontSize = size
-        scope.launch {
-            settings.fontSize.catch { emit(FontSize.DEFAULT) }.collect { size.value = it }
+        // Single DataStore pass for both theme and text size off the main thread.
+        scope.launch(Dispatchers.IO) {
+            settings.appearance
+                .catch { e ->
+                    Log.w("AppGraph", "reading the appearance failed", e)
+                    emit(ThemeMode.SYSTEM to FontSize.DEFAULT)
+                }
+                .collect { (t, s) ->
+                    theme.value = t
+                    size.value = s
+                }
         }
         scope.launch {
             delay(THEME_WAIT_MS)
@@ -108,71 +147,64 @@ object AppGraph {
         scope.launch {
             settings.controlSpeed.catch { emit(ControlSpeed.NORMAL) }.collect { SettleSpeed.scale = it.waitScale }
         }
-        http = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .callTimeout(180, TimeUnit.SECONDS)
-            .addInterceptor(HttpLog.interceptor)
-            .eventListenerFactory(HttpLog.events)
-            .build()
-        val sqliteChats = SqliteChatRepository(app)
-        chats = sqliteChats
-        // Attachment images no message refers to (lost drafts, failed starts) are removed once a day old.
-        scope.launch {
-            try {
-                AttachmentStore(app).sweep(sqliteChats.attachmentFiles())
-            } catch (e: Exception) {
-                Log.w("AppGraph", "attachment sweep failed", e)
-            }
-        }
-        // Notification history past its 7 days goes even when no notification arrives (access revoked).
-        scope.launch {
-            try {
-                com.phoneuse.phone.NotificationStore.get(app).prune()
-            } catch (e: Exception) {
-                Log.w("AppGraph", "notification prune failed", e)
-            }
-        }
-        usage = UsageStore(app)
-        memories = SqliteMemoryStore(app)
-        runner = AgentRunner(app, settings, http, chats, uiVisible, usage, memories, memories, SqliteConversationSearch(app), routes = memories)
-        live = GeminiLiveController(
-            context = app,
-            settings = settings,
-            runner = runner,
-            chats = chats,
-            // Speaker playback defaults to off (silent text-only replies), so skip Base64-decoding incoming audio PCM.
-            transportFactory = { GeminiLiveClient(http, decodeAudio = false) },
-            audioFactory = { LiveAudioEngine(app) },
-            foregroundHost = AndroidLiveForegroundHost(app),
-        )
-        // Offload non-UI-critical subsystem initialization from Application.onCreate() so first frame is immediate.
-        scope.launch {
+        // Pre-warm OkHttp, AgentRunner (which clears stale notifications), and Live controller off the main thread.
+        scope.launch(Dispatchers.IO) {
+            try { http } catch (e: Exception) { Log.w("AppGraph", "http init failed", e) }
+            try { runner } catch (e: Exception) { Log.w("AppGraph", "runner init failed", e) }
+            try { liveController } catch (e: Exception) { Log.w("AppGraph", "live init failed", e) }
             try { MediaMute(AndroidMediaSound(app)).giveBack() } catch (e: Exception) { Log.w("AppGraph", "media mute restore failed", e) }
         }
-        // A run the previous process died in left its question unanswered: say so in that conversation.
         val startedAt = System.currentTimeMillis()
-        scope.launch {
+        // Stagger non-UI-critical startup housekeeping so first-frame DataStore/Compose load has zero I/O contention.
+        scope.launch(Dispatchers.IO) {
+            delay(HOUSEKEEPING_DELAY_MS)
             try {
-                ConversationStart.markInterrupted(
-                    sqliteChats, startedAt,
-                    com.phoneuse.i18n.tr(
-                        "This request was interrupted (the app stopped) and may not have finished.",
-                        "앱이 멈춰서 이 요청이 중간에 끊겼어요. 끝나지 않았을 수 있어요.",
-                    ),
-                )
+                settings.runRetiredCleanupOnce {
+                    dropRetiredFiles(app)
+                    usage.dropRetiredKv()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w("AppGraph", "marking interrupted runs failed", e)
+                Log.w("AppGraph", "retired cleanup failed", e)
+            }
+            val attachDir = File(app.filesDir, AttachmentFiles.DIR)
+            if (attachDir.isDirectory && attachDir.list()?.isNotEmpty() == true) {
+                try {
+                    AttachmentStore(app).sweep(sqliteChats.attachmentFiles())
+                } catch (e: Exception) {
+                    Log.w("AppGraph", "attachment sweep failed", e)
+                }
+            }
+            if (app.getDatabasePath(ChatDb.NAME).exists()) {
+                try {
+                    com.phoneuse.phone.NotificationStore.get(app).prune()
+                } catch (e: Exception) {
+                    Log.w("AppGraph", "notification prune failed", e)
+                }
+                try {
+                    ConversationStart.markInterrupted(
+                        sqliteChats, startedAt,
+                        com.phoneuse.i18n.tr(
+                            "This request was interrupted (the app stopped) and may not have finished.",
+                            "앱이 멈춰서 이 요청이 중간에 끊겼어요. 끝나지 않았을 수 있어요.",
+                        ),
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w("AppGraph", "marking interrupted runs failed", e)
+                }
             }
         }
-        // Settings "대화 기록 보관": prune now and then once a day while the process lives, and again on a change.
+        scope.launch { logSettings() }
+        // Settings "대화 기록 보관": prune after startup delay and then once a day while the process lives, and on change.
         scope.launch {
+            delay(HOUSEKEEPING_DELAY_MS)
             settings.retentionDays.catch { emit(0) }.distinctUntilChanged().collectLatest { days ->
+                if (days <= 0) return@collectLatest
                 while (true) {
-                    pruneConversations(app, days)
+                    if (app.getDatabasePath(ChatDb.NAME).exists()) pruneConversations(app, days)
                     delay(DAY_MS)
                 }
             }
@@ -181,8 +213,8 @@ object AppGraph {
 
     /** What routines, nudges, widgets and the map kept on disk before those features were removed. */
     private fun dropRetiredFiles(app: Context) {
-        for (name in listOf("routines.json", "nudges.json", "asks.json")) java.io.File(app.filesDir, name).delete()
-        for (name in listOf("osmdroid", "camera")) java.io.File(app.cacheDir, name).deleteRecursively()
+        for (name in listOf("routines.json", "nudges.json", "asks.json")) File(app.filesDir, name).delete()
+        for (name in listOf("osmdroid", "camera")) File(app.cacheDir, name).deleteRecursively()
         for (name in listOf("nudges", "widget_brief", "widget_tiles", "alarm_voice")) app.deleteSharedPreferences(name)
     }
 
@@ -190,6 +222,10 @@ object AppGraph {
     private suspend fun logSettings() {
         var before: Map<String, String>? = null
         settings.forLog.catch { Log.w("AppGraph", "reading the settings for the log failed", it) }.collect { now ->
+            if (!AppLog.on) {
+                before = null
+                return@collect
+            }
             val old = before
             before = now
             if (old == null) {
@@ -201,6 +237,7 @@ object AppGraph {
     }
 
     private const val THEME_WAIT_MS = 1_500L
+    private const val HOUSEKEEPING_DELAY_MS = 400L
     private const val DAY_MS = 24 * 60 * 60 * 1000L
 
     /** The running task's conversation; retention never deletes it from under the run. */

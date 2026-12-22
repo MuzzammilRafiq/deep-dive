@@ -5,6 +5,8 @@ import android.app.NotificationManager
 import android.content.Context
 import com.phoneuse.chat.ChatDb
 import com.phoneuse.chat.ChatDbSchema
+import com.phoneuse.chat.SqliteChatRepository
+import com.phoneuse.log.LogRedact
 import com.phoneuse.log.LogSetup
 import com.phoneuse.phone.NotificationStore
 import kotlinx.coroutines.CancellationException
@@ -27,7 +29,9 @@ object FullWipe {
         runParts(
             listOf(
                 tr("Chats", "대화") to {
-                    for (c in AppGraph.chats.conversations().first()) AppGraph.chats.delete(c.id)
+                    val chats = AppGraph.chats
+                    val ids = chats.conversations().first().map { it.id }
+                    if (chats is SqliteChatRepository) chats.deleteAll(ids) else ids.forEach { chats.delete(it) }
                 },
                 tr("Notification history", "알림 기록") to { NotificationStore.get(app).clear() },
                 tr("Usage", "사용량") to { AppGraph.usage.clear() },
@@ -40,7 +44,10 @@ object FullWipe {
                     if (p.about.isNotEmpty()) AppGraph.settings.setPersonalization(p.copy(about = ""))
                 },
                 tr("Notifications", "알림") to { app.getSystemService(NotificationManager::class.java)?.cancelAll() },
-                tr("Logs", "로그") to { LogSetup.clear(app) },
+                tr("Logs", "로그") to {
+                    LogSetup.clear(app)
+                    LogRedact.clear()
+                },
                 // Last, after every delete: deleted text leaves the full-text segments and the free pages.
                 tr("Storage cleanup", "저장 공간 정리") to {
                     val db = ChatDb.get(app).writable

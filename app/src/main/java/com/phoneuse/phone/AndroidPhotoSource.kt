@@ -95,10 +95,18 @@ class AndroidPhotoSource(private val context: Context) : PhotoSource {
         if (!isPhotoUri(uri)) return null
         return try {
             val thumb = resolver.loadThumbnail(Uri.parse(uri), Size(maxEdge, maxEdge), null)
-            val (w, h) = ImageDownscaler.targetSize(thumb.width, thumb.height, maxEdge)
-            val sized = if (w == thumb.width && h == thumb.height) thumb else Bitmap.createScaledBitmap(thumb, w, h, true)
-            ByteArrayOutputStream().also { sized.compress(Bitmap.CompressFormat.JPEG, ImageDownscaler.JPEG_QUALITY, it) }.toByteArray()
-        } catch (e: IOException) {
+            var sized: Bitmap? = null
+            try {
+                val (w, h) = ImageDownscaler.targetSize(thumb.width, thumb.height, maxEdge)
+                sized = if (w == thumb.width && h == thumb.height) thumb else Bitmap.createScaledBitmap(thumb, w, h, true)
+                ByteArrayOutputStream().also { sized.compress(Bitmap.CompressFormat.JPEG, ImageDownscaler.JPEG_QUALITY, it) }.toByteArray()
+            } finally {
+                if (sized != null && sized !== thumb) sized.recycle()
+                thumb.recycle()
+            }
+        } catch (_: IOException) {
+            null
+        } catch (_: RuntimeException) {
             null
         }
     }

@@ -34,7 +34,9 @@ object JwtSignature {
     fun verifies(jwt: String, jwks: JsonObject): Boolean = try {
         val parts = jwt.split('.')
         val header = Json.parseToJsonElement(base64Url(parts[0]).toString(Charsets.UTF_8)).jsonObject
-        val keys = (jwks["keys"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>().filter { it.text("kty") == "RSA" }
+        val keys = (jwks["keys"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>().filter {
+            it.text("kty") == "RSA" && (it.text("use") == null || it.text("use") == "sig")
+        }
         val kid = header.text("kid")
         val key = if (kid != null) keys.firstOrNull { it.text("kid") == kid } else keys.singleOrNull()
         if (parts.size != 3 || header.text("alg") != "RS256" || key == null) {

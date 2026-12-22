@@ -118,7 +118,10 @@ internal class PhoneModule(
                     val hour = args.int("hour") ?: throw IllegalArgumentException("hour required")
                     val minute = args.int("minute") ?: throw IllegalArgumentException("minute required")
                     val days = days(args)
-                    val result = a.alarms!!.set(hour, minute, args.str("label").orEmpty(), days,
+                    val label = args.str("label").orEmpty()
+                    // Keep on caller context (like "call"): onRequested emits ActionFact on the Flow collector's dispatcher.
+                    val result = a.alarms!!.set(
+                        hour, minute, label, days,
                         onRequested = { context.recordFact(ActionFact.Native(PhoneOutcome.alarmRequested)) },
                     ) { summary ->
                         userAskedAlarm() || gate!!.confirm(RiskCategory.CHANGE, summary)
@@ -127,7 +130,8 @@ internal class PhoneModule(
                 }
                 "set_timer" -> {
                     val seconds = args.int("seconds") ?: throw IllegalArgumentException("seconds required")
-                    reply(a.alarms!!.timer(seconds, args.str("label").orEmpty()) { userAskedTimer() || gate!!.confirm(RiskCategory.CHANGE, it) })
+                    val label = args.str("label").orEmpty()
+                    reply(a.alarms!!.timer(seconds, label) { userAskedTimer() || gate!!.confirm(RiskCategory.CHANGE, it) })
                 }
                 "photos_find" -> {
                     val near = (args["near"] as? JsonObject)?.let {

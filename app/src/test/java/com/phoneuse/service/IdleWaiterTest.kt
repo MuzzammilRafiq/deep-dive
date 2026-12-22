@@ -514,4 +514,123 @@ class IdleWaiterTest {
         w.onEvent("com.launcher", IdleWaiter.TYPE_WINDOW_STATE_CHANGED, 183, "Launcher")
         assertEquals("TYPE_WINDOWS_CHANGED must reset remembered window identity", 150L, w.lastWindowSwitchAt)
     }
+
+    @Test fun readBudgetStopCannotBeUndoneByExtendTo() {
+        val budget = ReadBudget(deadline = Long.MAX_VALUE)
+        assertTrue(!budget.spent())
+        budget.stop()
+        budget.extendTo(Long.MAX_VALUE)
+        assertEquals(Long.MIN_VALUE, budget.deadline)
+        assertTrue("extendTo must never clear stop()", budget.spent())
+    }
+
+    @Test fun midSampleEventTriggersFreshSampleBeforeQuiet() = runTest {
+        val w = waiter()
+        launch {
+            delay(10)
+            w.onEvent()
+        }
+        var samples = 0
+        val res = w.settle(policy, waitForChange = true) {
+            samples++
+            if (samples == 1) {
+                delay(40)
+                // Event fires while sample #1 is mid-flight, before t1.
+                w.onEvent()
+                delay(40)
+                ScreenSample(1, busy = false)
+            } else {
+                ScreenSample(2, busy = false)
+            }
+        }
+        assertEquals(Settled.QUIET, res)
+        assertTrue("mid-sample event must trigger a fresh sample before settling QUIET (samples=$samples)", samples >= 2)
+    }
+
+    @Test fun noChangeWithoutBudgetReturnsImmediatelyInsteadOfSleepingToCap() = runTest {
+        val w = waiter()
+        // Seed recentSampleCostMs high enough that a first sample won't fit after firstEventMs on a tight cap.
+        w.onEvent()
+        w.settle(SettlePolicy(firstEventMs = 50, quietMs = 50, capMs = 500), waitForChange = false) {
+            delay(200)
+            new
+        }
+        val tight = SettlePolicy(firstEventMs = 150, quietMs = 100, capMs = 200)
+        val start = currentTime
+        val res = w.settle(tight, waitForChange = true) { new }
+        assertEquals(Settled.NO_CHANGE, res)
+        assertTrue("should return promptly at firstEventMs, took ${currentTime - start}ms", currentTime - start <= 160L)
+    }
+
+    @Test fun burstOfLayoutEventsWithinCoalesceWindowTriggersSingleSample() = runTest {
+        val w = waiter()
+        launch {
+            delay(5)
+            w.onEvent("com.app", IdleWaiter.TYPE_WINDOW_CONTENT_CHANGED, 1, "ViewA")
+            delay(5)
+            w.onEvent("com.app", IdleWaiter.TYPE_WINDOW_CONTENT_CHANGED, 1, "ViewB")
+            delay(5)
+            w.onEvent("com.app", IdleWaiter.TYPE_WINDOW_CONTENT_CHANGED, 1, "ViewC")
+        }
+        var samples = 0
+        val quick = SettlePolicy(firstEventMs = 90, quietMs = 45, capMs = 200, stableGapMs = 45, animatedCapMs = 150)
+        val res = w.settle(quick, waitForChange = true, baseline = old.hash) {
+            samples++
+            new
+        }
+        assertEquals(Settled.QUIET, res)
+        assertEquals("events within coalesce window should collapse into one clean sample", 1, samples)
+    }
+
+    @Test fun refreshIgnoredWindowsGateSkipsIdleOwnAndRepeatKnownWindowEvents() {
+        val known = setOf(10, 20)
+        assertTrue(
+            !PhoneUseAccessibilityService.shouldRefreshIgnoredWindows(
+                eventType = IdleWaiter.TYPE_WINDOW_STATE_CHANGED,
+                windowId = 99, ownPackage = true, automationActive = true, handoffActive = false, stale = false, knownWindowIds = known,
+            ),
+        )
+        assertTrue(
+            !PhoneUseAccessibilityService.shouldRefreshIgnoredWindows(
+                eventType = IdleWaiter.TYPE_WINDOW_STATE_CHANGED,
+                windowId = 99, ownPackage = false, automationActive = false, handoffActive = false, stale = false, knownWindowIds = known,
+            ),
+        )
+        assertTrue(
+            !PhoneUseAccessibilityService.shouldRefreshIgnoredWindows(
+                eventType = IdleWaiter.TYPE_WINDOW_STATE_CHANGED,
+                windowId = 10, ownPackage = false, automationActive = true, handoffActive = false, stale = false, knownWindowIds = known,
+            ),
+        )
+        assertTrue(
+            PhoneUseAccessibilityService.shouldRefreshIgnoredWindows(
+                eventType = IdleWaiter.TYPE_WINDOW_STATE_CHANGED,
+                windowId = 99, ownPackage = false, automationActive = true, handoffActive = false, stale = false, knownWindowIds = known,
+            ),
+        )
+        assertTrue(
+            PhoneUseAccessibilityService.shouldRefreshIgnoredWindows(
+                eventType = IdleWaiter.TYPE_WINDOW_STATE_CHANGED,
+                windowId = -1, ownPackage = false, automationActive = true, handoffActive = false, stale = false, knownWindowIds = known,
+            ),
+        )
+        assertTrue(
+            PhoneUseAccessibilityService.shouldRefreshIgnoredWindows(
+                eventType = IdleWaiter.TYPE_WINDOWS_CHANGED,
+                windowId = 10, ownPackage = false, automationActive = true, handoffActive = false, stale = false, knownWindowIds = known,
+            ),
+        )
+        assertTrue(
+            PhoneUseAccessibilityService.shouldRefreshIgnoredWindows(
+                eventType = IdleWaiter.TYPE_WINDOW_STATE_CHANGED,
+                windowId = 10, ownPackage = false, automationActive = true, handoffActive = true, stale = false, knownWindowIds = known,
+            ),
+        )
+        assertTrue(
+            PhoneUseAccessibilityService.shouldRefreshIgnoredWindows(
+                eventType = IdleWaiter.TYPE_WINDOW_STATE_CHANGED,
+                windowId = 10, ownPackage = false, automationActive = true, handoffActive = false, stale = true, knownWindowIds = known,
+            ),
+        )
+    }
 }

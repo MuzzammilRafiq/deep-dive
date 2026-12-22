@@ -39,21 +39,46 @@ class AndroidContactsSource(private val context: Context) : ContactsSource {
                 people += c.getLong(0) to display
             }
         }
+        if (people.isEmpty()) return emptyList()
+        val ids = people.map { it.first }
+        // Batch all phone & email lookups into 2 Binder IPCs instead of 2 * N sequential queries.
+        val phones = batchColumn(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+            ContactsContract.CommonDataKinds.Phone.NUMBER,
+            ids,
+        )
+        val emails = batchColumn(
+            ContactsContract.CommonDataKinds.Email.CONTENT_URI,
+            ContactsContract.CommonDataKinds.Email.CONTACT_ID,
+            ContactsContract.CommonDataKinds.Email.ADDRESS,
+            ids,
+        )
         return people.map { (id, display) ->
-            Contact(
-                display,
-                column(ContactsContract.CommonDataKinds.Phone.CONTENT_URI, ContactsContract.CommonDataKinds.Phone.NUMBER, ContactsContract.CommonDataKinds.Phone.CONTACT_ID, id),
-                column(ContactsContract.CommonDataKinds.Email.CONTENT_URI, ContactsContract.CommonDataKinds.Email.ADDRESS, ContactsContract.CommonDataKinds.Email.CONTACT_ID, id),
-            )
+            Contact(display, phones[id].orEmpty(), emails[id].orEmpty())
         }
     }
 
-    private fun column(uri: Uri, column: String, idColumn: String, id: Long): List<String> {
-        val out = LinkedHashSet<String>()
-        context.contentResolver.query(uri, arrayOf(column), "$idColumn = ?", arrayOf(id.toString()), null)?.use { c ->
-            while (c.moveToNext()) c.getString(0)?.trim()?.takeIf { it.isNotEmpty() }?.let { out += it }
+    private fun batchColumn(uri: Uri, idColumn: String, valueColumn: String, ids: List<Long>): Map<Long, List<String>> {
+        val grouped = HashMap<Long, LinkedHashSet<String>>(ids.size)
+        for (chunk in ids.distinct().chunked(100)) {
+            val placeholders = List(chunk.size) { "?" }.joinToString(",")
+            val args = chunk.map { it.toString() }.toTypedArray()
+            context.contentResolver.query(
+                uri,
+                arrayOf(idColumn, valueColumn),
+                "$idColumn IN ($placeholders)",
+                args,
+                null,
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getLong(0)
+                    val value = c.getString(1)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                    grouped.getOrPut(id) { LinkedHashSet() } += value
+                }
+            }
         }
-        return out.toList()
+        return grouped.mapValues { (_, set) -> set.toList() }
     }
 }
 
@@ -88,7 +113,7 @@ class AndroidCalendarSource(private val context: Context, private val zone: () -
                 // All-day times are UTC midnights.
                 val tz = if (allDay) ZoneOffset.UTC else z
                 fun at(ms: Long) = LocalDateTime.ofInstant(Instant.ofEpochMilli(ms), tz)
-                out += CalendarEvent(c.getLong(0), c.getString(1).orEmpty().ifBlank { tr("(no title)", tr("(no title)", "(제목 없음)")) }, at(c.getLong(2)), at(c.getLong(3)), c.getString(4), allDay)
+                out += CalendarEvent(c.getLong(0), c.getString(1).orEmpty().ifBlank { tr("(no title)", "(제목 없음)") }, at(c.getLong(2)), at(c.getLong(3)), c.getString(4), allDay)
             }
         }
         // Instances are queried in device time; all-day ones near the edges may fall outside the range.
@@ -199,6 +224,6 @@ class AndroidCallSource(private val context: Context) : CallSource {
 
     override fun inCall(): Boolean {
         val mode = context.getSystemService(AudioManager::class.java)?.mode
-        return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
+        return mode == AudioManager.MODE_IN_CALL
     }
 }

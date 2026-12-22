@@ -57,9 +57,12 @@ class ScreenJournal {
     fun loopRefusal(action: String, from: CompressedScreen?): String? {
         val fromPrint = from?.let(::exactPrint) ?: return null
         val same = visits.filter { it.from == fromPrint && it.action == action }
-        if (same.size < LOOP_ROUNDS || same.map { it.exact }.distinct().size != 1) return null
-        return "NOT RUN: loop. $action was already done ${same.size} times on this same screen " +
-            "(steps ${same.joinToString(", ") { it.step.toString() }}) and each time led to the same screen. " +
+        if (same.size < LOOP_ROUNDS) return null
+        // Check the recent suffix so one earlier distinct outcome never permanently disables loop refusal.
+        val recent = same.takeLast(LOOP_ROUNDS)
+        if (recent.map { it.exact }.distinct().size != 1) return null
+        return "NOT RUN: loop. $action was already done ${recent.size} times on this same screen " +
+            "(steps ${recent.joinToString(", ") { it.step.toString() }}) and each time led to the same screen. " +
             "Do not repeat it. Use what this screen shows, take a genuinely different action, ask_user, " +
             "or finish and say what is left."
     }

@@ -41,6 +41,7 @@ All sources live under `app/src/main/java/com/phoneuse/` (tests under `app/src/t
   - `GeminiLiveClient.kt`: `v1beta BidiGenerateContent` WebSocket client with `contextWindowCompression` (`slidingWindow`), `sessionResumption`, `inputAudioTranscription`, `outputAudioTranscription`, thought filtering, and `NON_BLOCKING` tool support.
   - `LiveAudioEngine.kt`: 16 kHz mono PCM capture (`AudioRecord`) and optional 24 kHz playback (`AudioTrack`). Defaults to `playAudio = false` (silent text-only replies on screen, `VOICE_RECOGNITION` source, no `MODE_IN_COMMUNICATION` hijack, no echo gating).
   - `LiveCallService.kt`: `FOREGROUND_SERVICE_TYPE_MICROPHONE` + wake/Wi-Fi locks so the mic and WebSocket stay alive while VD operates other apps.
+  - `LiveRecovery.kt`: What survives a broken connection (retry waits, the open request and its steps) and the per-minute token count in the log.
   - `GeminiLiveController.kt`, `LiveDirectExecutor.kt`, `LiveDelegateBridge.kt`, `LiveToolSchemas.kt`: Coordinates **Direct** and **Delegate** execution modes.
 - **`agent/`:** Core loop (`AgentLoop`), tool execution (`ToolExecutor`, `ToolRegistry`, `ScreenToolSpecs`), loop/revisit tracking (`ScreenJournal`), speculative reload watch (`ScreenWatch`), and safety (`RiskJudge`, `ConfirmPolicyGate`, `UserGate`).
 - **`service/` & `screen/`:** On-device perception and gestures (`PhoneUseAccessibilityService`, `AccessibilityDeviceController`, `AccessibilityTreeReader`, `IdleWaiter`, `MarkPainter`, `VisualHash`, `ScreenCoordinates`, `TreeCompressor`, `ScreenBusy`, `NodeMatch`).
@@ -60,9 +61,12 @@ All sources live under `app/src/main/java/com/phoneuse/` (tests under `app/src/t
 - **Gemini Live wire constraints:**
   - Free Tier Live models (`gemini-3.8-live`, `gemini-4-live`, `gemini-2.5-flash-native-audio-latest`) reject `responseModalities: ["TEXT"]` with close code `1007`. Keep `responseModalities: ["AUDIO"]` + `outputAudioTranscription: {}` on the wire and mute speaker output client-side (`playAudio = false`) for silent text-only replies.
   - `-thinking` Live models (e.g. `gemini-3.8-live-extended-thinking`) do not call `NON_BLOCKING` async tools—disable `behavior: "NON_BLOCKING"` and send async updates as text notes instead (`isThinkingLiveModel()`).
-  - Respect the Free Tier **65K TPM** ceiling on `gemini-3.8-live` / `gemini-4-live`: keep `contextWindowCompression` enabled, tool schemas concise, screen trees capped, and screenshots event-driven (not continuous video).
+  - Functions run async by default on current Live models. Direct tools must be declared `behavior: "BLOCKING"` (except on `-thinking` models, which reject it), since each step is chosen on the screen the last one returned.
+  - Gemini closes a session (1008, no `GoAway`) after 120 s without client messages; pings don't count. `GeminiLiveController.keepAlive` covers muted calls, so never stop sending audio without it.
+  - A connection that breaks mid-call is dialed again with the resumption handle (`LiveRecovery.kt`: `RetrySchedule`, `OpenRequest`). Steps already done are told to the new session, never repeated by the app.
+  - Respect the Free Tier **65K TPM** ceiling on `gemini-3.8-live` / `gemini-4-live`: keep `contextWindowCompression` enabled, tool schemas concise, screen trees capped (trimmed to `TIGHT_TREE_CHARS` with speculative refreshes skipped when rolling 1-minute usage reaches `TOKENS_TRIM` = 45K), and screenshots event-driven (not continuous video).
 - **Live execution modes (`LiveTaskMode`):**
-  - `DIRECT`: Gemini Live calls compact screen tools directly (`LiveDirectExecutor`), using full settle (`speculate = false`), command revalidation, and bounded late-screen refreshes.
+  - `DIRECT`: Gemini Live calls compact screen tools directly (`LiveDirectExecutor`), using quick settles (`settleQuick`, no `ScreenWatch`), command revalidation, and bounded late-screen refreshes.
   - `DELEGATE`: Gemini Live talks and delegates tasks to `AgentRunner` (`run_phone_task`, `steer_phone_task`, `check_phone_task`, `answer_task_approval`, `stop_phone_task`). Every run comes from Live: it stays in the target app, observes the current screen first when over another app, skips result notifications while the call is active, and passes recent Live transcript context.
 
 ## Removed on purpose

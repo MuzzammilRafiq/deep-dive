@@ -49,4 +49,11 @@ class ModelRetryMessageTest {
             Lang.korean = before
         }
     }
+
+    @Test fun geminiResourceExhaustedQuotaIsNotRetried() {
+        val quota = ModelException(429, "You exceeded your current quota, please check your plan", code = "RESOURCE_EXHAUSTED")
+        assertEquals(false, ModelRetry.shouldRetry(quota, 0))
+        val transient429 = ModelException(429, "Rate limit exceeded, try again in 2s", code = "RATE_LIMIT_EXCEEDED")
+        assertEquals(true, ModelRetry.shouldRetry(transient429, 0))
+    }
 }

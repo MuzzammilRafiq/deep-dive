@@ -23,7 +23,12 @@ object ModelUpgrade {
             .replace(DATE_SUFFIX, "")
         val version = mutableListOf<Int>()
         val family = core.split('-').map { token ->
-            NUMBER.findAll(token).forEach { m -> m.value.split('.').mapTo(version) { it.toInt() } }
+            NUMBER.findAll(token).forEach { m ->
+                for (part in m.value.split('.')) {
+                    val n = part.toIntOrNull() ?: return null
+                    version += n
+                }
+            }
             token.replace(NUMBER, "#")
         }.fold(mutableListOf<String>()) { acc, t -> if (t == "#" && acc.lastOrNull() == "#") acc else acc.apply { add(t) } }
             .joinToString("-")

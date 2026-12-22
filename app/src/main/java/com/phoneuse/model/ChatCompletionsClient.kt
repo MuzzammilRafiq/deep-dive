@@ -1,7 +1,7 @@
 package com.phoneuse.model
 
 import com.phoneuse.i18n.tr
-
+import com.phoneuse.model.ChunkedJsonBody.Companion.addDataUrlJson
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -10,24 +10,26 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.Call
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.IdentityHashMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -47,8 +49,16 @@ class ChatCompletionsClient(
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    private class CachedTools(val tools: List<ToolSpec>, val array: JsonArray)
+    private class CachedTools(val tools: List<ToolSpec>, val bytes: ByteArray)
     @Volatile private var cachedTools: CachedTools? = null
+    @Volatile private var cachedSystem: Pair<String, ByteArray>? = null
+    private val itemBytesCache = IdentityHashMap<InputItem, ByteArray>()
+    private val userTextPartCache = IdentityHashMap<String, ByteArray>()
+    private val contextPartCache = IdentityHashMap<String, ByteArray>()
+    private val assistantTextCache = IdentityHashMap<String, ByteArray>()
+
+    /** Same pool without a total call timeout so long streaming turns are bounded only by read idle timeout. */
+    private val streamHttp: OkHttpClient = http.newBuilder().callTimeout(0, TimeUnit.MILLISECONDS).build()
 
     /** Which response each call came from, so a turn's calls go back as one assistant message. */
     private val callTurn = ConcurrentHashMap<String, Int>()
@@ -64,7 +74,7 @@ class ChatCompletionsClient(
         var effort = options.effort.takeIf { effortKey() !in noEffort }
         while (true) {
             try {
-                return send(body(instructions, input, tools, effort), onTextDelta)
+                return send(buildBody(instructions, input, tools, effort), onTextDelta)
             } catch (e: ModelException) {
                 // Some models take no reasoning_effort: leave it out for the rest of the session, try again.
                 if (e.status != 400 || effort == null || !rejectsEffort(e.message)) throw e
@@ -75,58 +85,99 @@ class ChatCompletionsClient(
     }
 
     internal fun body(instructions: String, input: List<InputItem>, tools: List<ToolSpec>, effort: String?): String =
-        buildJsonObject {
-            put("model", options.model)
-            put("messages", messages(instructions, input))
-            if (tools.isNotEmpty()) put("tools", toolsArray(tools))
-            put("stream", true)
-            put("stream_options", buildJsonObject { put("include_usage", true) })
-            effort?.let { put("reasoning_effort", it) }
-        }.toString()
+        buildBody(instructions, input, tools, effort).toUtf8String()
 
-    private fun toolsArray(tools: List<ToolSpec>): JsonArray {
-        val cached = cachedTools
-        if (cached != null && cached.tools === tools) return cached.array
-        val built = buildJsonArray { tools.forEach { add(it.toJson()) } }
-        cachedTools = CachedTools(tools, built)
-        return built
-    }
-
-    private fun messages(instructions: String, input: List<InputItem>): JsonArray = buildJsonArray {
-        add(buildJsonObject {
-            put("role", "system")
-            put("content", instructions)
-        })
+    private fun buildBody(instructions: String, input: List<InputItem>, tools: List<ToolSpec>, effort: String?): ChunkedJsonBody {
+        val chunks = ArrayList<JsonChunk>(input.size * 3 + 16)
+        chunks += FIELD_MODEL
+        chunks += JsonChunk.Bytes(ChunkedJsonBody.jsonStringBytes(options.model))
+        chunks += FIELD_MESSAGES_OPEN
+        chunks += JsonChunk.Bytes(systemMessageBytes(instructions))
         val grouped = Conversation.group(input) { turn, call ->
             val id = turn.calls.last().callId
             callTurn[id] != null && callTurn[id] == callTurn[call.callId]
         }
         for (message in grouped) {
             when (message) {
-                is Conversation.Assistant -> add(assistant(message))
+                is Conversation.Assistant -> {
+                    chunks += ChunkedJsonBody.COMMA
+                    appendAssistant(chunks, message)
+                }
                 is Conversation.User -> {
                     // Tool messages answer the calls first; images cannot go in them, so they follow as a user message.
                     for (r in message.results) {
-                        add(buildJsonObject {
-                            put("role", "tool")
-                            put("tool_call_id", r.callId)
-                            put("content", r.output)
+                        chunks += ChunkedJsonBody.COMMA
+                        chunks += JsonChunk.Bytes(cachedBytes(itemBytesCache, r) {
+                            buildJsonObject {
+                                put("role", "tool")
+                                put("tool_call_id", r.callId)
+                                put("content", r.output)
+                            }.toString().toByteArray(Charsets.UTF_8)
                         })
                     }
-                    if (message.parts.isNotEmpty()) add(user(message.parts))
+                    if (message.parts.isNotEmpty()) {
+                        chunks += ChunkedJsonBody.COMMA
+                        appendUser(chunks, message.parts)
+                    }
                 }
             }
         }
+        chunks += ChunkedJsonBody.CLOSE_ARRAY
+        if (tools.isNotEmpty()) {
+            chunks += FIELD_TOOLS
+            chunks += JsonChunk.Bytes(toolsBytes(tools))
+        }
+        chunks += FIELD_STREAM_OPTIONS
+        effort?.let {
+            chunks += FIELD_REASONING_EFFORT
+            chunks += JsonChunk.Bytes(ChunkedJsonBody.jsonStringBytes(it))
+        }
+        chunks += ChunkedJsonBody.CLOSE_OBJECT
+        return ChunkedJsonBody(chunks, JSON_MEDIA_TYPE)
     }
 
-    private fun assistant(message: Conversation.Assistant) = buildJsonObject {
-        put("role", "assistant")
-        val text = message.texts.joinToString("\n\n")
-        if (text.isEmpty()) put("content", null as String?) else put("content", text)
+    private fun systemMessageBytes(instructions: String): ByteArray {
+        cachedSystem?.let { (cached, bytes) ->
+            if (cached === instructions || cached == instructions) return bytes
+        }
+        val built = buildJsonObject {
+            put("role", "system")
+            put("content", instructions)
+        }.toString().toByteArray(Charsets.UTF_8)
+        cachedSystem = instructions to built
+        return built
+    }
+
+    private fun toolsBytes(tools: List<ToolSpec>): ByteArray {
+        val cached = cachedTools
+        if (cached != null && cached.tools === tools) return cached.bytes
+        val out = ByteArrayOutputStream(tools.size * 384)
+        out.write('['.code)
+        for (i in tools.indices) {
+            if (i > 0) out.write(','.code)
+            out.write(cachedToolSpecBytes(tools[i]))
+        }
+        out.write(']'.code)
+        val built = out.toByteArray()
+        cachedTools = CachedTools(tools, built)
+        return built
+    }
+
+    private fun appendAssistant(chunks: MutableList<JsonChunk>, message: Conversation.Assistant) {
+        chunks += ASSISTANT_OPEN
+        if (message.texts.isEmpty()) {
+            chunks += CONTENT_NULL
+        } else {
+            val text = if (message.texts.size == 1) message.texts[0] else message.texts.joinToString("\n\n")
+            chunks += JsonChunk.Bytes(cachedBytes(assistantTextCache, text) { ChunkedJsonBody.jsonStringBytes(text) })
+        }
         if (message.calls.isNotEmpty()) {
-            put("tool_calls", buildJsonArray {
-                for (call in message.calls) {
-                    add(buildJsonObject {
+            chunks += FIELD_TOOL_CALLS_OPEN
+            for (i in message.calls.indices) {
+                if (i > 0) chunks += ChunkedJsonBody.COMMA
+                val call = message.calls[i]
+                chunks += JsonChunk.Bytes(cachedBytes(itemBytesCache, call) {
+                    buildJsonObject {
                         put("id", call.callId)
                         put("type", "function")
                         put("function", buildJsonObject {
@@ -135,40 +186,50 @@ class ChatCompletionsClient(
                         })
                         // Only Gemini's own data; another provider's (a Responses namespace) means nothing here.
                         call.extra?.takeIf { "google" in it }?.let { put("extra_content", it) }
-                    })
-                }
-            })
-        }
-    }
-
-    private fun user(parts: List<Conversation.Part>) = buildJsonObject {
-        put("role", "user")
-        put("content", buildJsonArray {
-            for (part in parts) {
-                add(when (part) {
-                    is Conversation.Part.Text -> textPart(part.text)
-                    is Conversation.Part.Context -> textPart(Conversation.context(part.text))
-                    is Conversation.Part.Image -> buildJsonObject {
-                        put("type", "image_url")
-                        put("image_url", buildJsonObject { put("url", "data:${part.image.mime};base64,${part.image.base64}") })
-                    }
+                    }.toString().toByteArray(Charsets.UTF_8)
                 })
             }
-        })
+            chunks += ChunkedJsonBody.CLOSE_ARRAY
+        }
+        chunks += ChunkedJsonBody.CLOSE_OBJECT
     }
 
-    private fun textPart(text: String) = buildJsonObject {
-        put("type", "text")
-        put("text", text)
-    }
+    private inline fun <K> cachedBytes(cache: IdentityHashMap<K, ByteArray>, key: K, build: () -> ByteArray): ByteArray =
+        synchronized(cache) {
+            cache[key]?.let { return it }
+            if (cache.size >= MAX_CACHED_ITEMS) cache.clear()
+            build().also { cache[key] = it }
+        }
 
-    private fun ToolSpec.toJson() = buildJsonObject {
-        put("type", "function")
-        put("function", buildJsonObject {
-            put("name", name)
-            put("description", description)
-            put("parameters", parameters)
-        })
+    private fun appendUser(chunks: MutableList<JsonChunk>, parts: List<Conversation.Part>) {
+        chunks += USER_OPEN
+        for (i in parts.indices) {
+            if (i > 0) chunks += ChunkedJsonBody.COMMA
+            when (val part = parts[i]) {
+                is Conversation.Part.Text -> {
+                    chunks += JsonChunk.Bytes(cachedBytes(userTextPartCache, part.text) {
+                        buildJsonObject {
+                            put("type", "text")
+                            put("text", part.text)
+                        }.toString().toByteArray(Charsets.UTF_8)
+                    })
+                }
+                is Conversation.Part.Context -> {
+                    chunks += JsonChunk.Bytes(cachedBytes(contextPartCache, part.text) {
+                        buildJsonObject {
+                            put("type", "text")
+                            put("text", Conversation.context(part.text))
+                        }.toString().toByteArray(Charsets.UTF_8)
+                    })
+                }
+                is Conversation.Part.Image -> {
+                    chunks += IMAGE_PART_OPEN
+                    chunks.addDataUrlJson(part.image.mime, part.image.base64)
+                    chunks += IMAGE_PART_CLOSE
+                }
+            }
+        }
+        chunks += USER_CLOSE
     }
 
     private fun effortKey() = endpoint.baseUrl + "|" + options.model
@@ -184,11 +245,11 @@ class ChatCompletionsClient(
             message.contains("unsupported thinking", ignoreCase = true)
         )
 
-    private suspend fun send(body: String, onTextDelta: (String) -> Unit): ModelTurn {
+    private suspend fun send(body: RequestBody, onTextDelta: (String) -> Unit): ModelTurn {
         val request = Request.Builder()
             .url(endpoint.baseUrl + "chat/completions")
             .header("Authorization", "Bearer $apiKey")
-            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .post(body)
             .build()
         try {
             return withContext(Dispatchers.IO) { cancellable(request, onTextDelta) }
@@ -209,7 +270,7 @@ class ChatCompletionsClient(
     }
 
     private suspend fun cancellable(request: Request, onTextDelta: (String) -> Unit): ModelTurn = coroutineScope {
-        val call = http.newCall(request)
+        val call = streamHttp.newCall(request)
         val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { call.cancel() }
         }
@@ -226,10 +287,16 @@ class ChatCompletionsClient(
             call.execute().use { response ->
                 acc.firstByteNs = System.nanoTime()
                 if (!response.isSuccessful) {
-                    val text = try { response.body?.string().orEmpty() } catch (e: IOException) { "" }
-                    throw ModelException(response.code, errorMessage(text))
+                    val text = try { readBoundedUtf8(response.body.source()) } catch (_: IOException) { "" }
+                    val (msg, code) = errorDetails(text)
+                    throw ModelException(
+                        response.code,
+                        msg,
+                        retryAfterMs = OpenAiResponsesClient.retryAfterMs { response.header(it) },
+                        code = code,
+                    )
                 }
-                val source = response.body?.source() ?: throw ModelException(null, "stream ended early", failure = ModelFailure.STREAM_ENDED)
+                val source = response.body.source()
                 val parser = SseParser()
                 var done = false
                 while (!done) {
@@ -239,22 +306,36 @@ class ChatCompletionsClient(
                     if (event != null) done = acc.chunk(event.data)
                     if (line == null) break
                 }
-                if (!acc.finished) throw ModelException(null, "stream ended early", failure = ModelFailure.STREAM_ENDED)
+                if (!acc.finished) {
+                    throw ModelException(
+                        null,
+                        "stream ended early",
+                        afterOutput = acc.hasOutput,
+                        failure = ModelFailure.STREAM_ENDED,
+                    )
+                }
                 return acc.turn()
             }
         } catch (e: IOException) {
             currentCoroutineContext().ensureActive() // a cancelled call surfaces as IOException
-            throw ModelException(null, "Network error: ${e.message}", failure = ModelFailure.NETWORK)
+            throw ModelException(
+                null,
+                "Network error: ${e.message}",
+                afterOutput = acc.hasOutput,
+                failure = ModelFailure.NETWORK,
+            )
         }
     }
 
-    private fun errorMessage(body: String): String {
+    private fun errorDetails(body: String): Pair<String, String?> {
         val parsed = runCatching { json.parseToJsonElement(body) }.getOrNull()
         // Google answers with a list of errors or with one object.
         val root = (parsed as? JsonArray)?.firstOrNull() as? JsonObject ?: parsed as? JsonObject
         val error = root?.get("error")
-        val message = (error as? JsonObject)?.string("message") ?: (error as? JsonPrimitive)?.contentOrNull
-        return (message ?: body).take(ERROR_BODY_LIMIT)
+        val errObj = error as? JsonObject
+        val message = errObj?.string("message") ?: (error as? JsonPrimitive)?.contentOrNull
+        val code = errObj?.string("status") ?: errObj?.string("code") ?: errObj?.string("type")
+        return (message ?: body).take(ERROR_BODY_LIMIT) to code
     }
 
     /** One streamed response: text, calls accumulated by index, usage, timings. */
@@ -266,6 +347,7 @@ class ChatCompletionsClient(
         val startedNs = System.nanoTime()
         var firstByteNs = 0L
         private var firstOutputNs = 0L
+        val hasOutput: Boolean get() = firstOutputNs != 0L
         var finished = false
             private set
 
@@ -276,7 +358,15 @@ class ChatCompletionsClient(
                 return true
             }
             val obj = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return false
-            (obj["error"] as? JsonObject)?.let { throw ModelException(null, it.string("message") ?: data.take(ERROR_BODY_LIMIT)) }
+            (obj["error"] as? JsonObject)?.let { err ->
+                val code = err.string("status") ?: err.string("code") ?: err.string("type")
+                throw ModelException(
+                    null,
+                    err.string("message") ?: data.take(ERROR_BODY_LIMIT),
+                    code = code,
+                    afterOutput = hasOutput,
+                )
+            }
             (obj["usage"] as? JsonObject)?.let { u ->
                 val inTok = u.int("prompt_tokens")
                 val outTok = u.int("completion_tokens")
@@ -298,22 +388,38 @@ class ChatCompletionsClient(
                 }
             }
             // Some backends end with finish_reason and usage but no [DONE].
-            if (choice.string("finish_reason") != null) finished = true
+            val finishReason = choice.string("finish_reason")
+            if (finishReason != null) {
+                if (finishReason == "content_filter" || finishReason == "safety" || finishReason == "recitation") {
+                    throw ModelException(
+                        200,
+                        "The model stopped early ($finishReason)",
+                        code = "incomplete:$finishReason",
+                        retryable = false,
+                        afterOutput = hasOutput,
+                        failure = ModelFailure.STOPPED_EARLY,
+                    )
+                }
+                finished = true
+            }
             return false
         }
 
         private fun toolCall(c: JsonObject, position: Int) {
             val id = c.string("id")?.takeIf { it.isNotEmpty() }
-            // Gemini may send whole calls without an index; a new id then starts a new call.
+            val fn = c["function"] as? JsonObject
+            val fnName = fn?.string("name")?.takeIf { it.isNotEmpty() }
+            // Gemini may send whole calls without an index; a new id or new function name then starts a new call.
             val index = c.int("index") ?: when {
                 id != null -> calls.entries.firstOrNull { it.value.id == id }?.key ?: (calls.keys.maxOrNull()?.plus(1) ?: position)
+                fnName != null -> calls.keys.maxOrNull()?.plus(1) ?: position
                 else -> calls.keys.maxOrNull() ?: position
             }
             val partial = calls.getOrPut(index) { PartialCall() }
             if (id != null) partial.id = id
-            (c["function"] as? JsonObject)?.let { f ->
-                f.string("name")?.takeIf { it.isNotEmpty() }?.let { partial.name = it }
-                f.string("arguments")?.let { partial.arguments.append(it) }
+            if (fn != null) {
+                if (fnName != null) partial.name = fnName
+                fn.string("arguments")?.let { partial.arguments.append(it) }
             }
             (c["extra_content"] as? JsonObject)?.let { partial.extra = it }
         }
@@ -349,8 +455,38 @@ class ChatCompletionsClient(
     private fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
 
     companion object {
-        private val JSON_MEDIA_TYPE = "application/json".toMediaType()
+        private val JSON_MEDIA_TYPE = ChunkedJsonBody.JSON_MEDIA_TYPE
         private const val ERROR_BODY_LIMIT = 500
+        private const val MAX_CACHED_ITEMS = 512
+        private const val MAX_CACHED_TOOL_SPECS = 256
+
+        private val FIELD_MODEL = ChunkedJsonBody.bytes("""{"model":""")
+        private val FIELD_MESSAGES_OPEN = ChunkedJsonBody.bytes(""","messages":[""")
+        private val FIELD_TOOLS = ChunkedJsonBody.bytes(""","tools":""")
+        private val FIELD_STREAM_OPTIONS = ChunkedJsonBody.bytes(""","stream":true,"stream_options":{"include_usage":true}""")
+        private val FIELD_REASONING_EFFORT = ChunkedJsonBody.bytes(""","reasoning_effort":""")
+        private val ASSISTANT_OPEN = ChunkedJsonBody.bytes("""{"role":"assistant","content":""")
+        private val CONTENT_NULL = ChunkedJsonBody.bytes("null")
+        private val FIELD_TOOL_CALLS_OPEN = ChunkedJsonBody.bytes(""","tool_calls":[""")
+        private val USER_OPEN = ChunkedJsonBody.bytes("""{"role":"user","content":[""")
+        private val USER_CLOSE = ChunkedJsonBody.bytes("""]}""")
+        private val IMAGE_PART_OPEN = ChunkedJsonBody.bytes("""{"type":"image_url","image_url":{"url":""")
+        private val IMAGE_PART_CLOSE = ChunkedJsonBody.bytes("""}}""")
+
+        private val toolSpecBytesCache = IdentityHashMap<ToolSpec, ByteArray>()
+
+        private fun cachedToolSpecBytes(spec: ToolSpec): ByteArray = synchronized(toolSpecBytesCache) {
+            toolSpecBytesCache[spec]?.let { return it }
+            if (toolSpecBytesCache.size >= MAX_CACHED_TOOL_SPECS) toolSpecBytesCache.clear()
+            buildJsonObject {
+                put("type", "function")
+                put("function", buildJsonObject {
+                    put("name", spec.name)
+                    put("description", spec.description)
+                    put("parameters", spec.parameters)
+                })
+            }.toString().toByteArray(Charsets.UTF_8).also { toolSpecBytesCache[spec] = it }
+        }
 
         /** baseUrl|model pairs that rejected reasoning_effort; it is not sent to them again this session. */
         private val noEffort: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -364,12 +500,19 @@ class ChatCompletionsClient(
                 .build()
             try {
                 http.newCall(request).execute().use { response ->
-                    val body = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
+                        val body = try { readBoundedUtf8(response.body.source()) } catch (_: IOException) { "" }
                         if (response.code == 401 || response.code == 403) throw ModelException(response.code, endpoint.unauthorizedMessage)
                         throw ModelException(response.code, body.take(ERROR_BODY_LIMIT))
                     }
-                    val data = Json.parseToJsonElement(body).jsonObject["data"] as? JsonArray ?: return emptyList()
+                    val body = readBoundedUtf8(response.body.source(), maxBytes = 2 * 1024 * 1024)
+                    val data = try {
+                        Json.parseToJsonElement(body).jsonObject["data"] as? JsonArray
+                    } catch (e: SerializationException) {
+                        throw ModelException(response.code, "Failed to parse models: ${e.message}", failure = ModelFailure.BAD_RESPONSE)
+                    } catch (e: IllegalArgumentException) {
+                        throw ModelException(response.code, "Failed to parse models: ${e.message}", failure = ModelFailure.BAD_RESPONSE)
+                    } ?: return emptyList()
                     return data.mapNotNull { (it as? JsonObject)?.get("id") as? JsonPrimitive }
                         .mapNotNull { it.contentOrNull?.removePrefix("models/")?.takeIf(String::isNotBlank) }
                         .distinct()

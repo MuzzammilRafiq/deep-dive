@@ -339,4 +339,14 @@ class FileToolsTest {
         assertTrue(t.listDir("/storage/emulated/0").contains("DCIM/"))
         fails("outside") { t.listDir("/storage/emulated/1/x") }
     }
+
+    @Test fun renameCannotMoveFileIntoTrashNameAndGlobIsLinearTime() {
+        file("a.txt")
+        fails("trash") { tools.rename("a.txt", ".PhoneUseTrash") }
+        val longName = "a".repeat(60) + "b"
+        file(longName)
+        val res = tools.search("*a*a*a*a*a*a*a*a*c")
+        assertEquals("no matches", res)
+        assertTrue(tools.search("*a*a*a*b").contains(longName))
+    }
 }

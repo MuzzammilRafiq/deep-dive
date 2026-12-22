@@ -35,6 +35,9 @@ data class CompressedScreen(
 
 object TreeCompressor {
     private const val MAX_LABEL = 80
+    private const val DEFAULT_MAX_ELEMENTS = 300
+    /** Minimum area overlap (%) for a visible actionable descendant to supersede an empty clickable wrapper. */
+    private const val WRAPPER_OVERLAP_PCT = 85L
     /** In the header when a list goes on below what is shown. */
     const val LIST_CONTINUES = "list continues below (more-below): scroll to see the rest"
 
@@ -42,15 +45,34 @@ object TreeCompressor {
         val label = truncate(fullLabel)
     }
 
-    fun compress(s: ScreenSnapshot, maxElements: Int = 300): CompressedScreen {
+    fun compress(s: ScreenSnapshot, maxElements: Int = DEFAULT_MAX_ELEMENTS): CompressedScreen {
+        if (maxElements == DEFAULT_MAX_ELEMENTS) {
+            s.cachedCompressed?.let { return it }
+        }
+        val result = compressUncached(s, maxElements)
+        if (maxElements == DEFAULT_MAX_ELEMENTS) {
+            s.cachedCompressed = result
+        }
+        return result
+    }
+
+    private fun compressUncached(s: ScreenSnapshot, maxElements: Int): CompressedScreen {
         val entries = ArrayList<Entry>()
         val absorbed: MutableSet<UiNode> = Collections.newSetFromMap(IdentityHashMap())
-        for (root in s.roots) collect(root, s, entries, absorbed)
+        val actionableDescMemo = IdentityHashMap<UiNode, Boolean>()
+        for (root in s.roots) collect(root, s, entries, absorbed, actionableDescMemo)
 
-        // Keep a focused editor addressable even on very large pages.
-        val focused = entries.singleOrNull { it.node.editable && it.node.focused }
-        val shown = if (focused != null && maxElements > 0 && entries.indexOf(focused) >= maxElements) {
-            entries.take(maxElements - 1) + focused
+        // Keep a focused editor addressable even on very large pages (use firstOrNull if multiple windows report focus).
+        var focusedIndex = -1
+        for (idx in entries.indices) {
+            val node = entries[idx].node
+            if (node.editable && node.focused) {
+                focusedIndex = idx
+                break
+            }
+        }
+        val shown = if (focusedIndex >= maxElements && maxElements > 0) {
+            entries.take(maxElements - 1) + entries[focusedIndex]
         } else entries.take(maxElements)
         val elements = LinkedHashMap<Int, UiNode>(shown.size * 2)
         val labels = LinkedHashMap<Int, String>(shown.size * 2)
@@ -79,14 +101,32 @@ object TreeCompressor {
     }
 
     /** [compress] without the status and navigation bar, unless the shade is open or there is no app to list. */
-    fun compressApps(s: ScreenSnapshot): CompressedScreen =
-        compress(if (s.activeIsSystem || s.appRoots.isEmpty()) s else s.copy(roots = s.appRoots))
+    fun compressApps(s: ScreenSnapshot): CompressedScreen {
+        if (s.activeIsSystem || s.systemWindowIds.isEmpty() || s.appRoots.isEmpty()) return compress(s)
+        s.cachedCompressedApps?.let { return it }
+        val result = compressUncached(s.copy(roots = s.appRoots), DEFAULT_MAX_ELEMENTS)
+        s.cachedCompressedApps = result
+        return result
+    }
+
+    private fun appendSimpleClass(sb: StringBuilder, className: String?) {
+        if (className.isNullOrEmpty()) {
+            sb.append("View")
+            return
+        }
+        val start = className.lastIndexOf('.') + 1
+        if (start >= className.length) {
+            sb.append("View")
+        } else {
+            sb.append(className, start, className.length)
+        }
+    }
 
     private fun appendLine(sb: StringBuilder, i: Int, e: Entry, s: ScreenSnapshot, coordinates: ScreenCoordinates) {
         val n = e.node
         sb.append('[').append(i).append("] ")
-            .append(n.className?.substringAfterLast('.')?.ifEmpty { null } ?: "View")
-            .append(" \"").append(e.label).append('"')
+        appendSimpleClass(sb, n.className)
+        sb.append(" \"").append(e.label).append('"')
         if (n.clickable) sb.append(" clickable")
         if (n.editable) sb.append(" editable")
         if (n.scrollable) {
@@ -101,16 +141,13 @@ object TreeCompressor {
         if (n.password) sb.append(" password")
         val c = (n.uncovered ?: n.bounds).clippedTo(s.displayWidth, s.displayHeight)
         if (n.enabled && isSeekControl(n)) {
-            val (x1, y1) = coordinates.model(c.left, c.top)
-            val (x2, y2) = coordinates.model(c.right, c.bottom)
             if (c.right - c.left >= c.bottom - c.top) {
-                sb.append(" x=").append(x1).append("..").append(x2)
+                sb.append(" x=").append(coordinates.modelX(c.left)).append("..").append(coordinates.modelX(c.right))
             } else {
-                sb.append(" y=").append(y1).append("..").append(y2)
+                sb.append(" y=").append(coordinates.modelY(c.top)).append("..").append(coordinates.modelY(c.bottom))
             }
         }
-        val (x, y) = coordinates.model(c.centerX, c.centerY)
-        sb.append(" (").append(x).append(',').append(y).append(')')
+        sb.append(" (").append(coordinates.modelX(c.centerX)).append(',').append(coordinates.modelY(c.centerY)).append(')')
     }
 
 
@@ -131,52 +168,111 @@ object TreeCompressor {
         s: ScreenSnapshot,
         out: MutableList<Entry>,
         absorbed: MutableSet<UiNode>,
+        actionableDescMemo: IdentityHashMap<UiNode, Boolean>,
     ) {
         if (visible(n, s) && n !in absorbed) {
             val own = ownText(n)
             if (n.isActionable) {
                 var label = own ?: n.hint?.takeIf { it.isNotBlank() }
                 if (label == null) {
-                    val parts = ArrayList<String>()
-                    for (c in n.children) gather(c, s, parts, absorbed)
-                    label = parts.joinToString(" ")
-                    out.add(Entry(n, normalize(label)))
+                    if (n.scrollable) {
+                        // Never absorb descendant text into an unlabeled ScrollView/RecyclerView container.
+                        out.add(Entry(n, ""))
+                    } else {
+                        val parts = ArrayList<String>()
+                        for (c in n.children) gather(c, s, parts, absorbed)
+                        val normalized = normalize(parts.joinToString(" "))
+                        // Skip empty clickable/longClickable wrapper containers that are superseded by an overlapping
+                        // visible actionable descendant, while preserving leaf unlabeled icon buttons and clickable cards.
+                        val redundantWrapper = normalized.isEmpty() && !n.editable && !n.checkable &&
+                            n.children.isNotEmpty() && hasOverlappingActionableDescendant(n, s)
+                        if (!redundantWrapper) {
+                            out.add(Entry(n, normalized))
+                        }
+                    }
                 } else {
                     val normalized = normalize(label)
+                    val entry = Entry(n, normalized)
                     // Deduplicate non-actionable child labels only inside leaf actionable controls (e.g. Button "Home"
-                    // + child TextView "Home"). Never absorb inside scrollable containers or clickable cards/dialogs
-                    // that contain nested actionable buttons, so dialog risk context stays intact for ToolExecutor.classify().
-                    if (!n.scrollable && normalized.isNotEmpty() && !hasActionableDescendant(n)) {
-                        for (c in n.children) absorbDuplicateText(c, s, normalized, absorbed)
+                    // or composite "Home, Tab 1 of 4" + child TextView "Home"). Never absorb inside scrollable
+                    // containers or clickable cards/dialogs that contain nested actionable buttons, so dialog risk
+                    // context stays intact for ToolExecutor.classify().
+                    if (!n.scrollable && normalized.isNotEmpty() && !hasActionableDescendant(n, actionableDescMemo)) {
+                        val visibleParent = if (normalized.length > MAX_LABEL) entry.label.removeSuffix("...") else normalized
+                        for (c in n.children) absorbDuplicateText(c, s, normalized, visibleParent, absorbed)
                     }
-                    out.add(Entry(n, normalized))
+                    out.add(entry)
                 }
             } else if (own != null) {
                 out.add(Entry(n, normalize(own)))
             }
         }
-        for (c in n.children) collect(c, s, out, absorbed)
+        for (c in n.children) collect(c, s, out, absorbed, actionableDescMemo)
     }
 
-    private fun hasActionableDescendant(n: UiNode): Boolean {
+    private fun hasActionableDescendant(n: UiNode, memo: IdentityHashMap<UiNode, Boolean>): Boolean {
+        memo[n]?.let { return it }
+        var found = false
         for (c in n.children) {
-            if (c.isActionable || hasActionableDescendant(c)) return true
+            if (c.isActionable || hasActionableDescendant(c, memo)) {
+                found = true
+                break
+            }
         }
-        return false
+        memo[n] = found
+        return found
     }
 
-    /** Marks non-actionable descendants whose normalized text repeats their actionable parent's label as absorbed. */
+    private fun hasOverlappingActionableDescendant(wrapper: UiNode, s: ScreenSnapshot): Boolean {
+        val wb = (wrapper.uncovered ?: wrapper.bounds).clippedTo(s.displayWidth, s.displayHeight)
+        val wArea = (wb.right - wb.left).toLong() * (wb.bottom - wb.top).toLong()
+        if (wArea <= 0L) return false
+        fun search(node: UiNode): Boolean {
+            for (c in node.children) {
+                if (c.isActionable && visible(c, s)) {
+                    val cb = (c.uncovered ?: c.bounds).clippedTo(s.displayWidth, s.displayHeight)
+                    val iw = (minOf(wb.right, cb.right) - maxOf(wb.left, cb.left)).coerceAtLeast(0).toLong()
+                    val ih = (minOf(wb.bottom, cb.bottom) - maxOf(wb.top, cb.top)).coerceAtLeast(0).toLong()
+                    if (iw * ih * 100L >= wArea * WRAPPER_OVERLAP_PCT) return true
+                }
+                if (search(c)) return true
+            }
+            return false
+        }
+        return search(wrapper)
+    }
+
+    /** Marks non-actionable descendants whose normalized text repeats (or is contained at a boundary in) their actionable parent's label. */
     private fun absorbDuplicateText(
         n: UiNode,
         s: ScreenSnapshot,
-        parentLabel: String,
+        fullParentLabel: String,
+        visibleParentLabel: String,
         absorbed: MutableSet<UiNode>,
     ) {
         if (n.isActionable) return
         if (visible(n, s)) {
-            ownText(n)?.let { if (normalize(it) == parentLabel) absorbed.add(n) }
+            ownText(n)?.let {
+                val child = normalize(it)
+                if (child == fullParentLabel || containsAtBoundary(visibleParentLabel, child)) {
+                    absorbed.add(n)
+                }
+            }
         }
-        for (c in n.children) absorbDuplicateText(c, s, parentLabel, absorbed)
+        for (c in n.children) absorbDuplicateText(c, s, fullParentLabel, visibleParentLabel, absorbed)
+    }
+
+    private fun containsAtBoundary(parent: String, child: String): Boolean {
+        if (child.length < 2 || child.length > parent.length) return false
+        var pos = parent.indexOf(child)
+        while (pos >= 0) {
+            val end = pos + child.length
+            val leftOk = pos == 0 || !parent[pos - 1].isLetterOrDigit()
+            val rightOk = end == parent.length || !parent[end].isLetterOrDigit()
+            if (leftOk && rightOk) return true
+            pos = parent.indexOf(child, pos + 1)
+        }
+        return false
     }
 
     /** Collects text of non-actionable descendants (not crossing actionable ones) and marks them absorbed. */
@@ -208,7 +304,8 @@ object TreeCompressor {
         h = 31 * h + s.displayHeight
         h = 31 * h + (s.packageName?.hashCode() ?: 0)
         h = 31 * h + if (s.keyboardVisible) 1 else 0
-        for (root in s.appRoots) h = hashNode(root, s, h)
+        val roots = if (s.activeIsSystem) s.roots else s.appRoots
+        for (root in roots) h = hashNode(root, s, h)
         return h
     }
 
@@ -219,7 +316,7 @@ object TreeCompressor {
             val own = ownText(n) ?: n.hint
             if (own != null || n.isActionable) {
                 h = 31 * h + simpleClassHash(n.className)
-                h = 31 * h + (own?.let(::stableLabelHash) ?: 0)
+                h = 31 * h + (own?.let { if (n.editable) normalize(it).hashCode() else stableLabelHash(it) } ?: 0)
                 var flags = 0
                 if (n.clickable) flags = flags or 1
                 if (n.editable) flags = flags or 2

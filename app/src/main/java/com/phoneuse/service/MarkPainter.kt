@@ -32,7 +32,7 @@ object MarkPainter {
 
     /** Bounds are in display pixels, even when Android returns a lower resolution buffer. */
     fun paint(bitmap: Bitmap, marks: List<ScreenMark>, displayWidth: Int, displayHeight: Int) {
-        if (!bitmap.isMutable) return
+        if (!bitmap.isMutable || displayWidth <= 0 || displayHeight <= 0 || bitmap.width <= 0 || bitmap.height <= 0) return
         val canvas = Canvas(bitmap)
         val textSize = MarkLayout.textSize(bitmap.width, bitmap.height)
         val p = paints.get()!!

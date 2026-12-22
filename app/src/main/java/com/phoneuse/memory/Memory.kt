@@ -108,8 +108,9 @@ interface MemoryStore {
 
         /** Longest memory text kept; the model writes one short fact per memory. */
         const val MAX_TEXT = 300
+        private val WHITESPACE = Regex("\\s+")
 
-        fun clean(text: String): String = text.replace(Regex("\\s+"), " ").trim().take(MAX_TEXT)
+        fun clean(text: String): String = text.replace(WHITESPACE, " ").trim().take(MAX_TEXT)
 
         fun sameText(a: String, b: String): Boolean = clean(a).equals(clean(b), ignoreCase = true)
     }

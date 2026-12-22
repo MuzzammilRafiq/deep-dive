@@ -4,6 +4,13 @@ Notable changes to VD, and to OpenPhoneUse before the fork, are listed here, new
 
 ## [Unreleased]
 
+- A Live call survives a broken connection, such as going from Wi-Fi to mobile data: it connects again by itself, up to five times, and goes on with what you had asked, without repeating steps already done. Before, the call ended.
+- A muted call no longer ends after two minutes, and muting right after a sentence no longer cuts off its end.
+- In Direct mode Gemini waits for each step's result before it goes on, which newer Live models no longer do unless told to.
+- In Direct mode, tapping a listed button by position takes one screenshot less.
+- Less work on screen during a call: your voice level no longer redraws the call screen and the bubble.
+- The log shows the tokens a Live call uses, warns above 50K a minute, and trims Direct screen trees and background refreshes above 45K a minute to stay below the 65K free-tier ceiling.
+- On slow networks, queued microphone audio is capped at 192 KB (~4 s instead of ~11.5 s) so screenshots and tool results are not stuck behind stale audio.
 - VD is now Gemini Live plus Settings. Removed: the chat screen and result cards, routines and reminders, home-screen widgets, nudges, notification analysis, Today and the daily summary, Google and MCP connectors, the side-button assistant, dictation, foldable layouts, and Arabic. What those features stored on the phone, including connector sign-ins, is deleted on upgrade; conversations and memories stay.
 - Adding a calendar event and making an album now ask through the same approval as alarms, instead of a button on a chat card.
 - **Phone permissions** in Settings also lists Location, Calendar and Photos.

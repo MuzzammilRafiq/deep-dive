@@ -49,9 +49,11 @@ class LiveAudioEngine(
     @Volatile private var muted = false
 
     /** Throws [IllegalStateException] with a message for the user when the microphone or speaker can't be opened. */
-    override fun start(onMicPcm16k: (pcm: ByteArray, level: Float) -> Unit) = synchronized(lock) {
+    override fun start(onMicPcm16k: (pcm: ByteArray, level: Float) -> Unit) = start(onMicPcm16k) {}
+
+    override fun start(onMicPcm16k: (pcm: ByteArray, level: Float) -> Unit, onAudioError: (String) -> Unit) = synchronized(lock) {
         stop()
-        val created = Session(onMicPcm16k)
+        val created = Session(onMicPcm16k, onAudioError)
         try {
             created.open()
         } catch (e: Exception) {
@@ -89,9 +91,12 @@ class LiveAudioEngine(
     private class Chunk(val pcm: ByteArray, val generation: Int)
 
     /** One start-to-stop stretch. Its threads release the recorder and the track themselves, as they leave. */
-    private inner class Session(private val onMic: (ByteArray, Float) -> Unit) {
+    private inner class Session(
+        private val onMic: (ByteArray, Float) -> Unit,
+        private val onAudioError: (String) -> Unit,
+    ) {
         @Volatile private var running = true
-        private var record: AudioRecord? = null
+        @Volatile private var record: AudioRecord? = null
         private var track: AudioTrack? = null
         private var micThread: Thread? = null
         private var speakerThread: Thread? = null
@@ -106,8 +111,10 @@ class LiveAudioEngine(
         @Suppress("DEPRECATION")
         private val speakerphoneBefore = quietly("speakerphone state") { audio.isSpeakerphoneOn } ?: false
 
-        private val queue = LinkedBlockingQueue<Chunk>()
+        private val queue = LinkedBlockingQueue<Chunk>(MAX_PLAYBACK_CHUNKS)
         private val playback = Any()
+        private val micLock = Any()
+        private val trackLock = Any()
         // Guarded by playback. A flush starts a new generation, so the writer drops what it still holds of the old one.
         private var generation = 0
         private var queuedBytes = 0L
@@ -139,14 +146,28 @@ class LiveAudioEngine(
             quietly("unwatching headphones") { audio.unregisterAudioDeviceCallback(mediaRoute) }
             muteMedia()
             synchronized(playback) { resetPlayback() }
-            // Stopping also ends a blocking read or write.
-            quietly("stopping the mic") { record?.stop() }
-            quietly("stopping the speaker") {
-                track?.pause()
-                track?.flush()
+            // Stopping also ends a blocking read or write. Guard with micLock so readLoop cannot release first.
+            synchronized(micLock) {
+                val rec = record
+                if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED &&
+                    rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                ) {
+                    quietly("stopping the mic") { rec.stop() }
+                }
             }
-            micThread?.interrupt() ?: quietly("releasing the mic") { record?.release() }
-            speakerThread?.interrupt() ?: quietly("releasing the speaker") { track?.release() }
+            synchronized(trackLock) {
+                quietly("stopping the speaker") {
+                    track?.pause()
+                    track?.flush()
+                }
+            }
+            val mt = micThread
+            val st = speakerThread
+            if (mt != null) mt.interrupt() else synchronized(micLock) { quietly("releasing the mic") { record?.release(); record = null } }
+            if (st != null) st.interrupt() else synchronized(trackLock) { quietly("releasing the speaker") { track?.release(); track = null } }
+            // Wait briefly so AudioRecord/AudioTrack release before a rapid reconnect tries to re-acquire the mic.
+            if (mt != null && mt !== Thread.currentThread()) runCatching { mt.join(CLOSE_JOIN_MS) }
+            if (st != null && st !== Thread.currentThread()) runCatching { st.join(CLOSE_JOIN_MS) }
             if (playAudio) giveAudioBack()
         }
 
@@ -170,26 +191,68 @@ class LiveAudioEngine(
             return mic
         }
 
-        private fun readLoop(mic: AudioRecord) {
+        private fun attachEffects(mic: AudioRecord): List<AudioEffect> = if (!playAudio) {
+            emptyList()
+        } else {
+            listOfNotNull(
+                effect("echo canceler") { if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(mic.audioSessionId) else null },
+                effect("noise suppressor") { if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(mic.audioSessionId) else null },
+            )
+        }
+
+        private fun readLoop(initialMic: AudioRecord) {
             quietly("raising the mic thread's priority") { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-            val effects = if (!playAudio) {
-                emptyList()
-            } else {
-                listOfNotNull(
-                    effect("echo canceler") { if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(mic.audioSessionId) else null },
-                    effect("noise suppressor") { if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(mic.audioSessionId) else null },
-                )
-            }
+            var mic = initialMic
+            var effects = attachEffects(mic)
             val buffer = ByteArray(MIC_CHUNK_BYTES)
+            val zeroChunk = ByteArray(MIC_CHUNK_BYTES)
             var silenceLeft = 0
             var failures = 0
+            var recovered = false
+            var fatalError = false
             try {
                 while (running) {
                     val read = mic.read(buffer, 0, buffer.size)
                     if (!running) break
                     if (read <= 0) {
-                        if (++failures >= MAX_MIC_FAILURES) {
-                            Log.w(TAG, "the mic stopped delivering audio ($read)")
+                        val dead = read == AudioRecord.ERROR_DEAD_OBJECT || read == AudioRecord.ERROR_INVALID_OPERATION
+                        if (dead || ++failures >= MAX_MIC_FAILURES) {
+                            if (!recovered && running) {
+                                recovered = true
+                                failures = 0
+                                Log.w(TAG, "the mic stopped delivering audio ($read); trying to reopen once")
+                                effects.forEach { quietly("releasing an audio effect") { it.release() } }
+                                effects = emptyList()
+                                synchronized(micLock) {
+                                    quietly("releasing the mic") { mic.release() }
+                                    if (record === mic) record = null
+                                }
+                                Thread.sleep(250)
+                                if (!running) break
+                                val reopened = quietly("reopening the mic") {
+                                    openMic().also {
+                                        it.startRecording()
+                                        check(it.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+                                    }
+                                }
+                                if (reopened != null) {
+                                    val accepted = synchronized(micLock) {
+                                        if (!running) {
+                                            quietly("releasing the mic") { reopened.release() }
+                                            false
+                                        } else {
+                                            mic = reopened
+                                            record = reopened
+                                            true
+                                        }
+                                    }
+                                    if (!accepted) break
+                                    effects = attachEffects(reopened)
+                                    continue
+                                }
+                            }
+                            Log.w(TAG, "the mic stopped delivering audio permanently ($read)")
+                            fatalError = true
                             break
                         }
                         Thread.sleep(20)
@@ -199,19 +262,28 @@ class LiveAudioEngine(
                     if (muted || (playAudio && micClosed())) {
                         if (silenceLeft > 0) {
                             silenceLeft -= read
-                            onMic(ByteArray(read), 0f)
+                            onMic(if (read == zeroChunk.size) zeroChunk else ByteArray(read), 0f)
                         }
                     } else {
                         silenceLeft = SILENCE_TAIL_BYTES
-                        val pcm = buffer.copyOf(read)
-                        onMic(pcm, pcm16Level(pcm))
+                        // onMic consumes the PCM buffer synchronously, so reuse buffer when a full chunk was read.
+                        val pcm = if (read == buffer.size) buffer else buffer.copyOf(read)
+                        onMic(pcm, pcm16Level(pcm, 0, read))
                     }
                 }
             } catch (_: InterruptedException) {
                 // Stopped.
             } finally {
                 effects.forEach { quietly("releasing an audio effect") { it.release() } }
-                quietly("releasing the mic") { mic.release() }
+                synchronized(micLock) {
+                    quietly("releasing the mic") { mic.release() }
+                    if (record === mic) record = null
+                }
+                if (fatalError && running) {
+                    running = false
+                    muteMedia()
+                    onAudioError("The microphone stopped delivering audio. Tap Retry to reconnect.")
+                }
             }
         }
 
@@ -259,8 +331,12 @@ class LiveAudioEngine(
                 val now = SystemClock.elapsedRealtime()
                 val startsAt = if (playsUntil > now) playsUntil else now + OUTPUT_LATENCY_MS
                 playsUntil = startsAt + playMs(whole.size.toLong())
+                val chunk = Chunk(whole, generation)
+                while (!queue.offer(chunk)) {
+                    val dropped = queue.poll() ?: break
+                    if (dropped.generation == generation) queuedBytes = (queuedBytes - dropped.pcm.size).coerceAtLeast(0L)
+                }
                 queuedBytes += whole.size
-                queue.add(Chunk(whole, generation))
             }
         }
 
@@ -269,10 +345,13 @@ class LiveAudioEngine(
                 if (!running) return
                 resetPlayback()
             }
-            quietly("flushing the speaker") {
-                track?.pause()
-                track?.flush()
-                track?.play()
+            synchronized(trackLock) {
+                if (!running) return
+                quietly("flushing the speaker") {
+                    track?.pause()
+                    track?.flush()
+                    track?.play()
+                }
             }
         }
 
@@ -299,7 +378,10 @@ class LiveAudioEngine(
             } catch (_: InterruptedException) {
                 // Stopped.
             } finally {
-                quietly("releasing the speaker") { speaker.release() }
+                synchronized(trackLock) {
+                    quietly("releasing the speaker") { speaker.release() }
+                    if (track === speaker) track = null
+                }
             }
         }
 
@@ -384,8 +466,10 @@ class LiveAudioEngine(
         private const val SPEAKER_RATE = 24_000
         private const val MIC_CHUNK_BYTES = 1280 // 40 ms
         private const val SPEAKER_SLICE_BYTES = 960 // 20 ms
-        private const val SILENCE_TAIL_BYTES = MIC_RATE * 2 // 1 s
+        private const val SILENCE_TAIL_BYTES = (MIC_RATE * 2 * 600) / 1000 // 600 ms (> 480 ms VAD silence)
         private const val MAX_MIC_FAILURES = 50
+        private const val MAX_PLAYBACK_CHUNKS = 250
+        private const val CLOSE_JOIN_MS = 200L
 
         /** The mic stays closed this long after the voice ends, so its last syllable doesn't echo back in. */
         private const val ECHO_TAIL_MS = 300L
@@ -417,13 +501,15 @@ class LiveAudioEngine(
         internal fun pcm16Level(pcm: ByteArray, offset: Int = 0, size: Int = pcm.size - offset): Float {
             val samples = size / 2
             if (samples == 0) return 0f
-            var sum = 0.0
-            for (i in 0 until samples) {
-                val at = offset + i * 2
+            var sum = 0L
+            var at = offset
+            val end = offset + samples * 2
+            while (at < end) {
                 val sample = (pcm[at].toInt() and 0xFF) or (pcm[at + 1].toInt() shl 8)
-                sum += sample.toDouble() * sample
+                sum += sample.toLong() * sample
+                at += 2
             }
-            return (sqrt(sum / samples) / 32768).toFloat().coerceIn(0f, 1f)
+            return (sqrt(sum.toDouble() / samples) / 32768.0).toFloat().coerceIn(0f, 1f)
         }
 
         /** Audio calls fail in device-specific ways, and none of these is worth ending the call for. */

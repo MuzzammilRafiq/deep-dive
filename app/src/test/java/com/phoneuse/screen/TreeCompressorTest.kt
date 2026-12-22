@@ -136,4 +136,82 @@ class TreeCompressorTest {
         assertTrue(carousel.text.contains("more-right"))
         assertFalse(TreeCompressor.compress(snap(list(more = false, horizontal = false))).listContinues)
     }
+
+    @Test fun unlabeledScrollContainerDoesNotAbsorbDescendantTextViews() {
+        val longA = "First article paragraph about quarterly revenue growth and product milestones"
+        val longB = "Second article paragraph with important details that must never be truncated"
+        val childA = UiNode(
+            windowId = 1, path = listOf(0, 0), className = "android.widget.TextView", text = longA,
+            contentDescription = null, hint = null, viewId = null, bounds = Bounds(20, 100, 1060, 220),
+        )
+        val childB = UiNode(
+            windowId = 1, path = listOf(0, 1), className = "android.widget.TextView", text = longB,
+            contentDescription = null, hint = null, viewId = null, bounds = Bounds(20, 240, 1060, 360),
+        )
+        val scroller = UiNode(
+            windowId = 1, path = listOf(0), className = "android.widget.ScrollView", text = null,
+            contentDescription = null, hint = null, viewId = null, bounds = Bounds(0, 80, 1080, 2200),
+            scrollable = true, moreAfter = true, children = listOf(childA, childB),
+        )
+        val c = TreeCompressor.compress(snap(scroller))
+        assertTrue(c.text, c.text.contains("First article paragraph"))
+        assertTrue(c.text, c.text.contains("Second article paragraph"))
+        assertEquals("scroller + both child TextViews should be kept separately", 3, c.elements.size)
+    }
+
+    @Test fun occlusionRechecksEarlierRectsAfterShrinkingAndRejectsSlivers() {
+        // Rect 1 covers top half (0..100); rect 2 covers bottom half (98..200). Together they leave only a <4px sliver.
+        val target = Bounds(0, 0, 200, 200)
+        val result = Occlusion.visiblePart(target, listOf(Bounds(0, 0, 200, 100), Bounds(0, 98, 200, 200)))
+        assertEquals(null, result)
+    }
+
+    @Test fun emptyClickableWrapperSupersededByOverlappingActionableChildIsSkipped() {
+        val innerBtn = node(text = "Subscribe", cls = "android.widget.Button", b = Bounds(100, 200, 500, 300), clickable = true)
+        val wrapper = node(cls = "android.widget.FrameLayout", b = Bounds(96, 198, 504, 302), clickable = true, children = listOf(innerBtn))
+        val leafIcon = node(cls = "android.widget.ImageView", b = Bounds(10, 10, 90, 90), clickable = true)
+        val smallMenu = node(desc = "More", cls = "android.widget.ImageButton", b = Bounds(960, 420, 1040, 500), clickable = true)
+        val largeCard = node(cls = "android.widget.LinearLayout", b = Bounds(20, 400, 1060, 700), clickable = true, children = listOf(smallMenu))
+        val c = TreeCompressor.compress(snap(wrapper, leafIcon, largeCard))
+        assertEquals(listOf("Subscribe", "", "", "More"), c.labels.values.toList())
+        assertFalse("redundant empty wrapper must be dropped", c.elements.values.any { it === wrapper })
+        assertTrue("unlabeled leaf icon button must be kept", c.elements.values.any { it === leafIcon })
+        assertTrue("large clickable card with small corner button must be kept", c.elements.values.any { it === largeCard })
+    }
+
+    @Test fun compositeParentLabelAbsorbsBoundaryChildWithoutHidingPartialOrTruncatedText() {
+        val dupWord = node(text = "Home", cls = "android.widget.TextView", b = Bounds(10, 100, 200, 160))
+        val tab = node(
+            desc = "Home, Tab 1 of 4", cls = "android.widget.LinearLayout", b = Bounds(10, 100, 200, 160),
+            clickable = true, children = listOf(dupWord),
+        )
+        val partial = node(text = "Set", cls = "android.widget.TextView", b = Bounds(10, 200, 200, 260))
+        val settingsBtn = node(
+            desc = "Settings", cls = "android.widget.Button", b = Bounds(10, 200, 200, 260),
+            clickable = true, children = listOf(partial),
+        )
+        val tailChild = node(text = "HiddenTail", cls = "android.widget.TextView", b = Bounds(10, 300, 200, 360))
+        val truncatedParent = node(
+            desc = "a".repeat(82) + " HiddenTail", cls = "android.widget.Button", b = Bounds(10, 300, 200, 360),
+            clickable = true, children = listOf(tailChild),
+        )
+        val c = TreeCompressor.compress(snap(tab, settingsBtn, truncatedParent))
+        assertFalse("child 'Home' already in composite parent should be absorbed", c.elements.values.any { it === dupWord })
+        assertTrue("partial word 'Set' inside 'Settings' must not be absorbed", c.elements.values.any { it === partial })
+        assertTrue("child text past 80-char truncation cutoff must remain visible", c.elements.values.any { it === tailChild })
+    }
+
+    @Test fun clippedToFastPathAndSnapshotCompressionCacheWorkWithoutChangingValues() {
+        val inside = Bounds(10, 20, 300, 400)
+        org.junit.Assert.assertSame(inside, inside.clippedTo(1080, 2520))
+        val coords = ScreenCoordinates(1080, 2520)
+        assertEquals(coords.model(540, 1260), coords.modelX(540) to coords.modelY(1260))
+
+        val s = snap(node(text = "Play", clickable = true))
+        val first = TreeCompressor.compress(s)
+        val second = TreeCompressor.compress(s)
+        val apps = TreeCompressor.compressApps(s)
+        org.junit.Assert.assertSame(first, second)
+        org.junit.Assert.assertSame(first, apps)
+    }
 }

@@ -13,6 +13,9 @@ class ReadBudget(deadline: Long, private val maxNodes: Int = AccessibilityTreeRe
         private set
 
     @Volatile
+    private var stopped = false
+
+    @Volatile
     var nodes = 0
         private set
 
@@ -20,20 +23,25 @@ class ReadBudget(deadline: Long, private val maxNodes: Int = AccessibilityTreeRe
     var truncated = false
         private set
 
-    /** Lets the read run at least until [d]. */
+    /** Lets the read run at least until [d], unless it has already been stopped. */
     @Synchronized
     fun extendTo(d: Long) {
-        if (d > deadline) deadline = d
+        if (!stopped && d > deadline) deadline = d
     }
 
     /** Ends the read at its next node. */
     @Synchronized
     fun stop() {
+        stopped = true
         deadline = Long.MIN_VALUE
     }
 
     fun spent(): Boolean {
         if (truncated) return true
+        if (stopped) {
+            truncated = true
+            return true
+        }
         val count = ++nodes
         val d = deadline
         if (count > maxNodes || d == Long.MIN_VALUE || ((count and 15) == 0 && SystemClock.uptimeMillis() > d)) {

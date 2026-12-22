@@ -31,4 +31,10 @@ class NodeMatchTest {
         assertFalse(NodeMatch.byPosition(button, "android.widget.Button", Bounds(0, 1900, 1800, 2200)))
         assertFalse(NodeMatch.byPosition(button, "android.widget.LinearLayout", button.bounds))
     }
+
+    @Test fun boundsNearRejectsContainersBeforeStringChecks() {
+        assertTrue(NodeMatch.boundsNear(button.bounds, Bounds(804, 2002, 1004, 2102)))
+        assertFalse(NodeMatch.boundsNear(button.bounds, Bounds(0, 1900, 1080, 2200)))
+        assertFalse(NodeMatch.boundsNear(button.bounds, Bounds(820, 2000, 1020, 2100)))
+    }
 }

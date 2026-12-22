@@ -37,8 +37,9 @@ internal class MediaMute(private val phone: Phone) {
         val quiet = listening && !phone.private
         if (quiet == held || (quiet && !phone.audible)) return
         if (quiet) {
-            phone.owed = true
+            // Mute first so a SecurityException (e.g. DND restriction) never persists owed = true without muting.
             phone.mute(true)
+            phone.owed = true
         } else {
             release()
         }
@@ -79,8 +80,8 @@ internal class AndroidMediaSound(context: Context) : MediaMute.Phone {
 
     override var owed: Boolean
         get() = prefs.getBoolean(OWED, false)
-        // At once: a process that is killed has no time to write it later.
-        set(value) = prefs.edit(commit = true) { putBoolean(OWED, value) }
+        // Async apply avoids synchronous disk fsync on Main (headphone callback) or the Live controller dispatcher.
+        set(value) = prefs.edit(commit = false) { putBoolean(OWED, value) }
 
     override fun mute(muted: Boolean) {
         AppLog.i("audio") { if (muted) "muting the phone's media sound, so that the call does not hear it" else "the phone's media sound is back" }

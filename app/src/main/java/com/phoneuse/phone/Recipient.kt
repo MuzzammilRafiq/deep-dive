@@ -26,7 +26,7 @@ sealed interface Recipient {
  */
 class RecipientResolver(private val contacts: ContactsSource?) {
     fun resolve(to: String): Recipient {
-        val asked = to.replace(Regex("\\s+"), " ").trim()
+        val asked = to.replace(WHITESPACE, " ").trim()
         if (asked.isEmpty()) return Recipient.Unclear("받는 사람(to)이 비었어요")
         SmsTool.normalizeNumber(asked)?.let { return Recipient.Found(it) }
         // Digits and signs only, but not a number (too short or long, or a * or # code): never dialled.
@@ -65,4 +65,8 @@ class RecipientResolver(private val contacts: ContactsSource?) {
     /** [numbers] without the ones that are a line already there written another way (010… and +82 10…). */
     private fun lines(numbers: List<String>): List<String> =
         numbers.fold(emptyList()) { kept, n -> if (kept.any { ContactAdder.sameNumber(it, n) }) kept else kept + n }
+
+    private companion object {
+        val WHITESPACE = Regex("\\s+")
+    }
 }

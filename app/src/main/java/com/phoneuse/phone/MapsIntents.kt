@@ -28,7 +28,7 @@ object MapsIntents {
 
     fun routeTarget(lat: Double, lng: Double, name: String, installed: (String) -> Boolean): Target = when {
         installed(NAVER) -> Target(
-            "nmap://route/public?dlat=$lat&dlng=$lng&dname=${encode(name)}&appname=com.phoneuse",
+            "nmap://route/public?dlat=$lat&dlng=$lng&dname=${encode(name)}&appname=${com.phoneuse.BuildConfig.APPLICATION_ID}",
             NAVER,
         )
         installed(KAKAO) -> Target("kakaomap://route?ep=$lat,$lng&by=PUBLICTRANSIT", KAKAO)

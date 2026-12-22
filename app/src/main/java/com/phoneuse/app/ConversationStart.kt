@@ -3,6 +3,7 @@ package com.phoneuse.app
 import com.phoneuse.chat.Attachment
 import com.phoneuse.chat.ChatRepository
 import com.phoneuse.chat.MessageRole
+import com.phoneuse.chat.SqliteChatRepository
 import kotlinx.coroutines.flow.first
 
 /** Where a run's user message landed. */
@@ -38,6 +39,13 @@ object ConversationStart {
      */
     suspend fun markInterrupted(chats: ChatRepository, startedAt: Long, text: String): List<Long> {
         val marked = ArrayList<Long>()
+        if (chats is SqliteChatRepository) {
+            // Fast single-SQL lookup avoids N+1 full message/JSON decoding on every cold start.
+            for (cid in chats.findInterrupted(startedAt)) {
+                if (chats.addMessage(cid, MessageRole.ASSISTANT, text, thirdParty = true) != ChatRepository.NO_MESSAGE) marked += cid
+            }
+            return marked
+        }
         for (c in chats.conversations().first()) {
             val last = chats.messages(c.id).first().lastOrNull() ?: continue
             if (last.role != MessageRole.USER || last.createdAt >= startedAt) continue

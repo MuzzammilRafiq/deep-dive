@@ -217,4 +217,62 @@ class ChatCompletionsClientTest {
         assertFalse(text, text.contains("encrypted_content"))
         assertNull((Json.parseToJsonElement(text) as JsonObject)["reasoning"])
     }
+
+    @Test fun contentFilterFinishReasonThrowsNonRetryableStoppedEarly() = runBlocking {
+        server.enqueue(sse("""{"choices":[{"delta":{"content":"partial"},"finish_reason":"content_filter"}]}"""))
+        try {
+            client().next("i", listOf(InputItem.UserText("go")), emptyList()) {}
+            fail("expected ModelException")
+        } catch (e: ModelException) {
+            assertEquals(ModelFailure.STOPPED_EARLY, e.failure)
+            assertFalse(e.retryable)
+            assertTrue(e.afterOutput)
+            assertEquals("incomplete:content_filter", e.code)
+        }
+    }
+
+    @Test fun multipleIndexlessIdlessToolCallsDoNotOverwriteEachOther() = runBlocking {
+        server.enqueue(
+            sse(
+                """{"choices":[{"delta":{"tool_calls":[{"function":{"name":"tap","arguments":"{\"x\":1}"}},{"function":{"name":"scroll","arguments":"{\"direction\":\"down\"}"}}]},"finish_reason":"tool_calls"}]}""",
+            ),
+        )
+        val turn = client().next("i", listOf(InputItem.UserText("go")), listOf(tool)) {}
+        assertEquals(listOf("tap", "scroll"), turn.calls.map { it.name })
+    }
+
+    @Test fun listModelsThrowsBadResponseOnNonJsonHtml() {
+        server.enqueue(MockResponse().setBody("<html>captive portal</html>"))
+        try {
+            ChatCompletionsClient.listModels(endpoint(), "test-key", http)
+            fail("expected ModelException")
+        } catch (e: ModelException) {
+            assertEquals(ModelFailure.BAD_RESPONSE, e.failure)
+        }
+    }
+
+    @Test fun chunkedRequestSetsExactContentLengthAndSeparatesIdenticalStringsAcrossRoles() = runBlocking {
+        server.enqueue(sse("""{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"""))
+        val shared = "same-literal"
+        client().next(
+            "한글 system",
+            listOf(
+                InputItem.DeveloperText(shared),
+                InputItem.UserText(shared),
+                InputItem.AssistantText(shared),
+                InputItem.UserImage("QUJD", "image/jpeg"),
+            ),
+            listOf(tool),
+        ) {}
+        val req = server.takeRequest()
+        val raw = req.body.readByteArray()
+        assertEquals(raw.size.toString(), req.getHeader("Content-Length"))
+        val messages = Json.parseToJsonElement(raw.decodeToString()).jsonObject["messages"]!!.jsonArray
+        val firstUserParts = messages[1].jsonObject["content"]!!.jsonArray
+        assertEquals("<app_context>\nsame-literal\n</app_context>", firstUserParts[0].jsonObject["text"]!!.jsonPrimitive.content)
+        assertEquals("same-literal", firstUserParts[1].jsonObject["text"]!!.jsonPrimitive.content)
+        assertEquals("same-literal", messages[2].jsonObject["content"]!!.jsonPrimitive.content)
+        val imgPart = messages[3].jsonObject["content"]!!.jsonArray[0].jsonObject
+        assertEquals("data:image/jpeg;base64,QUJD", imgPart["image_url"]!!.jsonObject["url"]!!.jsonPrimitive.content)
+    }
 }

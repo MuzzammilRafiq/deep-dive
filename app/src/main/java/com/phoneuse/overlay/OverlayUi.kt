@@ -1,7 +1,6 @@
 package com.phoneuse.overlay
 
 import com.phoneuse.i18n.tr
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -40,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -90,27 +90,40 @@ private const val GLOW_STEPS = 10
 private const val CORNER_DP = 36f
 private const val EDGE_DP = 3f
 private const val GLOW_DP = 26f
+private const val BORDER_PULSE_STEP_MS = 66L
+private const val BORDER_PULSE_HALF_STEPS = 27
 
 private class GlowRing(val color: Color, val topLeft: Offset, val size: Size, val corner: CornerRadius, val stroke: Stroke)
 
 @Composable
 fun BorderGlow(phase: AgentPhase) {
     val pulsing = phase == AgentPhase.THINKING
-    // The animation exists only while THINKING; its value is read in the graphics layer (no recomposition).
-    val animated: State<Float>? = if (pulsing) {
-        rememberInfiniteTransition(label = "border").animateFloat(
-            initialValue = 0.5f,
-            targetValue = 1.0f,
-            animationSpec = infiniteRepeatable(tween(1800, easing = LinearEasing), RepeatMode.Reverse),
-            label = "borderAlpha",
-        )
-    } else {
-        null
+    // Step-throttled (~15 Hz) pulse read strictly in graphicsLayer (zero recomposition) so LTPO panels
+    // are not locked to 120 Hz compositing a full-screen translucent overlay layer during THINKING.
+    val pulseAlpha = remember { mutableFloatStateOf(0.75f) }
+    LaunchedEffect(pulsing) {
+        if (!pulsing) {
+            pulseAlpha.floatValue = 0.75f
+            return@LaunchedEffect
+        }
+        var step = 0
+        val cycle = BORDER_PULSE_HALF_STEPS * 2
+        while (true) {
+            val pos = step % cycle
+            val t = if (pos <= BORDER_PULSE_HALF_STEPS) {
+                pos.toFloat() / BORDER_PULSE_HALF_STEPS
+            } else {
+                (cycle - pos).toFloat() / BORDER_PULSE_HALF_STEPS
+            }
+            pulseAlpha.floatValue = 0.5f + 0.5f * t
+            step++
+            delay(BORDER_PULSE_STEP_MS)
+        }
     }
     Box(
         Modifier
             .fillMaxSize()
-            .graphicsLayer { alpha = animated?.value ?: 0.75f }
+            .graphicsLayer { alpha = pulseAlpha.floatValue }
             .drawWithCache {
                 val edge = EDGE_DP.dp.toPx()
                 val glow = GLOW_DP.dp.toPx()
@@ -199,6 +212,9 @@ fun DockContent(
     LaunchedEffect(imeVisible) {
         if (imeWasVisible && !imeVisible) focusManager.clearFocus()
         imeWasVisible = imeVisible
+    }
+    LaunchedEffect(card?.id) {
+        focusManager.clearFocus()
     }
 
     // Text typed while a question card is open answers that card (with its id); otherwise it steers.
@@ -390,18 +406,23 @@ private fun StopChip(onStop: () -> Unit) {
     }
 }
 
-/** A 9dp dot in the text colour with a soft blue halo that breathes while the agent works. */
+/** A 9dp dot in the text colour with a soft halo that breathes in the graphics layer (zero recomposition). */
 @Composable
 private fun StatusDot(live: Boolean) {
-    val halo: Float = if (live) {
+    val halo: State<Float>? = if (live) {
         val t = rememberInfiniteTransition(label = "dot")
-        val a by t.animateFloat(0.10f, 0.26f, infiniteRepeatable(tween(800), RepeatMode.Reverse), label = "halo")
-        a
+        t.animateFloat(0.10f, 0.26f, infiniteRepeatable(tween(800), RepeatMode.Reverse), label = "halo")
     } else {
-        0.16f
+        null
     }
     Box(Modifier.size(19.dp), contentAlignment = Alignment.Center) {
-        Box(Modifier.size(19.dp).clip(CircleShape).background(Halo.copy(alpha = halo)))
+        Box(
+            Modifier
+                .size(19.dp)
+                .graphicsLayer { alpha = halo?.value ?: 0.16f }
+                .clip(CircleShape)
+                .background(Halo),
+        )
         Box(Modifier.size(9.dp).clip(CircleShape).background(pu.text))
     }
 }

@@ -4,14 +4,11 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.phoneuse.log.Log
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -36,8 +33,10 @@ object UsageDays {
         (days - 1 downTo 0).map { back ->
             val date = today.minusDays(back.toLong())
             val day = rows.filter { it.date == date }
-            val counts = day.groupBy { it.kind }.mapValues { (_, r) -> r.sumOf { it.count } }
-            DayUsage(date, counts, day.sumOf { it.inputTokens }, day.sumOf { it.outputTokens })
+            val counts = day.groupBy { it.kind }.mapValues { (_, r) -> r.sumOf { it.count.toLong() }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt() }
+            val inTok = day.sumOf { it.inputTokens.toLong() }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val outTok = day.sumOf { it.outputTokens.toLong() }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            DayUsage(date, counts, inTok, outTok)
         }
 }
 
@@ -46,21 +45,21 @@ object UsageDays {
  * than [KEEP_DAYS] are dropped).
  */
 class UsageStore(context: Context, private val zone: () -> ZoneId = { ZoneId.systemDefault() }) {
-    private val helper = Helper(context.applicationContext)
+    private val appContext = context.applicationContext
+    private val helper = Helper(appContext)
 
     /** Serialises every write. */
     private val writeLock = Mutex()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _version = MutableStateFlow(0L)
 
     /** Bumped after every [record], so screens re-read [daily]. */
     val version: StateFlow<Long> = _version.asStateFlow()
 
-    init {
-        // Earlier versions kept the last limits report and its alert marks here. Runs at every start and does
-        // nothing once they are gone; a failure just tries again next start.
-        scope.launch {
+    /** One-time cleanup of retired limit-report keys; avoids opening usage.db when it does not exist yet. */
+    suspend fun dropRetiredKv() {
+        if (!appContext.getDatabasePath(DB_NAME).exists()) return
+        withContext(Dispatchers.IO) {
             writeLock.withLock {
                 guarded { helper.writableDatabase.delete("kv", "key IN (?, ?)", arrayOf(RETIRED_LATEST, RETIRED_NOTIFIED)) }
             }
@@ -69,37 +68,41 @@ class UsageStore(context: Context, private val zone: () -> ZoneId = { ZoneId.sys
 
     suspend fun record(kind: RequestKind, at: Long = System.currentTimeMillis(), count: Int = 1, inputTokens: Int = 0, outputTokens: Int = 0) {
         if (count <= 0) return
-        withContext(Dispatchers.IO) {
+        val ok = withContext(Dispatchers.IO) {
             writeLock.withLock {
                 guarded {
                     val day = Instant.ofEpochMilli(at).atZone(zone()).toLocalDate()
                     val db = helper.writableDatabase
-                    db.beginTransaction()
+                    db.beginTransactionNonExclusive()
                     try {
                         db.execSQL(
                             "INSERT INTO daily(day, kind, n, in_tokens, out_tokens) VALUES(?, ?, ?, ?, ?) ON CONFLICT(day, kind) " +
                                 "DO UPDATE SET n = n + excluded.n, in_tokens = in_tokens + excluded.in_tokens, out_tokens = out_tokens + excluded.out_tokens",
-                            arrayOf<Any>(day.toString(), kind.name, count, inputTokens, outputTokens),
+                            arrayOf<Any>(day.toString(), kind.name, count, inputTokens.coerceAtLeast(0), outputTokens.coerceAtLeast(0)),
                         )
                         db.delete("daily", "day < ?", arrayOf(day.minusDays(KEEP_DAYS).toString()))
                         db.setTransactionSuccessful()
                     } finally {
                         db.endTransaction()
                     }
+                    true
                 }
             }
-        }
-        _version.update { it + 1 }
+        } == true
+        if (ok) _version.update { it + 1 }
     }
 
     /** Settings "모든 데이터 지우기": the daily request counts go. */
     suspend fun clear() {
-        withContext(Dispatchers.IO) {
+        val ok = withContext(Dispatchers.IO) {
             writeLock.withLock {
-                guarded { helper.writableDatabase.delete("daily", null, null) }
+                guarded {
+                    helper.writableDatabase.delete("daily", null, null)
+                    true
+                }
             }
-        }
-        _version.update { it + 1 }
+        } == true
+        if (ok) _version.update { it + 1 }
     }
 
     /** The last [days] days including today, oldest first. */
@@ -112,7 +115,8 @@ class UsageStore(context: Context, private val zone: () -> ZoneId = { ZoneId.sys
             ).use { c ->
                 buildList {
                     while (c.moveToNext()) {
-                        val kind = RequestKind.entries.firstOrNull { it.name == c.getString(1) }
+                        val kindName = c.getString(1)
+                        val kind = RequestKind.entries.firstOrNull { it.name == kindName }
                         val date = runCatching { LocalDate.parse(c.getString(0)) }.getOrNull()
                         if (kind != null && date != null) add(UsageRow(date, kind, c.getInt(2), c.getInt(3), c.getInt(4)))
                     }
@@ -130,6 +134,13 @@ class UsageStore(context: Context, private val zone: () -> ZoneId = { ZoneId.sys
     }
 
     private class Helper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 2) {
+        override fun onConfigure(db: SQLiteDatabase) {
+            super.onConfigure(db)
+            db.enableWriteAheadLogging()
+            db.rawQuery("PRAGMA synchronous = NORMAL", null).close()
+            db.rawQuery("PRAGMA busy_timeout = 5000", null).close()
+        }
+
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
                 "CREATE TABLE daily (day TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL, " +

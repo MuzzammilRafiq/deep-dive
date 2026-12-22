@@ -6,7 +6,9 @@ import kotlin.math.roundToInt
 class ScreenCoordinates(private val width: Int, private val height: Int) {
     fun x(value: Int) = pixel(value, width)
     fun y(value: Int) = pixel(value, height)
-    fun model(x: Int, y: Int) = normalized(x, width) to normalized(y, height)
+    fun modelX(px: Int): Int = normalized(px, width)
+    fun modelY(py: Int): Int = normalized(py, height)
+    fun model(x: Int, y: Int) = modelX(x) to modelY(y)
 
     private fun pixel(value: Int, size: Int): Int {
         require(value in 0..1000 && size > 0)

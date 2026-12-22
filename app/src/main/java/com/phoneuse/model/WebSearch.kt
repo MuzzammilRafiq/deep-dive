@@ -120,8 +120,8 @@ object WebSearch {
             val lineStart = run.range.first == 0 || marked[run.range.first - 1] == '\n'
             if (lineStart) stretches.joinToString("") else stretches.firstOrNull(String::isNotEmpty).orEmpty()
         }
-            .replace(Regex("""[ \t]+\n"""), "\n")
-            .replace(Regex("""\n{3,}"""), "\n\n")
+            .replace(TRAILING_SPACES, "\n")
+            .replace(EXCESS_NEWLINES, "\n\n")
             .trimEnd()
     }
 
@@ -132,6 +132,8 @@ object WebSearch {
      * mark after it is read once rather than once from each of its spaces.
      */
     private val MARK_RUN = Regex("""(?<![ \t])[ \t]*\uE200[ \t\uE200]*""")
+    private val TRAILING_SPACES = Regex("""[ \t]+\n""")
+    private val EXCESS_NEWLINES = Regex("""\n{3,}""")
 
     private val WHITESPACE = Regex("""\s+""")
 
