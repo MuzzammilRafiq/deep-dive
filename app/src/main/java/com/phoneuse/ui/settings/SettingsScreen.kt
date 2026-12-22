@@ -87,9 +87,9 @@ import com.phoneuse.app.ModelProviders
 import com.phoneuse.app.SettingsStore
 import com.phoneuse.app.ThemeMode
 import com.phoneuse.live.DEFAULT_LIVE_MODEL
-import com.phoneuse.live.DEFAULT_LIVE_VOICE
+import com.phoneuse.ui.live.explained
+import com.phoneuse.ui.live.shortName
 import com.phoneuse.live.LIVE_MODEL_PRESETS
-import com.phoneuse.live.LIVE_VOICE_PRESETS
 import com.phoneuse.live.LiveTaskMode
 import com.phoneuse.ui.theme.ButtonKind
 import com.phoneuse.ui.theme.IconBtn
@@ -217,12 +217,12 @@ fun SettingsScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
         ) {
-            Section(tr("Account", "계정"), first = true)
-            AccountCard(settings, http, account, scope = scope, onAccountChanged = onAccountChanged, onOpenUsage = onOpenUsage)
-
             LiveSettings(settings, account, scope, onAccountChanged)
 
-            Section("AI")
+            Section(tr("Account", "계정"))
+            AccountCard(settings, http, account, scope = scope, onAccountChanged = onAccountChanged, onOpenUsage = onOpenUsage)
+
+            Section(tr("Delegated tasks", "위임한 작업"))
             Group {
                 val modelValue = (if (modelAuto) tr("Auto · ", "자동 · ") else "") + modelDisplayName(model)
                 ValueRow(tr("Default model", "기본 모델"), modelValue, onClick = onOpenModelSheet, first = true)
@@ -811,55 +811,39 @@ private fun AccountCard(
 private fun LiveSettings(settings: SettingsStore, account: AccountInfo, scope: CoroutineScope, onAccountChanged: () -> Unit) {
     val mode by settings.liveTaskMode.collectAsState(LiveTaskMode.DELEGATE)
     val model by settings.liveModel.collectAsState(DEFAULT_LIVE_MODEL)
-    val voice by settings.liveVoice.collectAsState(DEFAULT_LIVE_VOICE)
     var pickModel by rememberSaveable { mutableStateOf(false) }
-    var pickVoice by rememberSaveable { mutableStateOf(false) }
     val modelTitle = tr("Live model", "Live 모델")
-    val voiceTitle = tr("Live voice", "Live 목소리")
 
-    Section("Gemini Live")
+    Section(tr("Calls", "통화"), first = true)
     Group {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(tr("Task mode", "작업 실행 방식"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = pu.text)
-            Segmented(
-                listOf(LiveTaskMode.DIRECT to tr("Live only", "Live만"), LiveTaskMode.DELEGATE to tr("Delegate", "위임")),
-                mode, { scope.launch { settings.setLiveTaskMode(it) } },
-            )
-            Text(
-                if (mode == LiveTaskMode.DIRECT) {
-                    tr("Gemini Live talks and controls your phone directly.", "Gemini Live가 대화하면서 직접 폰을 조작해요.")
-                } else {
-                    val backend = if (account.mode == AuthMode.CHATGPT) "ChatGPT" else "Gemini"
-                    tr("Gemini Live handles voice while $backend runs phone tasks.",
-                        "Gemini Live가 대화하고 ${backend}에 폰 작업을 맡겨요.")
-                },
-                fontSize = 12.5.sp, lineHeight = 18.sp, color = pu.textSub,
-            )
-        }
-        SubRow(modelTitle, model, onClick = { pickModel = true })
-        ValueRow(voiceTitle, voice, onClick = { pickVoice = true })
-        RowDivider(first = false)
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (account.mode == AuthMode.CHATGPT) {
-                Text(tr("Gemini API key for Live", "Live용 Gemini API 키"), fontSize = 15.sp, fontWeight = FontWeight.Medium, color = pu.text)
+                Text(tr("Gemini API key", "Gemini API 키"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = pu.text)
                 GeminiKeyField(settings, scope, onAccountChanged)
+                Text(tr("Calls always run on Gemini Live, also when ChatGPT does the tasks.", "ChatGPT가 작업할 때도 통화는 Gemini Live로 해요."),
+                    fontSize = 13.sp, lineHeight = 18.sp, color = pu.textSub)
             } else {
                 Text(
-                    if (account.hasApiKey) tr("Using your Gemini API key above", "위의 Gemini API 키를 사용하고 있어요")
-                    else tr("Add your Gemini API key above to use Live.", "Live를 사용하려면 위에 Gemini API 키를 입력하세요."),
-                    fontSize = 13.sp, color = pu.textSub,
+                    if (account.hasApiKey) tr("Uses your Gemini API key from Account below", "아래 계정의 Gemini API 키를 사용해요")
+                    else tr("Add your Gemini API key under Account below to make calls.", "통화하려면 아래 계정에 Gemini API 키를 입력하세요."),
+                    fontSize = 13.sp, lineHeight = 18.sp, color = pu.textSub,
                 )
             }
         }
+        RowDivider(first = false)
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(tr("Who does the work", "누가 작업하나요"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = pu.text)
+            Segmented(LiveTaskMode.entries.map { it to it.shortName() }, mode, { scope.launch { settings.setLiveTaskMode(it) } })
+            Text(
+                mode.explained(if (account.mode == AuthMode.CHATGPT) "ChatGPT" else "Gemini"),
+                fontSize = 13.sp, lineHeight = 18.sp, color = pu.textSub,
+            )
+        }
+        SubRow(modelTitle, model, onClick = { pickModel = true })
     }
     if (pickModel) {
         ChoiceDialog(modelTitle, LIVE_MODEL_PRESETS.map { it to it }, model, { pickModel = false }) {
             scope.launch { settings.setLiveModel(it) }
-        }
-    }
-    if (pickVoice) {
-        ChoiceDialog(voiceTitle, LIVE_VOICE_PRESETS.map { it to it }, voice, { pickVoice = false }) {
-            scope.launch { settings.setLiveVoice(it) }
         }
     }
 }

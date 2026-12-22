@@ -2,9 +2,15 @@ package com.phoneuse.live
 
 import com.phoneuse.app.AuthMode
 import com.phoneuse.chat.ChatMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -116,6 +122,7 @@ class GeminiLiveControllerTest {
     ) : LiveDirectDriver {
         override var holdsPhone = false
         override var busy = false
+        private var running: Deferred<DirectToolOutcome?>? = null
         var handBacks = 0
         var invalidated = 0
         var executor: suspend (LiveToolCall) -> DirectToolOutcome? = {
@@ -130,13 +137,18 @@ class GeminiLiveControllerTest {
         override suspend fun execute(call: LiveToolCall): DirectToolOutcome? {
             busy = true
             holdsPhone = true
+            val step = CoroutineScope(currentCoroutineContext()).async(SupervisorJob()) { executor(call) }.also { running = it }
             return try {
-                executor(call)
+                step.await()
+            } catch (_: CancellationException) {
+                null // As the real one: only the step was stopped.
             } finally {
                 busy = false
             }
         }
         override fun cancelCalls(ids: List<String>) = Unit
+        var stops = 0
+        override fun stopNow() { stops++; running?.cancel() }
         override fun releaseIfIdle() = Unit
         override fun handBack() {
             handBacks++
@@ -541,6 +553,103 @@ class GeminiLiveControllerTest {
             advanceTimeBy(200)
             runCurrent()
             assertTrue(rig.transports[1].textsSent.isEmpty())
+        } finally {
+            rig.tearDown()
+        }
+    }
+
+    @Test fun stopEndsTheStepUnderWayAnswersGeminiAndRefusesTheRest() = runTest {
+        val rig = Rig(this)
+        try {
+            val t = rig.startAndConnect()
+            val direct = rig.directDriver!!
+            var ran = 0
+            direct.executor = { ran++; awaitCancellation() }
+            t.emit(LiveServerEvent.InputTranscript("Clean up my inbox"))
+            t.emit(LiveServerEvent.ToolCalls(listOf(LiveToolCall("a", "tap", buildJsonObject { }), LiveToolCall("b", "tap", buildJsonObject { }))))
+            runCurrent()
+            assertTrue(rig.controller.state.value.working)
+
+            rig.controller.stopTask()
+            runCurrent()
+            assertEquals(1, direct.stops)
+            assertEquals("the second step never starts", 1, ran)
+            assertEquals(listOf("a", "b"), t.toolResponses.map { it.id })
+            assertTrue(t.toolResponses.all { "pressed Stop" in it.response.toString() })
+            assertFalse(rig.controller.state.value.working)
+            assertTrue("the call goes on", rig.controller.state.value.active)
+            assertFalse("the touchscreen is the user's again", direct.holdsPhone)
+
+            // Gemini tries once more anyway.
+            direct.executor = { ran++; DirectToolOutcome(buildJsonObject { put("result", "OK") }) }
+            t.emit(LiveServerEvent.ToolCalls(listOf(LiveToolCall("c", "tap", buildJsonObject { }))))
+            runCurrent()
+            assertEquals(1, ran)
+            assertFalse(rig.controller.state.value.working)
+
+            // The next request works again.
+            t.emit(LiveServerEvent.InputTranscript("Open Maps"))
+            t.emit(LiveServerEvent.ToolCalls(listOf(LiveToolCall("d", "open_app", buildJsonObject { put("name", "Maps") }))))
+            runCurrent()
+            assertEquals(2, ran)
+        } finally {
+            rig.tearDown()
+        }
+    }
+
+    @Test fun stopBetweenTwoStepsTellsGeminiAndIsNotResumedAfterAReconnect() = runTest {
+        val rig = Rig(this)
+        try {
+            val t = rig.startAndConnect()
+            t.emit(LiveServerEvent.InputTranscript("Clean up my inbox"))
+            t.emit(LiveServerEvent.ToolCalls(listOf(LiveToolCall("a", "tap", buildJsonObject { }))))
+            runCurrent()
+            assertTrue("still at it between two steps", rig.controller.state.value.working)
+
+            rig.controller.stopTask()
+            runCurrent()
+            assertEquals(1, t.textsSent.size)
+            assertTrue("pressed Stop" in t.textsSent[0].toString())
+
+            t.emit(LiveServerEvent.Closed(1006, "reset", "dropped"))
+            advanceTimeBy(300)
+            runCurrent()
+            rig.transports[1].emitSetupComplete()
+            advanceTimeBy(200)
+            runCurrent()
+            assertTrue(rig.transports[1].textsSent.isEmpty())
+        } finally {
+            rig.tearDown()
+        }
+    }
+
+    @Test fun stopWithNothingRunningDoesNothing() = runTest {
+        val rig = Rig(this)
+        try {
+            val t = rig.startAndConnect()
+            rig.controller.stopTask()
+            runCurrent()
+            assertTrue(t.textsSent.isEmpty())
+            assertEquals(0, rig.directDriver!!.stops)
+        } finally {
+            rig.tearDown()
+        }
+    }
+
+    @Test fun stopEndsADelegatedTaskButNotTheCall() = runTest {
+        val rig = Rig(this, initialMode = LiveTaskMode.DELEGATE)
+        try {
+            val t = rig.startAndConnect()
+            t.emit(LiveServerEvent.ToolCalls(listOf(LiveToolCall("r", RUN_PHONE_TASK, buildJsonObject { put("task", "Text Anna") }))))
+            runCurrent()
+            assertTrue(rig.controller.state.value.working)
+
+            rig.controller.stopTask()
+            runCurrent()
+            advanceTimeBy(1_000)
+            assertFalse(rig.delegateRunner.running)
+            assertFalse(rig.controller.state.value.working)
+            assertTrue(rig.controller.state.value.active)
         } finally {
             rig.tearDown()
         }

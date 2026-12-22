@@ -41,6 +41,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import com.phoneuse.i18n.tr
 import java.net.InetAddress
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -292,6 +294,12 @@ class GeminiLiveController internal constructor(
         var spokeSinceResult = false
         var turnEndedWhileActing = false
 
+        /** The user pressed Stop: nothing more runs on the phone until they ask again, or Gemini has said it stopped. */
+        var halted = false
+
+        /** Counts presses of Stop, so that a step under way then knows it was meant. */
+        var stops = 0
+
         /** The user is talking, as far as Gemini tells. */
         var speaking = false
 
@@ -323,7 +331,7 @@ class GeminiLiveController internal constructor(
             _state.update {
                 it.copy(
                     status = LiveStatus.CONNECTING, error = null, transcript = emptyList(), activity = null,
-                    pendingApproval = null, elapsedSeconds = 0, connectedAtMs = 0L, connected = false,
+                    pendingApproval = null, acting = false, elapsedSeconds = 0, connectedAtMs = 0L, connected = false,
                 )
             }
             _micLevel.value = 0f
@@ -392,6 +400,36 @@ class GeminiLiveController internal constructor(
         }
     }
 
+    override fun stopTask() {
+        AppLog.i(LOG) { "the user stops the task" }
+        scope.launch {
+            val c = call ?: return@launch
+            val direct = c.direct
+            val directWorks = direct != null && (c.acting || c.openCalls > 0 || direct.busy)
+            if (c.bridge?.stopFromUi() != true && !directWorks) return@launch
+            // Nothing of it may come back after a reconnect.
+            c.request.done()
+            c.lateResults.clear()
+            if (directWorks) {
+                c.halted = true
+                c.stops++
+                // An open call gets its answer in onToolCalls, once the step has ended.
+                val answersCall = c.openCalls > 0
+                direct.stopNow()
+                c.acting = false
+                direct.handBack()
+                if (!answersCall && c.transport?.sendClientText("[app] $STOPPED_BY_USER") == true) awaitReply(c)
+            } else {
+                // Not to be answered, so the user sees it here.
+                c.transport?.sendClientText("[app] $STOPPED_BY_USER", turnComplete = false)
+                addLine(LiveTranscriptLine.Role.SYSTEM, tr("Stopped", "중단했어요"))
+            }
+            c.assistantLine = null
+            refresh(c)
+            wake(c)
+        }
+    }
+
     override fun sendText(text: String) {
         val said = text.trim()
         if (said.isEmpty()) return
@@ -403,6 +441,7 @@ class GeminiLiveController internal constructor(
             addLine(LiveTranscriptLine.Role.USER, said)
             c.lastHeardAt = now()
             c.reminders = 0
+            c.halted = false
             c.direct?.onUserHeard(said, typed = true)
             c.request.heard(" $said", now())
             c.lowLatencyHoldUntil = now() + REPLY_WAIT_MS
@@ -417,6 +456,13 @@ class GeminiLiveController internal constructor(
         scope.launch {
             val c = call ?: return@launch
             if (c.direct?.answerApproval(approved) != true) c.bridge?.answerApprovalFromUi(approved)
+        }
+    }
+
+    override fun answerQuestion(text: String) {
+        scope.launch {
+            AppLog.i(LOG) { "a question answered on the screen" }
+            call?.bridge?.answerApprovalFromUi(approved = true, text = text)
         }
     }
 
@@ -705,6 +751,7 @@ class GeminiLiveController internal constructor(
                 c.speaking = event.speaking
                 c.speechGeneration++
                 if (event.speaking) {
+                    c.halted = false
                     showScreenAsItIs(c)
                 } else if (c.direct?.isObservingInFlight() != true) {
                     // Let an in-flight screenshot finish so get_screen can reuse it without hitting 333 ms cooldown.
@@ -714,6 +761,7 @@ class GeminiLiveController internal constructor(
             is LiveServerEvent.InputTranscript -> {
                 c.lastHeardAt = now()
                 c.reminders = 0
+                if (event.text.isNotBlank()) c.halted = false
                 c.direct?.onUserHeard(event.text)
                 c.request.heard(event.text, c.lastHeardAt)
                 c.userLine = grow(c.userLine, LiveTranscriptLine.Role.USER, event.text)
@@ -739,6 +787,9 @@ class GeminiLiveController internal constructor(
                 val spoke = c.spokeSinceResult
                 val dropped = c.dropTurn
                 val answer = lineText(c.assistantLine)
+                val stopped = c.halted
+                // It has answered the Stop; what it calls from here on is for something new.
+                if (answer != null) c.halted = false
                 c.speaking = false
                 endTurn(c)
                 if (open == 0) {
@@ -747,7 +798,7 @@ class GeminiLiveController internal constructor(
                             c.request.done()
                             c.direct?.handBack()
                         }
-                        answer != null -> if (!remindOfStep(c, answer)) {
+                        answer != null -> if (stopped || !remindOfStep(c, answer)) {
                             c.request.done()
                             c.direct?.handBack()
                         }
@@ -913,7 +964,7 @@ class GeminiLiveController internal constructor(
         c.speechGeneration++
         val reuseInFlightScreen = calls.size == 1 && calls[0].name == "get_screen" && c.direct?.isObservingInFlight() == true
         if (!reuseInFlightScreen) c.direct?.cancelRefresh()
-        c.acting = true
+        c.acting = !c.halted
         c.turnEndedWhileActing = false
         syncLowLatency(c, forceActive = true)
         c.assistantLine = null
@@ -925,7 +976,7 @@ class GeminiLiveController internal constructor(
             val repeated = c.bridge?.repeats(call) == true
             if (!repeated) {
                 allRepeated = false
-                addLine(
+                if (!c.halted) addLine(
                     LiveTranscriptLine.Role.TOOL,
                     if (call.name == STEER_PHONE_TASK) "Updating the task: ${clip((call.args["instruction"] as? JsonPrimitive)?.content.orEmpty(), 200)}" else describe(call),
                 )
@@ -939,11 +990,18 @@ class GeminiLiveController internal constructor(
             wake(c)
             return
         }
+        refresh(c)
+        val stopsBefore = c.stops
         val expectedScreenVersion = direct.currentScreenVersion()
         c.scope.launch {
             var readScreen = false
             for (call in calls) {
                 if (c.transport !== transport || !c.connected) return@launch
+                fun stopped() = c.halted || c.stops != stopsBefore
+                if (stopped()) {
+                    refuseStopped(c, transport, call)
+                    continue
+                }
                 // All arguments in this message were chosen on the same frame. A second action
                 // cannot automatically inherit indices returned by the first.
                 if (readScreen && call.name != "list_apps") {
@@ -954,6 +1012,10 @@ class GeminiLiveController internal constructor(
                     continue
                 }
                 val outcome = direct.execute(call, expectedScreenVersion)
+                if (stopped()) {
+                    refuseStopped(c, transport, call)
+                    continue
+                }
                 if (outcome == null) {
                     c.answeredCall(transport)
                     continue
@@ -973,6 +1035,16 @@ class GeminiLiveController internal constructor(
                 wake(c)
             }
         }
+    }
+
+    /** Gemini waits for an answer to every call, so a stopped one gets one too. */
+    private fun refuseStopped(c: Call, transport: LiveTransport, call: LiveToolCall) {
+        if (c.transport !== transport) return
+        transport.sendToolResponse(LiveToolResponse(call.id, call.name, buildJsonObject { put("error", JsonPrimitive(STOPPED_BY_USER)) }))
+        c.answeredCall(transport)
+        c.direct?.invalidateScreen()
+        c.direct?.handBack()
+        wake(c)
     }
 
     private fun Call.answeredCall(over: LiveTransport) {
@@ -1158,13 +1230,15 @@ class GeminiLiveController internal constructor(
             else -> LiveStatus.LISTENING
         }
         val cur = _state.value
-        if (cur.status == status && cur.connected == c.connected && cur.connectedAtMs == c.connectedAt) return
+        val acting = c.direct != null && c.acting
+        if (cur.status == status && cur.connected == c.connected && cur.connectedAtMs == c.connectedAt && cur.acting == acting) return
         val before = cur.status
         _state.update {
             it.copy(
                 status = status,
                 connected = c.connected,
                 connectedAtMs = c.connectedAt,
+                acting = acting,
             )
         }
         if (status != before) {
@@ -1181,7 +1255,14 @@ class GeminiLiveController internal constructor(
 
     private fun showApproval(c: Call, question: String?) {
         if (call !== c) return
-        _state.update { it.copy(pendingApproval = question) }
+        val asked = c.bridge?.approval?.takeIf { question != null }
+        _state.update {
+            it.copy(
+                pendingApproval = question,
+                approvalKind = asked?.kind ?: DelegateApproval.Kind.CONFIRM,
+                approvalOptions = asked?.options.orEmpty(),
+            )
+        }
         showNotification(_state.value)
     }
 
@@ -1223,7 +1304,7 @@ class GeminiLiveController internal constructor(
         quietly("the call service") { foregroundHost.stop() }
         c.job.cancel()
         _state.update {
-            it.copy(activity = null, pendingApproval = null, connected = false, elapsedSeconds = 0, connectedAtMs = 0L)
+            it.copy(activity = null, acting = false, pendingApproval = null, connected = false, elapsedSeconds = 0, connectedAtMs = 0L)
         }
         _micLevel.value = 0f
     }
@@ -1338,6 +1419,10 @@ class GeminiLiveController internal constructor(
         const val KEEP_ALIVE_MS = 45_000L
         const val SILENCE_BYTES = 1_280
         private val ZERO_SILENCE = ByteArray(SILENCE_BYTES)
+
+        /** What Gemini is told when the user presses Stop. */
+        const val STOPPED_BY_USER =
+            "The user pressed Stop. The request is cancelled: do nothing more for it and call no tool. Say \"Stopped\" and wait for the user."
 
         /** Of the free tier's 65K a minute: trim proactively before the next turn exceeds 45K or once minute hits 30K. */
         const val TOKENS_TRIM = 30_000

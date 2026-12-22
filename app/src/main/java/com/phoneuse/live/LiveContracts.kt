@@ -32,7 +32,13 @@ data class LiveUiState(
     val liveVoice: String = DEFAULT_LIVE_VOICE,
     val muted: Boolean = false,
     val activity: String? = null,
+    /** Gemini is in the middle of a request in Direct mode, also between two steps, when [activity] is null. */
+    val acting: Boolean = false,
     val pendingApproval: String? = null,
+    /** What kind of answer [pendingApproval] wants. */
+    val approvalKind: DelegateApproval.Kind = DelegateApproval.Kind.CONFIRM,
+    /** The answers a question offers; empty when any will do. */
+    val approvalOptions: List<String> = emptyList(),
     val transcript: List<LiveTranscriptLine> = emptyList(),
     val error: String? = null,
     val elapsedSeconds: Int = 0,
@@ -42,6 +48,9 @@ data class LiveUiState(
 ) {
     val active: Boolean
         get() = status == LiveStatus.CONNECTING || status == LiveStatus.LISTENING || status == LiveStatus.SPEAKING
+
+    /** Something runs on the phone that [LiveSessionController.stopTask] can stop. */
+    val working: Boolean get() = active && (acting || activity != null)
 }
 
 interface LiveSessionController {
@@ -56,6 +65,12 @@ interface LiveSessionController {
     fun interrupt()
     fun sendText(text: String)
     fun answerApproval(approved: Boolean)
+
+    /** The user's own words, or one of [LiveUiState.approvalOptions], for a question. */
+    fun answerQuestion(text: String)
+
+    /** Stops what Gemini or the agent is doing on the phone; the call goes on. */
+    fun stopTask()
     fun setTaskMode(mode: LiveTaskMode)
 }
 
@@ -69,6 +84,8 @@ object NoOpLiveSessionController : LiveSessionController {
     override fun interrupt() = Unit
     override fun sendText(text: String) = Unit
     override fun answerApproval(approved: Boolean) = Unit
+    override fun answerQuestion(text: String) = Unit
+    override fun stopTask() = Unit
     override fun setTaskMode(mode: LiveTaskMode) = Unit
 }
 

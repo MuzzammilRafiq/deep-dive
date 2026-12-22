@@ -215,6 +215,9 @@ internal interface LiveDirectDriver {
     suspend fun execute(call: LiveToolCall): DirectToolOutcome?
     suspend fun execute(call: LiveToolCall, expectedScreenVersion: Long?): DirectToolOutcome? = execute(call)
     fun cancelCalls(ids: List<String>)
+
+    /** The user pressed Stop: the running step ends, and those waiting behind it never start. */
+    fun stopNow()
     fun releaseIfIdle()
     fun idleReleaseRemainingMs(nowMs: Long): Long? = null
     fun handBack()
@@ -538,6 +541,9 @@ internal class LiveDirectExecutor(
     private var lastUsedAt = 0L
     private var closed = false
 
+    /** Counts [stopNow]: a call that came in before one no longer runs. */
+    private var stops = 0
+
     /** The overlay is up, waiting to be given back. */
     override val holdsPhone: Boolean get() = overlay.active
 
@@ -576,8 +582,9 @@ internal class LiveDirectExecutor(
         waitingCalls++
         AppLog.i("live") { "Gemini calls ${call.name} ${call.args} (${call.id}), $waitingCalls waiting" }
         val start = System.nanoTime()
+        val stopsBefore = stops
         try {
-            return turn.withLock { run(call, expectedScreenVersion) }.also { outcome ->
+            return turn.withLock { run(call, expectedScreenVersion, stopsBefore) }.also { outcome ->
                 AppLog.i("live") {
                     "${call.name} (${call.id}) after ${msSince(start)} ms → " +
                         if (outcome == null) "taken back" else "${outcome.responseJson}\npicture: ${outcome.screenshotJpeg?.let { "${it.size / 1024} KB" } ?: "none"}"
@@ -601,6 +608,16 @@ internal class LiveDirectExecutor(
             gate.cancel()
             held?.cancel()
         }
+    }
+
+    override fun stopNow() {
+        AppLog.i("live") { "the user stops the task" }
+        stops++
+        if (observing) refresh?.cancel()
+        current?.second?.cancel()
+        heldCallId = null
+        gate.cancel()
+        held?.cancel()
     }
 
     /** Gives the screen back after a pause, so that a chat during the call does not leave touches blocked. */
@@ -644,11 +661,12 @@ internal class LiveDirectExecutor(
         awake.release()
     }
 
-    private suspend fun run(call: LiveToolCall, expectedScreenVersion: Long?): DirectToolOutcome? {
-        if (closed || cancelled.remove(call.id)) return null
+    private suspend fun run(call: LiveToolCall, expectedScreenVersion: Long?, stopsBefore: Int): DirectToolOutcome? {
+        if (closed || cancelled.remove(call.id) || stops != stopsBefore) return null
         // Now that [turn] is held for an active call, stop any further watchScreen loop iterations.
         refresh?.cancel()
         if (gate.question == null) held?.join() // An approved step still finishing.
+        if (stops != stopsBefore) return null
         gate.question?.let { return failure("Nothing done: the user hasn't answered yet (\"${clip(it, 200)}\"). Ask for a plain yes or no, and wait.") }
         // Guard concurrent/queued tool calls (e.g. -thinking models or after held?.join()): never run a screen-targeted
         // action whose arguments were chosen on an earlier screen version that another tool call has already replaced.

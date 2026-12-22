@@ -589,4 +589,22 @@ class LiveDelegateBridgeTest {
         gate.hear(" but change the time")
         assertFalse(spoken.await())
     }
+
+    @Test fun anOptionTappedOnTheScreenIsPassedOnInItsOwnWords() = runTest {
+        val rig = Rig(asyncTools = true)
+        rig.run()
+        rig.runner.approval = DelegateApproval("chat-1", "Which Anna? (Anna A / Anna B)", DelegateApproval.Kind.QUESTION, listOf("Anna A", "Anna B"))
+        rig.tickAfter(1_000)
+        assertEquals(listOf("Anna A", "Anna B"), rig.bridge.approval?.options)
+        assertTrue(rig.bridge.answerApprovalFromUi(approved = true, text = "Anna B"))
+        assertEquals(listOf<Triple<String, Boolean, String?>>(Triple("chat-1", true, "Anna B")), rig.runner.answers)
+    }
+
+    @Test fun stopOnTheScreenStopsOnlyARunningTask() = runTest {
+        val rig = Rig(asyncTools = true)
+        assertFalse(rig.bridge.stopFromUi())
+        rig.run()
+        assertTrue(rig.bridge.stopFromUi())
+        assertEquals(1, rig.runner.stops)
+    }
 }

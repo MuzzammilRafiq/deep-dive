@@ -4,6 +4,13 @@ Notable changes to VD, and to OpenPhoneUse before the fork, are listed here, new
 
 ## [Unreleased]
 
+- A simpler look. Before a call there is one thing to tap; during one, the conversation gets the whole screen, and steps are quiet lines under what you asked, folded when there are many. Direct or Delegate is one small label, with what each does behind it.
+- **Stop** ends what VD is doing on the phone without ending the call, on the call screen and in the bubble. Gemini is told, takes no further step for that request, and does not pick it up again after a reconnect.
+- When VD needs an answer while another app is open, the bubble turns into the question, with its answers as buttons. Before, nothing showed there during a call. A question's options are buttons on the call screen too.
+- The bubble is one plain dark shape with a single microphone: tap it for the buttons, tap again to mute.
+- Over other apps, a reply is readable: the whole text (up to eight lines) in larger type, for as long as it takes to read. Before, two short lines for 3.5 seconds. The steps in between no longer pop up there.
+- The home screen says so when phone control (the accessibility service) is off, and opens the setting.
+- Settings starts with what calls need. The Live voice choice is gone, as replies are shown as text and it could not be heard.
 - A Live call survives a broken connection, such as going from Wi-Fi to mobile data: it connects again by itself, up to five times, and goes on with what you had asked, without repeating steps already done. Before, the call ended.
 - A muted call no longer ends after two minutes, and muting right after a sentence no longer cuts off its end.
 - In Direct mode Gemini waits for each step's result before it goes on, which newer Live models no longer do unless told to.

@@ -1,5 +1,6 @@
 package com.phoneuse.overlay
 
+import com.phoneuse.ui.live.CardShape
 import android.content.Context
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -21,16 +22,16 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,13 +48,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -61,18 +62,19 @@ import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.phoneuse.app.AppGraph
-import com.phoneuse.app.ThemeMode
 import com.phoneuse.i18n.tr
+import com.phoneuse.live.DelegateApproval
 import com.phoneuse.live.LiveStatus
 import com.phoneuse.live.LiveTranscriptLine
 import com.phoneuse.live.LiveUiState
 import com.phoneuse.service.PhoneUseAccessibilityService
 import com.phoneuse.ui.MainActivity
+import com.phoneuse.ui.live.AskCard
+import com.phoneuse.ui.live.callStatus
 import com.phoneuse.ui.theme.IconBtn
 import com.phoneuse.ui.theme.PhoneUseTheme
 import com.phoneuse.ui.theme.PlexSans
 import com.phoneuse.ui.theme.PuIcons
-import com.phoneuse.ui.theme.isDark
 import com.phoneuse.ui.theme.pu
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -82,8 +84,9 @@ import kotlin.math.roundToInt
 
 /**
  * Single compact circular floating Live bubble hosted on the AccessibilityService.
- * Normally stays a tiny 52dp circle; smoothly expands in-place for ~3.5s to peek short visible text replies
- * or when tapped for quick Mute / Open / End controls, then collapses back to the single circle.
+ * Normally a tiny circle; becomes a readable panel for each reply, and opens Stop / Mute / Open / End controls when
+ * tapped, then goes back to the circle.
+ * What waits for the user's answer takes the circle's place until it is answered.
  */
 class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
     private val wm = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -139,8 +142,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         readBounds()
         // Seed lastSeenReplyId with whatever reply already exists so minimizing never peeks an old reply.
         lastSeenReplyId = AppGraph.live.state.value.transcript.lastOrNull {
-            (it.role == LiveTranscriptLine.Role.ASSISTANT || it.role == LiveTranscriptLine.Role.TOOL) &&
-                it.text.isNotBlank()
+            it.role == LiveTranscriptLine.Role.ASSISTANT && it.text.isNotBlank()
         }?.id
         owner.resume()
         val bubble = ComposeView(service).apply {
@@ -151,12 +153,12 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
             setViewTreeViewModelStoreOwner(owner)
             alpha = if (captureHidden) 0f else 1f
             setContent {
-                val mode by AppGraph.themeMode.collectAsState()
+                // Dark over every app, so that it never looks like a part of the one below.
                 val sliceFlow = remember {
                     AppGraph.live.state.map { it.toBubbleSlice() }.distinctUntilChanged()
                 }
                 val slice by sliceFlow.collectAsState(initial = AppGraph.live.state.value.toBubbleSlice())
-                PhoneUseTheme(isDark(mode ?: ThemeMode.SYSTEM)) { TapLogged("call bubble") { SingleBubble(slice) } }
+                PhoneUseTheme(dark = true) { TapLogged("call bubble") { SingleBubble(slice) } }
             }
         }
         try {
@@ -250,7 +252,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         val density = service.resources.displayMetrics.density
         val margin = (24 * density).roundToInt()
         val minOrb = (ORB_WINDOW_DP * density).roundToInt()
-        val expanded = controlsOpen || peekText != null
+        val expanded = controlsOpen || peekText != null || AppGraph.live.state.value.pendingApproval != null
         return bubbleMayIntersect(
             starts = starts,
             left = loc[0],
@@ -322,20 +324,16 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         val activity: String?,
         val latestReplyId: String?,
         val latestReplyText: String?,
-    ) {
-        fun statusText(): String = when (status) {
-            LiveStatus.IDLE -> tr("Ready to talk", "대화 준비 완료")
-            LiveStatus.CONNECTING -> tr("Connecting…", "연결 중…")
-            LiveStatus.LISTENING -> if (muted) tr("Muted", "음소거됨") else tr("Listening", "듣고 있어요")
-            LiveStatus.SPEAKING -> tr("Replying", "답변 중")
-            LiveStatus.ERROR -> tr("Call unavailable", "통화할 수 없어요")
-        }
-    }
+        val statusText: String,
+        val working: Boolean,
+        val question: String?,
+        val questionKind: DelegateApproval.Kind,
+        val options: List<String>,
+    )
 
     private fun LiveUiState.toBubbleSlice(): BubbleUiSlice {
         val reply = transcript.lastOrNull {
-            (it.role == LiveTranscriptLine.Role.ASSISTANT || it.role == LiveTranscriptLine.Role.TOOL) &&
-                it.text.isNotBlank()
+            it.role == LiveTranscriptLine.Role.ASSISTANT && it.text.isNotBlank()
         }
         return BubbleUiSlice(
             status = status,
@@ -343,6 +341,11 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
             activity = activity,
             latestReplyId = reply?.id,
             latestReplyText = reply?.text,
+            statusText = callStatus(),
+            working = working,
+            question = pendingApproval,
+            questionKind = approvalKind,
+            options = approvalOptions,
         )
     }
 
@@ -350,14 +353,15 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
     private fun SingleBubble(state: BubbleUiSlice) {
         val c = pu
 
-        // Briefly peek each new reply inside the same single bubble, then collapse back to the circle.
+        // Shows each new reply for as long as it takes to read, then goes back to the circle.
         LaunchedEffect(state.latestReplyId, state.latestReplyText) {
             val id = state.latestReplyId ?: return@LaunchedEffect
-            val text = state.latestReplyText ?: return@LaunchedEffect
+            val text = state.latestReplyText?.trim() ?: return@LaunchedEffect
             if (id != lastSeenReplyId || peekText != null) {
                 lastSeenReplyId = id
-                peekText = text.trim()
-                delay(PEEK_MS)
+                // The question itself is on screen then; its spoken version adds nothing.
+                peekText = text.takeIf { state.question == null }
+                delay(replyShownMs(text))
                 if (lastSeenReplyId == id) peekText = null
             }
         }
@@ -369,104 +373,133 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
             controlsOpen = false
         }
 
-        val expanded = controlsOpen || peekText != null
-        val displayLine = peekText ?: state.activity?.takeIf { it.isNotBlank() } ?: state.statusText()
-        val accentColor = statusColor(state)
+        val question = state.question
+        val reply = peekText
+        when {
+            // The panel at the bottom is hidden during a call: this is the only place over another app to answer.
+            question != null -> AskCard(
+                question, state.questionKind, state.options,
+                onAnswer = { AppGraph.live.answerApproval(it) }, onOption = { AppGraph.live.answerQuestion(it) },
+                modifier = Modifier.padding(6.dp).shadow(4.dp, CardShape).draggable().width(ASK_WIDTH_DP.dp),
+                scrolls = false,
+            )
+            reply != null && !controlsOpen -> Reply(reply)
+            else -> Pill(state)
+        }
+    }
 
-        Row(
-            Modifier
+    /** What the assistant said, in full where it fits. A tap closes it, or opens VD for the rest of a long one. */
+    @Composable
+    private fun Reply(text: String) {
+        val c = pu
+        var cut by remember(text) { mutableStateOf(false) }
+        Text(
+            text = text,
+            modifier = Modifier
                 .padding(6.dp)
-                .shadow(5.dp, CircleShape)
-                .clip(CircleShape)
+                .shadow(4.dp, CardShape)
+                .clip(CardShape)
                 .background(c.surface)
-                .border(1.25.dp, if (expanded) c.inputBorder else accentColor.copy(alpha = 0.55f), CircleShape)
-                .pointerInput(Unit) {
-                    detectDragGestures { change, delta ->
-                        change.consume()
-                        position(anchorX + delta.x.roundToInt(), anchorY + delta.y.roundToInt())
-                    }
-                },
+                .draggable()
+                .clickable(role = Role.Button, onClickLabel = if (cut) tr("Open VD", "VD 열기") else tr("Close", "닫기")) {
+                    peekText = null
+                    if (cut) service.startActivity(MainActivity.openLiveIntent(service))
+                }
+                .widthIn(max = REPLY_WIDTH_DP.dp)
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            fontFamily = PlexSans,
+            fontSize = 16.sp,
+            lineHeight = 22.sp,
+            color = c.text,
+            maxLines = REPLY_LINES,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { cut = it.hasVisualOverflow },
+        )
+    }
+
+    /** The circle, and with a tap the status and buttons beside it. */
+    @Composable
+    private fun Pill(state: BubbleUiSlice) {
+        val c = pu
+        val shape = if (controlsOpen) CardShape else CircleShape
+        Row(
+            Modifier.padding(6.dp).shadow(4.dp, shape).clip(shape).background(c.surface).draggable(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (!anchorRight) OrbButton(state, accentColor)
-
+            if (!anchorRight) OrbButton(state)
             AnimatedVisibility(
-                visible = expanded,
+                visible = controlsOpen,
                 enter = fadeIn(tween(150)) + expandHorizontally(tween(180)),
                 exit = fadeOut(tween(120)) + shrinkHorizontally(tween(160)),
             ) {
-                Row(
-                    Modifier
-                        .padding(
-                            start = if (anchorRight) 14.dp else 4.dp,
-                            end = if (anchorRight) 4.dp else 14.dp,
-                            top = 4.dp,
-                            bottom = 4.dp,
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (!anchorRight) Controls(state.working)
                     Text(
-                        text = displayLine,
+                        text = state.statusText,
                         modifier = Modifier
-                            .widthIn(min = 48.dp, max = 168.dp)
-                            .clickable(role = Role.Button) {
+                            .clickable(role = Role.Button, onClickLabel = tr("Open VD", "VD 열기")) {
                                 controlsOpen = false
                                 peekText = null
                                 service.startActivity(MainActivity.openLiveIntent(service))
                             }
-                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                            .padding(start = if (anchorRight) 12.dp else 4.dp, end = if (anchorRight) 4.dp else 12.dp)
+                            .widthIn(max = 150.dp),
                         fontFamily = PlexSans,
-                        fontSize = 13.sp,
-                        lineHeight = 16.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                        lineHeight = 18.sp,
                         color = c.text,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (controlsOpen) {
-                        IconBtn(
-                            PuIcons.Mic,
-                            if (state.muted) tr("Unmute", "음소거 해제") else tr("Mute", "음소거"),
-                            { AppGraph.live.toggleMute() },
-                            Modifier
-                                .size(36.dp)
-                                .background(if (state.muted) c.dangerSoft else c.chip, CircleShape)
-                                .drawWithContent {
-                                    drawContent()
-                                    if (state.muted) {
-                                        val slash = Offset(7.dp.toPx(), 7.dp.toPx())
-                                        drawLine(c.danger, center - slash, center + slash, 2.dp.toPx(), StrokeCap.Round)
-                                    }
-                                },
-                            tint = if (state.muted) c.danger else c.text,
-                            iconSize = 18.dp,
-                        )
-                        IconBtn(
-                            PuIcons.Close,
-                            tr("End Call", "통화 종료"),
-                            {
-                                controlsOpen = false
-                                peekText = null
-                                AppGraph.live.stop()
-                            },
-                            Modifier.size(36.dp).background(c.dangerSoft, CircleShape),
-                            tint = c.danger,
-                            iconSize = 18.dp,
-                        )
-                    }
+                    if (anchorRight) Controls(state.working)
                 }
             }
-
-            if (anchorRight) OrbButton(state, accentColor)
+            if (anchorRight) OrbButton(state)
         }
     }
 
+    private fun Modifier.draggable(): Modifier = pointerInput(Unit) {
+        detectDragGestures { change, delta ->
+            change.consume()
+            position(anchorX + delta.x.roundToInt(), anchorY + delta.y.roundToInt())
+        }
+    }
+
+    /** Plain glyphs beside the mic: Stop while something runs, and End. */
     @Composable
-    private fun OrbButton(state: BubbleUiSlice, color: Color) {
+    private fun Controls(working: Boolean) {
+        val c = pu
+        if (working) {
+            Box(
+                Modifier.size(width = 36.dp, height = ORB_DP.dp)
+                    .clickable(role = Role.Button) {
+                        controlsOpen = false
+                        AppGraph.live.stopTask()
+                    }
+                    .semantics { contentDescription = tr("Stop task", "작업 중단") },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(Modifier.size(12.dp).background(c.text, RoundedCornerShape(2.dp)))
+            }
+        }
+        IconBtn(
+            PuIcons.Close, tr("End call", "통화 종료"),
+            {
+                controlsOpen = false
+                peekText = null
+                AppGraph.live.stop()
+            },
+            Modifier.width(36.dp), tint = c.danger, iconSize = 19.dp,
+        )
+    }
+
+    /** The bubble itself: opens the controls, and mutes while they are open. */
+    @Composable
+    private fun OrbButton(state: BubbleUiSlice) {
+        val c = pu
         val animate = !captureHidden
         val listening = animate && state.status == LiveStatus.LISTENING && !state.muted
-        val busy = animate && (state.status == LiveStatus.CONNECTING || state.status == LiveStatus.SPEAKING || state.activity != null)
+        val busy = animate && (state.status == LiveStatus.CONNECTING || state.status == LiveStatus.SPEAKING || state.working)
         // Read only while drawing: the bubble must not recompose with every piece of sound. One step per piece (25 a
         // second), not a spring, which would draw at 120 Hz over the app in front for as long as anything is heard.
         val level = remember { mutableFloatStateOf(0f) }
@@ -485,60 +518,61 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
             }
         }
         val pulse = rememberSteppedPulse(busy, PULSE_HALF_STEPS, rest = 0f)
-
+        val tint = when {
+            state.muted -> c.textSub
+            busy -> c.accent
+            else -> c.text
+        }
         Box(
             Modifier
                 .size(ORB_DP.dp)
                 .clip(CircleShape)
                 .clickable(
                     role = Role.Button,
-                    onClickLabel = tr("Toggle Live controls", "Live 컨트롤 열기"),
+                    onClickLabel = if (controlsOpen) {
+                        if (state.muted) tr("Unmute", "음소거 해제") else tr("Mute", "음소거")
+                    } else tr("Show call controls", "통화 버튼 보기"),
                 ) {
-                    if (peekText != null && !controlsOpen) {
+                    if (controlsOpen) {
+                        AppGraph.live.toggleMute()
+                    } else {
                         peekText = null
                         controlsOpen = true
-                    } else {
-                        controlsOpen = !controlsOpen
                     }
-                },
+                }
+                .semantics { contentDescription = state.statusText },
             contentAlignment = Alignment.Center,
         ) {
             Canvas(Modifier.size(ORB_DP.dp)) {
                 val amount = if (busy) pulse.floatValue else level.floatValue
-                drawCircle(color.copy(alpha = 0.14f + 0.16f * amount), radius = (18f + 6f * amount).dp.toPx())
-                drawCircle(color.copy(alpha = 0.22f + 0.14f * amount), radius = 15.dp.toPx())
+                if (amount > 0f) drawCircle(tint.copy(alpha = 0.18f * amount), radius = (13f + 7f * amount).dp.toPx())
             }
-            val danger = pu.danger
             Icon(
                 imageVector = PuIcons.Mic,
                 contentDescription = null,
-                tint = if (state.muted) danger else color,
+                tint = tint,
                 modifier = Modifier
-                    .size(21.dp)
+                    .size(20.dp)
                     .drawWithContent {
                         drawContent()
                         if (state.muted) {
-                            val slash = Offset(7.5.dp.toPx(), 7.5.dp.toPx())
-                            drawLine(danger, center - slash, center + slash, 2.dp.toPx(), StrokeCap.Round)
+                            val slash = Offset(7.dp.toPx(), 7.dp.toPx())
+                            drawLine(tint, center - slash, center + slash, 2.dp.toPx(), StrokeCap.Round)
                         }
                     },
             )
         }
     }
 
-    @Composable
-    private fun statusColor(state: BubbleUiSlice): Color = when {
-        state.muted -> pu.danger
-        state.status == LiveStatus.CONNECTING -> Color(0xFFE29B24)
-        state.status == LiveStatus.SPEAKING || state.activity != null -> pu.accent
-        state.status == LiveStatus.LISTENING -> if (pu.dark) Color(0xFF45DB90) else Color(0xFF128351)
-        else -> pu.radioOff
-    }
-
     internal companion object {
-        const val ORB_DP = 50
+        const val ORB_DP = 44
         const val ORB_WINDOW_DP = ORB_DP + 12
-        const val PEEK_MS = 3_500L
+        const val ASK_WIDTH_DP = 264
+        const val REPLY_WIDTH_DP = 300
+        const val REPLY_LINES = 8
+
+        /** Time to notice a reply and read it, at an easy 18 letters a second. */
+        fun replyShownMs(text: String): Long = (2_500L + text.length * 55L).coerceIn(4_000L, 15_000L)
         const val PULSE_HALF_STEPS = 11
         const val CONTROLS_IDLE_MS = 5_000L
 

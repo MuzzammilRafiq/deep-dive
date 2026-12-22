@@ -11,7 +11,7 @@
 ## Commands
 
 ```bash
-# Run full JVM unit test suite (~1,320 tests)
+# Run full JVM unit test suite (~1,420 tests)
 ./gradlew testDebugUnitTest
 
 # Fast incremental debug APK (app/build/outputs/apk/debug/app-debug.apk)
@@ -63,6 +63,7 @@ All sources live under `app/src/main/java/com/phoneuse/` (tests under `app/src/t
   - `-thinking` Live models (e.g. `gemini-3.8-live-extended-thinking`) do not call `NON_BLOCKING` async tools—disable `behavior: "NON_BLOCKING"` and send async updates as text notes instead (`isThinkingLiveModel()`).
   - Functions run async by default on current Live models. Direct tools must be declared `behavior: "BLOCKING"` (except on `-thinking` models, which reject it), since each step is chosen on the screen the last one returned.
   - Gemini closes a session (1008, no `GoAway`) after 120 s without client messages; pings don't count. `GeminiLiveController.keepAlive` covers muted calls, so never stop sending audio without it.
+  - Stop (`GeminiLiveController.stopTask`) must still answer every open tool call, as Gemini waits for it; `Call.halted` refuses further calls until the user speaks again.
   - A connection that breaks mid-call is dialed again with the resumption handle (`LiveRecovery.kt`: `RetrySchedule`, `OpenRequest`). Steps already done are told to the new session, never repeated by the app.
   - Respect the Free Tier **65K TPM** ceiling on `gemini-3.8-live` / `gemini-4-live`: keep `contextWindowCompression` enabled, tool schemas concise, screen trees capped (trimmed to `TIGHT_TREE_CHARS` with speculative refreshes skipped when rolling 1-minute usage reaches `TOKENS_TRIM` = 45K), and screenshots event-driven (not continuous video).
 - **Live execution modes (`LiveTaskMode`):**
@@ -81,7 +82,7 @@ Routines and reminders, home-screen widgets, nudges, notification analysis, Toda
   - `VisualHash` computes a perceptual hash on raw screenshots before painting numbered marks; `ToolExecutor.unchanged()` and `ScreenJournal` combine tree + visual hash + coordinates/direction so canvas/game/WebView updates are detected accurately.
   - `IdleWaiter` extends settling up to `busyCapMs` while `ScreenBusy.isBusy()` sees a spinner/loading label, and `AccessibilityDeviceController` resynchronizes tree + screenshot if UI events arrive mid-capture.
 - **Overlays during Live:**
-  - `LiveBubbleOverlay` stays always-on over other apps as a single draggable 50 dp circular mic orb (expanding inline briefly for short text replies or on tap for Mute/End controls).
+  - `LiveBubbleOverlay` stays always-on over other apps as a single draggable 44 dp mic orb, always dark. It opens Stop/End controls on tap (the mic then mutes), becomes a text panel for each assistant reply (`replyShownMs`), and turns into `AskCard` while `pendingApproval` is set: the dock is hidden during a call, so nothing else there can take an answer.
   - Pulses over other apps are stepped (`SteppedPulse.kt`, ~15 Hz), never `rememberInfiniteTransition`, which holds the panel at 120 Hz. Pausing an overlay's lifecycle stops Compose's frame clock but not a `delay` loop.
   - `OverlayManager` suppresses the bottom `PhoneUse dock` whenever `AppGraph.live.state.value.active` is true, and hides both overlays (`captureDepth > 0`) before every screenshot capture.
 - **Action confirmations:** Currently auto-approved (`AutoApproveConfirmGate` in `AgentRunner`, `autoApproveConfirm = true` in `LiveDirectExecutor`, `confirmSend = false`, `inlineRisk = false`) for frictionless testing.

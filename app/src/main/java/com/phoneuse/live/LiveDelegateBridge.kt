@@ -29,7 +29,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /** Something the backend agent is waiting for; [key] tells one request from the next. */
-data class DelegateApproval(val key: String, val question: String, val kind: Kind = Kind.CONFIRM) {
+data class DelegateApproval(
+    val key: String,
+    val question: String,
+    val kind: Kind = Kind.CONFIRM,
+    /** The answers a question offers; [question] names them too, for the voice. */
+    val options: List<String> = emptyList(),
+) {
     enum class Kind { CONFIRM, QUESTION, HAND_OFF }
 }
 
@@ -130,7 +136,7 @@ class AgentRunnerPort(
         }
 
     private fun question(key: String, question: String, options: List<String>) = DelegateApproval(
-        key, if (options.isEmpty()) question else "$question (${options.joinToString(" / ")})", DelegateApproval.Kind.QUESTION,
+        key, if (options.isEmpty()) question else "$question (${options.joinToString(" / ")})", DelegateApproval.Kind.QUESTION, options,
     )
 
     override fun send(conversationId: Long?, task: String, context: String?): Boolean {
@@ -332,11 +338,21 @@ class LiveDelegateBridge(
     private fun wordsOf(text: String): Set<String> = WORD.findAll(text.lowercase()).map { it.value }.toSet()
 
     /** Approve or Deny tapped on screen: the tap itself is the user's answer, so no guard applies. */
-    fun answerApprovalFromUi(approved: Boolean): Boolean {
+    fun answerApprovalFromUi(approved: Boolean, text: String? = null): Boolean {
         val run = run ?: return false
         val approval = run.approval ?: return false
-        if (!runner.answer(approval, approved)) return false
+        if (!runner.answer(approval, approved, text)) return false
         answered(run)
+        return true
+    }
+
+    /** What the running task waits for, if anything. */
+    val approval: DelegateApproval? get() = run?.approval
+
+    /** Stop pressed during the call. False when no task runs. */
+    fun stopFromUi(): Boolean {
+        if (run == null) return false
+        stopTask()
         return true
     }
 

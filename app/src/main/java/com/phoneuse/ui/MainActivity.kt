@@ -61,6 +61,9 @@ import com.phoneuse.app.SettingsStore
 import com.phoneuse.app.ThemeMode
 import com.phoneuse.ui.settings.ModelChoices
 import com.phoneuse.ui.settings.ModelSheet
+import com.phoneuse.ui.settings.PermissionKey
+import com.phoneuse.ui.settings.Permissions
+import com.phoneuse.service.PhoneUseAccessibilityService
 import com.phoneuse.ui.settings.AccountInfo
 import com.phoneuse.ui.settings.SettingsScreen
 import com.phoneuse.ui.settings.MemorySettings
@@ -311,6 +314,12 @@ private fun LiveHost(
         settings.providerKey(AuthMode.GEMINI).map<String, Boolean?> { it.isNotBlank() }.flowOn(Dispatchers.IO)
     }.collectAsState(null)
     val hasGeminiKey = geminiKey != false
+    val serviceOn by PhoneUseAccessibilityService.connected.collectAsState()
+    val visible by AppGraph.uiVisible.collectAsState()
+    // Also asked of the system: right after a start the service is on but not connected yet.
+    val phoneControl by produceState(true, serviceOn, visible) {
+        value = serviceOn || withContext(Dispatchers.IO) { Permissions.status(context, PermissionKey.ACCESSIBILITY).granted }
+    }
     var micDenied by rememberSaveable { mutableStateOf(false) }
     // A call without a conversation: the first delegated task starts one.
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -364,6 +373,10 @@ private fun LiveHost(
             onSelectTaskMode = { AppGraph.live.setTaskMode(it) },
             onOpenSettings = onOpenSettings,
             onMinimize = onMinimize,
+            onAnswerQuestion = { AppGraph.live.answerQuestion(it) },
+            onStopTask = { AppGraph.live.stopTask() },
+            phoneControl = phoneControl,
+            onTurnOnPhoneControl = { Permissions.open(context, PermissionKey.ACCESSIBILITY) },
         )
     }
 }
