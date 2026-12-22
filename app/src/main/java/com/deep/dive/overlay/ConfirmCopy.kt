@@ -130,7 +130,12 @@ fun approvalQuestion(category: RiskCategory, summary: String): String {
             RiskCategory.SEND -> tr("It may send or post something.", "보내거나 올릴 수 있어요.")
             RiskCategory.SECURITY, RiskCategory.CHANGE -> ""
         }
-        return tr("Tap “$step”? $may", "“$step” 누를까요? $may").trim()
+        return when (text.substringBefore(':')) {
+            "swipe", "two_finger_swipe" -> tr("Swipe from “$step”? $may", "“$step”에서 쓸어넘길까요? $may")
+            "drag" -> tr("Drag from “$step”? $may", "“$step”에서 드래그할까요? $may")
+            "long_press" -> tr("Press and hold “$step”? $may", "“$step” 길게 누를까요? $may")
+            else -> tr("Tap “$step”? $may", "“$step” 누를까요? $may")
+        }.trim()
     }
     val ask = when (category) {
         RiskCategory.MONEY -> tr("Pay?", "결제할까요?")

@@ -14,7 +14,9 @@ import com.deep.dive.log.Log
 import com.deep.dive.agent.AgentEvent
 import com.deep.dive.agent.AgentLoop
 import com.deep.dive.agent.ScreenLookup
+import com.deep.dive.agent.SearchGuard
 import com.deep.dive.agent.SteeringQueue
+import com.deep.dive.agent.TaskQuestions
 import com.deep.dive.agent.ToolExecutor
 import com.deep.dive.agent.UserGate
 import com.deep.dive.agent.AgentPrompt
@@ -54,6 +56,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -203,6 +206,7 @@ class AgentRunner(
 
     @Volatile private var job: Job? = null
     @Volatile private var finishing = false
+    @Volatile private var questions: TaskQuestions? = null
     @Volatile private var steering: SteeringQueue? = null
     @Volatile private var session: OverlaySession? = null
     @Volatile private var steps: RunSteps? = null
@@ -325,6 +329,33 @@ class AgentRunner(
         startLeftTask()
     }
 
+    /** A separate request on the chosen backend. It cannot steer, approve or execute tools. */
+    fun ask(question: String): Deferred<String?>? {
+        val current = questions ?: return null
+        if (finishing || job?.isActive != true) return null
+        val progress = liveSteps.value
+        return scope.async {
+            try {
+                current.answer(question, progress)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                AppLog.w(LOG) { "could not answer the in-progress task question" }
+                null
+            }
+        }
+    }
+
+    private fun questionRecorder(st: RunState, model: ModelClient): (String) -> Unit {
+        val current = TaskQuestions(model, st.task) {
+            st.modelCalls.incrementAndGet()
+            st.inputTokens.addAndGet(it.inputTokens)
+            st.outputTokens.addAndGet(it.outputTokens)
+        }
+        questions = current
+        return current::record
+    }
+
     /** Passes [text] to the running agent; false when no run takes it (still starting, or already finishing). */
     fun steer(text: String): Boolean {
         val taken = !finishing && job?.isActive == true && steering?.post(text) == true
@@ -445,11 +476,11 @@ class AgentRunner(
             } else {
                 null
             }
-            // Lazy: photos_look's sub-call is constructed only if the model actually invokes photos_look.
-            val vision = lazyClient { backend.client(options.copy(webSearch = false, promptCacheKey = null), http) }
+            // Same model without hosted search, also used for photos and Live questions.
+            val withoutSearch = lazyClient { backend.client(options.copy(webSearch = false, promptCacheKey = null), http) }
             val historyTainted = setup.historyTainted
             val loop = AgentLoop(
-                model,
+                if (options.webSearch) SearchGuard(model, withoutSearch) else model,
                 ToolExecutor(
                     LiveDeviceController,
                     userGate(overlay),
@@ -459,7 +490,7 @@ class AgentRunner(
                         null
                     },
                     memory = policy.access(memories, conversationSearch, id, title),
-                    phone = AndroidPhone.access(context, http, vision),
+                    phone = AndroidPhone.access(context, http, withoutSearch),
                     messaging = AndroidMessaging.access(context),
                     historyTainted = historyTainted,
                     // The voice model wrote the task, so its claim that the user worded a message skips no card.
@@ -467,6 +498,7 @@ class AgentRunner(
                     confirmSend = false,
                     screenshots = cfg.screenContent == ScreenContent.ALL,
                     appContext = context,
+                    steering = queue,
                     inlineRisk = false,
                 ).also { st.runExecutor = it },
                 queue,
@@ -475,6 +507,7 @@ class AgentRunner(
                 helperModel = helperModel,
                 lookupModel = lazyClient { backend.client(ScreenLookup.options(options), http) },
                 describePreviousStep = false,
+                onEvidence = questionRecorder(st, withoutSearch),
                 appTips = if (policy.appTips) {
                     { pkg -> AppTips.note(pkg, tips.top(pkg, text, TIPS_PER_APP)) }
                 } else {
@@ -756,6 +789,7 @@ class AgentRunner(
     /** The end of a run: touches back, the reply stored, usage and tips recorded, and the user told. */
     private suspend fun endRun(e: EndOfRun, runJob: Job) {
         steering = null
+        questions = null
         steps = null
         // Touches come back first, before any storage work.
         e.overlay.releaseTouches()

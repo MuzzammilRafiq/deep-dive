@@ -242,6 +242,7 @@ internal object LiveDeviceController : DeviceController, VisualOnlyCapture, Scre
     override suspend fun setText(node: UiNode, text: String): Boolean = device().setText(node, text)
     override suspend fun imeEnter(node: UiNode): Boolean = device().imeEnter(node)
     override suspend fun scroll(node: UiNode?, direction: String): Boolean = device().scroll(node, direction)
+    override suspend fun scrollOnly(node: UiNode, direction: String): Boolean = device().scrollOnly(node, direction)
     override suspend fun globalAction(action: GlobalAction): Boolean = device().globalAction(action)
     override suspend fun launchApp(packageName: String, fresh: Boolean): Boolean = device().launchApp(packageName, fresh)
     override suspend fun openUri(uri: String): Boolean = device().openUri(uri)

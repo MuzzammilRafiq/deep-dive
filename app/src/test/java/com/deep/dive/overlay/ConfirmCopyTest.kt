@@ -14,6 +14,17 @@ import org.junit.Test
 import java.time.DayOfWeek
 
 class ConfirmCopyTest {
+    @Test fun swipeApprovalNamesTheGestureAndKeepsTheRisk() {
+        val saved = Lang.korean
+        Lang.korean = false
+        try {
+            assertEquals("Swipe from “Submit”? It may send or post something.",
+                approvalQuestion(RiskCategory.SEND, "swipe: Submit"))
+        } finally {
+            Lang.korean = saved
+        }
+    }
+
     @Test
     fun trashSummaryBecomesPathList() {
         val copy = confirmCopy(RiskCategory.DELETE, "휴지통으로 이동: Download/a.apk, Download/b.apk")

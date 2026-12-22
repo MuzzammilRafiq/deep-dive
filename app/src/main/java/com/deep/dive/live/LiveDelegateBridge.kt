@@ -15,6 +15,7 @@ import com.deep.dive.overlay.OverlayUserGate
 import com.deep.dive.overlay.approvalQuestion
 import com.deep.dive.service.PhoneUseAccessibilityService
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.catch
@@ -73,6 +74,9 @@ interface DelegateRunnerPort {
 
     /** Passes [text] to the running task; false while it can't take it (still starting, or finishing). */
     fun steer(text: String): Boolean
+
+    /** Read-only answer from this run's backend. Never an instruction or an approval. */
+    fun ask(question: String): Deferred<String?>? = null
     fun stop()
 
     /** Nobody follows the task any more; it carries on by itself, and [rest] after it. */
@@ -155,6 +159,9 @@ class AgentRunnerPort(
 
     // Only our own run: a run that took the slot since is not this port's to steer or stop.
     override fun steer(text: String): Boolean = running && runner.steer(text)
+
+    override fun ask(question: String): Deferred<String?>? =
+        if (running) runner.ask(question)?.also { it.invokeOnCompletion { onChangeCallback?.invoke() } } else null
 
     override fun stop() {
         if (running) runner.stop()
@@ -256,13 +263,15 @@ class LiveDelegateBridge(
         var approval: DelegateApproval? = null
         /** When the voice model was asked to get the user's answer; 0 until then. */
         var askedAt = 0L
+        var lastUpdate: String? = null
         var stopped = false
+        val questions = mutableMapOf<String, Deferred<String?>>()
+        var lastQuestion: String? = null
+        var questionedAt = 0L
     }
 
-    /** An approval request, or the result that closes the run's call when [data] is there. */
-    private class Note(val run: Run, val text: String, val data: JsonObject? = null) {
-        val approval get() = data == null
-    }
+    /** Only a final result carries [data] that closes the open run call. */
+    private class Note(val run: Run, val text: String, val data: JsonObject? = null, val approval: Boolean = false)
 
     private var run: Run? = null
 
@@ -307,12 +316,19 @@ class LiveDelegateBridge(
         AppLog.i("live") { "Gemini calls ${call.name} ${call.args} (${call.id})" }
         // The voice model answers the function's result aloud, so a note now would talk over it.
         lastToldAt = now()
+        // Speech used for a question, update or separate task cannot also approve a pending action.
+        // A steer can itself answer a free-form question, so preserve that case.
+        run?.let {
+            if (it.askedAt != 0L && call.name != ANSWER_TASK_APPROVAL &&
+                !(call.name == STEER_PHONE_TASK && it.approval?.kind == DelegateApproval.Kind.QUESTION)
+            ) it.askedAt = maxOf(it.askedAt, lastHeardAt())
+        }
         if (repeats(call)) return respondToRepeat(call)
         val response = try {
             when (call.name) {
                 RUN_PHONE_TASK -> return start(call)
                 STEER_PHONE_TASK -> steer(call.args.str("instruction")?.trim().orEmpty())
-                CHECK_PHONE_TASK -> progress()
+                CHECK_PHONE_TASK -> progress(call.args.str("question")?.trim().orEmpty())
                 ANSWER_TASK_APPROVAL -> answer(call.args.bool("approved"), call.args.str("answer"))
                 STOP_PHONE_TASK -> stopTask((call.args["number"] as? JsonPrimitive)?.content?.toDoubleOrNull()?.toInt())
                 else -> error("There is no function called ${call.name}.")
@@ -410,6 +426,7 @@ class LiveDelegateBridge(
     fun dispose() {
         observerJob?.cancel()
         observerJob = null
+        run?.let(::cancelQuestions)
         runner.leave(queue.map { LeftTask(it.task, it.context, it.resultCount) })
         queue.clear()
         queueChanged()
@@ -419,6 +436,12 @@ class LiveDelegateBridge(
         onApprovalChanged(null)
         report()
     }
+
+    // A later utterance is a follow-up unless explicitly marked independent. Calls issued
+    // together in one utterance keep their separate slots. Never infer intent from app names.
+    internal fun followsUp(call: LiveToolCall): Boolean =
+        call.name == RUN_PHONE_TASK && run?.stopped == false && runner.running &&
+            lastHeardAt() > handedAt && (call.args["queue"] as? JsonPrimitive)?.content != "true"
 
     private fun start(call: LiveToolCall) {
         // An async call stays open for the result, so any other answer has to close it.
@@ -431,6 +454,11 @@ class LiveDelegateBridge(
         )
         val task = (call.args["task"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
         if (task.isEmpty()) return close(error("Say what the phone agent should do."))
+        if (followsUp(call)) {
+            // Close this call only. The original call still owns the run and its final result.
+            AppLog.i("live") { "forwarding follow-up to active task ${run?.number}" }
+            return close(steer(task, mayAnswer = false))
+        }
         if (queue.size >= MAX_QUEUE) return close(error("$MAX_QUEUE tasks are already in line. Ask again when some are done."))
         // Only a typed hint from this tool call may narrow the run. Never parse the transcript or a screen.
         val count = (call.args["result_count"] as? JsonPrimitive)?.takeUnless { it.isString }
@@ -489,7 +517,7 @@ class LiveDelegateBridge(
         handedAt = now()
     }
 
-    private fun steer(text: String): JsonObject {
+    private fun steer(text: String, mayAnswer: Boolean = true): JsonObject {
         if (text.isEmpty()) return error("Say what to change.")
         val run = run ?: return error("The phone agent isn't working on anything. Use $RUN_PHONE_TASK.")
         noteHanded(text)
@@ -499,15 +527,52 @@ class LiveDelegateBridge(
         }
         // A run waiting on a question reads nothing else until it is answered.
         val asked = run.approval?.takeIf { it.kind == DelegateApproval.Kind.QUESTION }
-        if (asked != null && heardSinceAsked(run) && runner.answer(asked, true, text)) {
+        if (mayAnswer && asked != null && heardSinceAsked(run) && runner.answer(asked, true, text)) {
             answered(run)
-        } else if (updates.isNotEmpty() || !runner.steer(text)) {
-            updates += text
+        } else {
+            run.lastUpdate = clip(text, STEP_CHARS)
+            if (updates.isNotEmpty() || !runner.steer(text)) {
+                updates += text
+                return data("status", "Update pending for the current task. Do not send it again.")
+            }
         }
         return data("status", "Sent your update to the running phone agent.")
     }
 
-    private fun progress(): JsonObject {
+    private fun ask(run: Run, question: String): String {
+        if (question in run.questions || (question == run.lastQuestion && lastHeardAt() <= run.questionedAt)) {
+            return "Already asked. Do not send again."
+        }
+        if (run.questions.size >= MAX_QUESTIONS) return "Question limit reached. Use the recent steps."
+        val answer = runner.ask(question) ?: return "No answer available yet. Use the recent steps."
+        run.questions[question] = answer
+        run.lastQuestion = question
+        run.questionedAt = now()
+        return "Asked the agent. Wait for [agent answer] without repeating the question."
+    }
+
+    private suspend fun collectAnswers(run: Run) {
+        val pending = run.questions.iterator()
+        while (pending.hasNext()) {
+            val (question, answer) = pending.next()
+            if (!answer.isCompleted) continue
+            pending.remove()
+            // Only completed requests reach here. A failed question cannot end the call.
+            val text = if (answer.isCancelled) null else answer.await()?.let(::speakable)
+            val summary = text?.takeIf { it.isNotBlank() }
+                ?: "Couldn't get a detailed answer. Latest step: ${run.steps.lastOrNull() ?: "starting"}"
+            notes += Note(run, "[agent answer] Task ${run.number}, still in progress. " +
+                "Question: ${clip(question, STEP_CHARS)}\nAnswer: $summary")
+        }
+    }
+
+    private fun cancelQuestions(run: Run) {
+        run.questions.values.forEach { it.cancel() }
+        run.questions.clear()
+        notes.removeAll { it.run === run && it.data == null && !it.approval }
+    }
+
+    private fun progress(question: String): JsonObject {
         val run = run
         val waiting = JsonArray(queue.map { JsonPrimitive("${it.number}: ${clip(it.task, STEP_CHARS)}") })
         if (run == null) {
@@ -519,8 +584,10 @@ class LiveDelegateBridge(
         }
         return buildJsonObject {
             put("number", run.number)
+            if (question.isNotBlank() && !run.stopped) put("questionStatus", ask(run, question))
             put("status", if (run.approval != null) "waiting for the user's answer" else "working")
             put("task", run.task)
+            run.lastUpdate?.let { put("latestInstruction", it) }
             put("secondsSoFar", (now() - run.startedAt) / 1000)
             put("steps", JsonArray(run.steps.takeLast(RECENT_STEPS).map(::JsonPrimitive)))
             run.approval?.let { put("needsApproval", it.question) }
@@ -568,6 +635,7 @@ class LiveDelegateBridge(
         handed += queue.map { it.task }
         if (run != null) {
             run.stopped = true
+            cancelQuestions(run)
             runner.stop()
         }
         return data("status", if (queue.isEmpty()) "Stopped." else "Stopped. The next one in line starts now.")
@@ -600,10 +668,14 @@ class LiveDelegateBridge(
                     DelegateApproval.Kind.QUESTION -> "It asks the user: "
                     DelegateApproval.Kind.HAND_OFF -> "It needs the user to do this on the phone themselves, then say they're done: "
                 } + clip(approval.question, APPROVAL_CHARS)
-                notes += Note(run, "[agent needs approval] $ask\nAsk the user, then call $ANSWER_TASK_APPROVAL.")
+                notes += Note(run, "[agent needs approval] $ask\nAsk the user, then call $ANSWER_TASK_APPROVAL.", approval = true)
             }
         }
-        if (running) return
+        if (running) {
+            collectAnswers(run)
+            return
+        }
+        cancelQuestions(run)
 
         val end = runner.result()
         this.run = null
@@ -692,6 +764,7 @@ class LiveDelegateBridge(
         /** Leaves the voice model a moment to start answering one thing before the next. */
         const val NOTE_GAP_MS = 250L
         const val RECENT_STEPS = 10
+        const val MAX_QUESTIONS = 3
         const val MAX_QUEUE = 10
         const val STEP_CHARS = 200
         const val APPROVAL_CHARS = 300

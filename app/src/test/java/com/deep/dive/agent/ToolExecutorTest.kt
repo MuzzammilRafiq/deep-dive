@@ -1,5 +1,6 @@
 package com.deep.dive.agent
 
+import com.deep.dive.app.ChatUserGate
 import com.deep.dive.model.InputItem
 import com.deep.dive.risk.RiskCategory
 import com.deep.dive.screen.Bounds
@@ -9,6 +10,7 @@ import com.deep.dive.screen.TreeCompressor
 import com.deep.dive.screen.UiNode
 import com.deep.dive.service.EdgeGuard
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -188,6 +190,19 @@ class ToolExecutorTest {
         val result = ex.execute(call("tap", """{"index":1}"""), screenOf(before))
         assertTrue(result.fact is ActionFact.Checked)
         assertNull(result.fact.uncertain)
+    }
+
+    @Test fun launchWithOnlyATipRetakesTheScreenOnce() = runTest {
+        val tip = base.copy(roots = listOf(button("Tip", 150).copy(clickable = false)))
+        val (dev, _, ex) = setup(tip, base)
+        val result = ex.execute(call("open_app", """{"package":"com.app"}"""), null)
+        assertEquals(2, dev.calls.count { it == "snapshot()" })
+        assertEquals("A", result.screen!!.labels[1])
+        val (still, _, again) = setup(tip)
+        val popup = again.execute(call("open_app", """{"package":"com.app"}"""), null)
+        assertEquals(2, still.calls.count { it == "snapshot()" })
+        assertTrue(popup.output, "No actionable nodes" in popup.output)
+        assertTrue(popup.output.endsWith(popup.screen!!.text))
     }
 
     @Test fun openAppVerifiesOnlyTheRequestedForegroundPackage() = runTest {
@@ -826,6 +841,69 @@ class ToolExecutorTest {
             r.output,
         )
         assertTrue(dev.calls.none { it.startsWith("setText") || it.startsWith("tap") })
+    }
+
+    @Test fun pageSwipeOverSubmitOnlySkipsTheTouchWhenNativeScrollingSucceeds() = runTest {
+        val submit = button("Submit", 300).copy(path = listOf(0, 1), bounds = Bounds(0, 200, 1080, 700))
+        val list = button("", 0).copy(className = "ScrollView", path = listOf(0), clickable = false,
+            scrollable = true, bounds = Bounds(0, 0, 1080, 2400), children = listOf(submit))
+        val page = base.copy(roots = listOf(list))
+        for (accept in listOf(true, false)) {
+            val fake = FakeDeviceController(listOf(page))
+            var attempts = 0
+            val device = object : DeviceController by fake {
+                override suspend fun scrollOnly(node: UiNode, direction: String): Boolean {
+                    assertEquals("up", direction)
+                    assertEquals(list, node)
+                    attempts++
+                    return accept
+                }
+            }
+            val gate = FakeUserGate().apply { confirmResult = false }
+            val result = ToolExecutor(device, gate).execute(
+                call("swipe", """{"x1":500,"y1":200,"x2":500,"y2":850}"""), screenOf(page))
+            assertEquals(result.output, 1, attempts)
+            assertEquals(accept, result.output.startsWith("OK"))
+            assertFalse(fake.calls.any { it.startsWith("swipe(") || it.startsWith("tap(") })
+            if (accept) assertTrue(gate.confirms.isEmpty())
+            else assertEquals(RiskCategory.SEND, gate.confirms.single().first)
+        }
+    }
+
+    @Test fun aCorrectionDismissesAnObsoleteCardWithoutAnsweringOrSending() = runTest {
+        for (call in listOf(call("tap", """{"index":3}"""),
+            call("ask_user", """{"question":"Which?","options":["A","B"]}"""))) {
+            val queue = SteeringQueue()
+            val gate = ChatUserGate()
+            val fake = FakeDeviceController(listOf(base))
+            val executor = ToolExecutor(fake, gate, steering = queue)
+            val pending = async { executor.execute(call, screenOf(base)) }
+            val card = checkNotNull(gate.card.first { it != null })
+            queue.post("Just summarize what you have")
+            assertEquals(ActionFact.Interrupted, pending.await().fact)
+            assertNull(gate.card.value)
+            assertFalse(gate.answer(card.id, ChatUserGate.CONFIRM_YES))
+            assertFalse(fake.calls.any { it.startsWith("tap(") || it.startsWith("click(") })
+            assertTrue(queue.pending())
+        }
+    }
+
+    @Test fun steeringStopsTheRestOfABatchWithoutRepeatingItsFirstStep() = runTest {
+        val queue = SteeringQueue()
+        val fake = FakeDeviceController(listOf(base))
+        val device = object : DeviceController by fake {
+            override suspend fun tap(x: Int, y: Int): Boolean {
+                queue.post("Change direction")
+                return fake.tap(x, y)
+            }
+        }
+        val result = ToolExecutor(device, FakeUserGate(), steering = queue).execute(
+            call("batch", """{"actions":[{"tool":"tap","args":{"index":1}},{"tool":"tap","args":{"index":2}}]}"""),
+            screenOf(base))
+        assertTrue(result.output, "new user instruction" in result.output)
+        assertEquals(1, fake.calls.count { it.startsWith("tap(") })
+        assertEquals(1, (result.fact as ActionFact.Batch).sent)
+        assertTrue(queue.pending())
     }
 
     @Test fun shortSwipeIsGatedLikeATap() = runTest {

@@ -70,12 +70,22 @@ class ToolSpecsPinTest {
         return MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
     }
 
+    @Test fun liveProgressCanAskAnOptionalQuestionInEitherMode() {
+        for (async in listOf(true, false)) {
+            val schema = com.deep.dive.live.delegateToolDeclarations(async)
+                .single { it.name == "check_phone_task" }.parametersSchema
+            assertEquals(obj("question" to prop("string",
+                "The user's question about this run. Omit for a simple status or queue check.")), schema)
+        }
+    }
+
     @Test fun liveReadCountIsOptionalForBothSchedulingModes() {
         for (async in listOf(true, false)) {
             val schema = com.deep.dive.live.delegateToolDeclarations(async)
                 .single { it.name == "run_phone_task" }.parametersSchema
             assertEquals(obj(
                 "task" to prop("string", "What to do, written so it stands on its own, with every detail the user gave."),
+                "queue" to prop("boolean", "True only for independent work or an explicit request to do this later. Use steer_phone_task for the current task."),
                 "result_count" to prop("integer", "Requested positive number of items for a simple read-only list from any app. " +
                     "Omit for comparisons, research, changes or an unspecified count."),
                 required = listOf("task"),

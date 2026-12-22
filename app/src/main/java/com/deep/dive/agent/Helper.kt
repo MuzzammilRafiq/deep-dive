@@ -44,7 +44,7 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
     /**
      * Runs [task] until it reports, at most [maxSteps] model calls. [onAction] is told of each action before it
      * runs, with the screen it acts on (the progress line) and [onUsage] of each model call's tokens.
-     * [interrupted] is checked before each step: true (the user sent a new instruction) ends the helper at once,
+     * [steering] interrupts an obsolete model request when the user changes direction,
      * so the main model reads it.
      */
     internal suspend fun run(
@@ -55,7 +55,7 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
         progress: StepProgress,
         observations: StepObservations,
         onUsage: suspend (Usage) -> Unit,
-        interrupted: () -> Boolean = { false },
+        steering: SteeringQueue,
         random: kotlin.random.Random = kotlin.random.Random.Default,
         initialScreen: CompressedScreen? = null,
     ): Result {
@@ -94,18 +94,21 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
         var scrolls = 0
         var lastText: String? = null
         for (step in 1..maxSteps) {
-            if (interrupted()) {
+            if (steering.pending()) {
                 return finishResult(false, "stopped: the user sent a new instruction; last note: ${lastText ?: "none"}", scrolls, step - 1)
             }
             // Told before its last call, so what it collected is reported instead of lost at the step limit.
             if (step == maxSteps && maxSteps > 1) input += InputItem.UserText(LAST_STEP)
             val turn = try {
-                ModelRetry.call(random = random) { model.next(instructions, input, tools) }
+                steering.whileCurrent { ModelRetry.call(random = random) { model.next(instructions, input, tools) } }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ModelException) {
                 available = false
                 return finishResult(false, "helper unavailable (${e.message}); do this yourself", scrolls, step - 1)
+            }
+            if (turn == null || steering.pending()) {
+                return finishResult(false, "stopped: the user sent a new instruction; last note: ${lastText ?: "none"}", scrolls, step - 1)
             }
             turn.usage?.let { onUsage(it) }
             // A reference is for the turn right after an action. The helper is never sent one, so its own turn spends it.

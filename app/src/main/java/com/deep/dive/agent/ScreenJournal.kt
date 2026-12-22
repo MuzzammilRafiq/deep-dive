@@ -106,6 +106,9 @@ class ScreenJournal {
 
         private const val SCREEN_HEADER = "# Screen"
 
+        private val link = Regex("""(?i)https?://|[?&]\w+=|%[0-9a-f]{2}%[0-9a-f]{2}""")
+        private val quantity = Regex("""\p{Sc}\s*\d|\d[.,]\d|\d\s*[%\p{Sc}]""")
+
         /** Keep result text ahead of repeated toolbars, then put the selected labels back in reading order.
          * Only use labels already shown to the model, never the unabridged risk-gate text. */
         fun digest(screen: CompressedScreen): String {
@@ -113,16 +116,21 @@ class ScreenJournal {
             val candidates = screen.labels.entries.filter { (index, label) ->
                 val node = screen.elements[index]
                 !screen.captureBlocked && label.isNotBlank() && node?.password != true && node?.editable != true
-            }.sortedByDescending { (index, label) ->
+            }.distinctBy { it.value }.groupBy { (index, label) ->
                 val node = screen.elements[index]
                 val row = node != null && list?.contains(index, node) == true
-                (if (row) 2 else 0) + (if (label.length >= 16) 1 else 0)
-            }
+                // Long tracking links and toolbars used to crowd out the values beside result titles.
+                when {
+                    link.containsMatchIn(label) -> -1
+                    else -> (if (row) 3 else 0) + (if (label.length >= 16) 1 else 0) +
+                        (if (quantity.containsMatchIn(label)) 2 else 0)
+                }
+            }.toSortedMap(reverseOrder())
             var remaining = DIGEST_CHARS
             val chosen = sortedMapOf<Int, String>()
-            for ((index, text) in candidates) {
+            for ((index, text) in candidates.values.flatten()) {
                 if (chosen.size == DIGEST_LABELS) break
-                if (text.length > remaining || text in chosen.values) continue
+                if (text.length > remaining) continue
                 chosen[index] = text
                 remaining -= text.length + 3
             }

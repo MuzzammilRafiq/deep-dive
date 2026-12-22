@@ -658,6 +658,31 @@ class GeminiLiveControllerTest {
         }
     }
 
+    @Test fun stopRefusesLateDelegateCallsUntilTheUserSpeaksAgain() = runTest {
+        val rig = Rig(this, initialMode = LiveTaskMode.DELEGATE)
+        try {
+            val t = rig.startAndConnect()
+            fun task(id: String) = t.emit(LiveServerEvent.ToolCalls(listOf(
+                LiveToolCall(id, RUN_PHONE_TASK, buildJsonObject { put("task", id) }))))
+            task("original")
+            runCurrent()
+            rig.controller.stopTask()
+            advanceTimeBy(1_000)
+            t.emit(LiveServerEvent.OutputTranscript("Stopped"))
+            t.emit(LiveServerEvent.TurnComplete)
+            task("late")
+            runCurrent()
+            assertEquals(listOf("original"), rig.delegateRunner.startedTasks)
+            assertTrue("error" in t.toolResponses.single { it.id == "late" }.response)
+            t.emit(LiveServerEvent.InputTranscript("New task"))
+            task("new")
+            runCurrent()
+            assertEquals(listOf("original", "new"), rig.delegateRunner.startedTasks)
+        } finally {
+            rig.tearDown()
+        }
+    }
+
     @Test fun tasksWaitInLineAndStartByThemselves() = runTest {
         val rig = Rig(this, initialMode = LiveTaskMode.DELEGATE)
         try {

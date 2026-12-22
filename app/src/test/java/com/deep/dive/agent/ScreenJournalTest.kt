@@ -1,5 +1,6 @@
 package com.deep.dive.agent
 
+import com.deep.dive.model.InputItem
 import com.deep.dive.screen.Bounds
 import com.deep.dive.screen.ScreenSnapshot
 import com.deep.dive.screen.TreeCompressor
@@ -108,6 +109,33 @@ class ScreenJournalTest {
         j.revisit(2, "back", list, chat)
         assertTrue(j.revisit(3, "tap title", chat, list)!!.contains("Repeated round trip"))
         assertNull(j.loopRefusal("type", chat))
+    }
+
+    @Test fun digestRetainsQuantitiesAfterLongRepeatedChrome() {
+        val chrome = Array(14) { "Long navigation control number $it" }
+        val digest = ScreenJournal.digest(screen(*chrome, "Rated 4.2 out of five", "₹3,099", "12.5 kg"))
+        assertTrue(digest, "4.2" in digest && "₹3,099" in digest && "12.5 kg" in digest)
+    }
+
+    @Test fun appSwitchLoopIgnoresAnimationButAllowsChangesAndRealWork() {
+        val guard = AppSwitches()
+        val a = screen("Item 1").copy(packageName = "app.source")
+        val b = screen("Tip").copy(packageName = "app.destination")
+        val source = InputItem.FunctionCall("a", "open_app", """{"name":"Source"}""")
+        val destination = InputItem.FunctionCall("b", "open_app", """{"package":"app.destination"}""")
+        val wait = InputItem.FunctionCall("c", "batch",
+            """{"actions":[{"tool":"open_app","args":{"package":"app.source"}},{"tool":"wait","args":{"ms":300}}]}""")
+        val toB = ToolResult("OK", b, null, null, fact = ActionFact.AppVisible)
+        val toA = ToolResult("OK", a, null, null, fact = ActionFact.AppVisible)
+        guard.record(destination, a, toB)
+        guard.record(source, b, toA)
+        assertNull(guard.refusal(destination, a))
+        guard.record(destination, a.copy(visualHash = 12), toB)
+        assertTrue(guard.refusal(wait, b.copy(visualHash = 15))!!.startsWith("NOT RUN: loop"))
+        assertNull(guard.refusal(source, b.copy(labels = mapOf(1 to "New content"))))
+        assertNull(guard.refusal(wait.copy(argumentsJson = wait.argumentsJson.replace("wait", "tap")), b))
+        guard.record(InputItem.FunctionCall("d", "tap", "{}"), b, toB)
+        assertNull(guard.refusal(source, b))
     }
 
     @Test fun digestKeepsTheAppAndFirstLabels() {

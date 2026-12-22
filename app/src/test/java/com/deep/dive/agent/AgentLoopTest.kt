@@ -455,6 +455,122 @@ class AgentLoopTest {
         assertTrue(at >= 0 && second[at + 1] is InputItem.FunctionCall && second[at + 2] is InputItem.FunctionOutput)
     }
 
+    @Test fun repeatedLaunchesStopAtTheDestinationAndAllowDismissingATip() = runTest {
+        val source = snap.copy(packageName = "app.source")
+        val tip = button("Touch and hold for more options", 150).copy(clickable = false)
+        val destination = snap.copy(packageName = "app.destination", roots = listOf(tip))
+        val dev = FakeDeviceController(listOf(source))
+        dev.snapshotHook = {
+            val launches = dev.calls.count { it.startsWith("launchApp(") }
+            when {
+                launches % 2 == 0 -> source
+                dev.calls.any { it.startsWith("globalAction(") } -> destination.copy(roots = listOf(button("Create", 150)))
+                else -> destination.copy(roots = listOf(tip, button("12:0$launches", 10).copy(windowId = 2, clickable = false)))
+            }
+        }
+        fun open(pkg: String) = turn(call("open_app", """{"package":"$pkg"}"""))
+        val model = FakeModelClient(listOf(
+            open("app.destination"), open("app.source"), open("app.destination"),
+            turn(call("batch", """{"actions":[{"tool":"open_app","args":{"package":"app.source"}},{"tool":"wait","args":{"ms":300}}]}""")),
+            turn(call("press_key", """{"key":"back"}""")), tap(), finish(),
+        ))
+        val events = rig(model, dev = dev).loop.run(emptyList(), "Save the results", observeFirst = true).toList()
+        val refusal = model.inputs[4].filterIsInstance<InputItem.FunctionOutput>().last().output
+        assertTrue(refusal, refusal.startsWith("NOT RUN: loop"))
+        assertEquals(3, dev.calls.count { it.startsWith("launchApp(") })
+        assertTrue(dev.calls.any { it.startsWith("globalAction(") })
+        assertTrue(dev.calls.any { it.startsWith("tap(") })
+        assertEquals(1, events.count { it is AgentEvent.Finished })
+    }
+
+    @Test fun correctionCancelsSlowInferenceWithoutWaitingOrSpendingAStep() = runTest {
+        val queue = SteeringQueue()
+        val device = FakeDeviceController(listOf(snap))
+        val requests = mutableListOf<List<InputItem>>()
+        val model = object : ModelClient {
+            override suspend fun next(
+                instructions: String, input: List<InputItem>, tools: List<ToolSpec>, onTextDelta: (String) -> Unit,
+            ): ModelTurn {
+                requests += input.toList()
+                if (requests.size == 1) {
+                    onTextDelta("old answer")
+                    delay(60_000)
+                    return tap()
+                }
+                return finish()
+            }
+        }
+        launch { delay(100); queue.post("Use the results already found") }
+        val events = AgentLoop(model, ToolExecutor(device, FakeUserGate()), queue, maxSteps = 1)
+            .run(emptyList(), "Research", false).toList()
+        assertEquals(100L, currentTime)
+        assertTrue(events.contains(AgentEvent.TextReset))
+        assertEquals(AgentEvent.Finished("완료"), events.last())
+        assertEquals(2, requests.size)
+        assertEquals(InputItem.UserText("User instruction: Use the results already found"), requests.last().last())
+        assertTrue(device.calls.isEmpty())
+    }
+
+    @Test fun repeatedSearchTurnsTemporarilyRemoveSearchButKeepPhoneTools() = runTest {
+        fun research(query: String) = turn(call("get_screen")).copy(searches = listOf(WebSearchCall(null, listOf(query))))
+        val normal = FakeModelClient(listOf(
+            research("train timetable coastal route monday"),
+            research("Monday coastal route train timetable"),
+            research("coastal train timetable route fares"),
+            finish(),
+        ))
+        val local = FakeModelClient(List(4) { turn(call("get_screen")) })
+        val events = rig(SearchGuard(normal, local)).loop.run(emptyList(), "Check trains", false).toList()
+        assertEquals(AgentEvent.Finished("완료"), events.last())
+        assertEquals(4, local.calls)
+        assertTrue(local.toolNames.all { "tap" in it && "finish" in it })
+        assertTrue(local.prompts.all { "Search is paused" in it })
+        assertEquals(4, normal.calls)
+    }
+
+    @Test fun pageReadsAndDifferentSearchesDoNotTriggerAPause() = runTest {
+        val normal = FakeModelClient(List(5) { i ->
+            turn(call("get_screen")).copy(searches = listOf(
+                WebSearchCall("page", listOf("read same page"), isSearch = false),
+                WebSearchCall("q", List(3) { "topic $i" }),
+            ))
+        } + finish())
+        val local = FakeModelClient(emptyList())
+        val events = rig(SearchGuard(normal, local)).loop.run(emptyList(), "Check sources", false).toList()
+        assertEquals(AgentEvent.Finished("완료"), events.last())
+        assertEquals(0, local.calls)
+    }
+
+    @Test fun correctionDuringInferenceSkipsStaleActionAndUsesSameRun() = runTest {
+        lateinit var r: Rig
+        val model = FakeModelClient(listOf(tap(), finish())) { if (it == 1) r.steering.post("Use the other option") }
+        r = rig(model)
+        val events = r.loop.run(emptyList(), "choose", observeFirst = true).toList()
+        assertFalse(r.dev.calls.any { it.startsWith("tap(") })
+        assertTrue(model.inputs[1].filterIsInstance<InputItem.FunctionOutput>().last().output.startsWith("NOT RUN"))
+        assertEquals(InputItem.UserText("User instruction: Use the other option"), model.inputs[1].last())
+        assertEquals(1, events.count { it is AgentEvent.Finished })
+    }
+
+    @Test fun readOnlyQuestionUsesRunEvidenceWithoutHistoryOrPhoneTools() = runTest {
+        val questionModel = FakeModelClient(listOf(turn(text = "I found A.", usage = Usage(23, 8))))
+        var used: Usage? = null
+        val questions = TaskQuestions(questionModel, "Read the list") { used = it }
+        val device = FakeDeviceController(listOf(snap))
+        val loop = AgentLoop(FakeModelClient(listOf(finish())), ToolExecutor(device, FakeUserGate()),
+            SteeringQueue(), onEvidence = questions::record)
+        loop.run(listOf(InputItem.UserText("old history")), "Read the list", observeFirst = true).toList()
+        val answer = questions.answer("What did you see?", listOf(StepLog("Inspecting list")))
+        assertEquals("I found A.", answer)
+        assertEquals(Usage(23, 8), used)
+        assertTrue(questionModel.toolNames.single().isEmpty())
+        val input = questionModel.inputs.single()
+        val evidence = (input.first() as InputItem.UserText).text
+        assertTrue(evidence, "A | B | C | D" in evidence && "Inspecting list" in evidence)
+        assertFalse("old history" in evidence)
+        assertEquals(InputItem.UserText("What did you see?"), input.last())
+    }
+
     @Test fun steeringInjectedNextStep() = runTest {
         lateinit var r: Rig
         val model = FakeModelClient(listOf(tap(), finish())) { n -> if (n == 1) r.steering.post("스크린샷은 남겨") }
@@ -1145,6 +1261,7 @@ class AgentLoopTest {
         r = rig(main, helper = helper)
         r.loop.run(emptyList(), "t", observeFirst = true).toList()
         assertEquals(2, helper.calls)
+        assertEquals(1, r.dev.calls.count { it.startsWith("scroll(") })
         val back = main.inputs[1].filterIsInstance<InputItem.FunctionOutput>().last()
         assertTrue(back.output, back.output.contains("the user sent a new instruction"))
         assertTrue(main.inputs[1].any { it is InputItem.UserText && it.text == "User instruction: 그만, 첫 번째로" })

@@ -1,6 +1,7 @@
 package com.deep.dive.live
 
 import com.deep.dive.risk.RiskCategory
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.advanceTimeBy
@@ -27,6 +28,8 @@ class LiveDelegateBridgeTest {
         var accepts = true
         var steerable = true
         var end = DelegateResult(null)
+        val questions = mutableListOf<Pair<String, CompletableDeferred<String?>>>()
+        override fun ask(question: String) = CompletableDeferred<String?>().also { questions += question to it }
         var stops = 0
         var left = 0
         val sent = mutableListOf<Pair<Long?, String>>()
@@ -105,6 +108,7 @@ class LiveDelegateBridgeTest {
 
         fun run(task: String = "Text Anna", id: String = "run") = call("run_phone_task", id, buildJsonObject { put("task", task) })!!
         fun steer(text: String) = call("steer_phone_task", args = buildJsonObject { put("instruction", text) })!!
+        fun ask(question: String) = call("check_phone_task", args = buildJsonObject { put("question", question) })!!
         fun approve(approved: Boolean) = call("answer_task_approval", args = buildJsonObject { put("approved", approved) })!!
 
         suspend fun tickAfter(ms: Long) {
@@ -289,6 +293,72 @@ class LiveDelegateBridgeTest {
         }
     }
 
+    @Test fun questionReturnsWhileRunContinuesAndDoesNotCloseOrSteerIt() = runTest {
+        for (async in listOf(true, false)) {
+            val rig = Rig(async)
+            rig.run("Compare the options")
+            rig.call("check_phone_task")
+            assertTrue(rig.runner.questions.isEmpty())
+            val query = "Which one costs less?"
+            assertTrue(rig.ask(query).text("questionStatus")!!.contains("Asked"))
+            rig.ask(query)
+            val (sent, answer) = rig.runner.questions.single()
+            assertEquals(query, sent)
+            assertTrue(rig.runner.steered.isEmpty())
+            rig.idle = false
+            rig.tickAfter(500)
+            rig.steer("Only the smaller sizes")
+            assertEquals(listOf("Only the smaller sizes"), rig.runner.steered)
+            answer.complete("The second costs **less**.")
+            rig.tickAfter(500)
+            assertTrue(rig.told.isEmpty())
+            rig.idle = true
+            rig.tickAfter(500)
+            assertTrue(rig.told.single().contains("[agent answer]"))
+            assertTrue(rig.told.single().contains("The second costs less."))
+            assertTrue(rig.runner.running)
+            assertEquals(1, rig.runner.sent.size)
+            assertEquals(1, rig.responses.count { it.name == "run_phone_task" })
+            rig.runner.finish("Compared")
+            rig.tickAfter(500)
+            if (async) assertEquals("Compared", rig.responses.last().text("result"))
+            else assertTrue(rig.told.last().contains("[agent finished]"))
+        }
+    }
+
+    @Test fun aQuestionCannotApproveOrLeakToAnotherTask() = runTest {
+        val rig = Rig(true)
+        rig.run()
+        rig.runner.approval = sendCard
+        rig.tickAfter(500)
+        rig.heardAt = ++rig.now
+        rig.ask("What will be sent?")
+        assertTrue(rig.approve(true).text("error")!!.contains("hasn't answered"))
+        rig.tickAfter(500)
+        assertTrue(rig.runner.answers.isEmpty())
+        assertEquals(sendCard, rig.bridge.approval)
+        val answer = rig.runner.questions.single().second
+        rig.bridge.stopFromUi()
+        assertTrue(answer.isCancelled)
+        rig.tickAfter(500)
+        assertTrue(rig.told.none { "[agent answer]" in it })
+        assertEquals(1, rig.runner.sent.size)
+    }
+
+    @Test fun finishingDiscardsUnsentProgressAnswers() = runTest {
+        val rig = Rig(true)
+        rig.run()
+        rig.ask("Are you stuck?")
+        rig.idle = false
+        rig.runner.questions.single().second.complete("Still looking")
+        rig.tickAfter(500)
+        rig.runner.finish("Finished")
+        rig.idle = true
+        rig.tickAfter(500)
+        assertTrue(rig.told.isEmpty())
+        assertEquals("Finished", rig.responses.last().text("result"))
+    }
+
     @Test
     fun checkSaysWhatWasDone() = runTest {
         val rig = Rig(asyncTools = true)
@@ -327,6 +397,45 @@ class LiveDelegateBridgeTest {
             assertEquals("the first call is still the open one", 0, rig.runner.stops)
         }
         assertTrue(Rig(true).steer("Faster").text("error")!!.contains("run_phone_task"))
+    }
+
+    @Test fun laterUtteranceUpdatesTheRunEvenIfLiveChoosesTheStartTool() = runTest {
+        for (async in listOf(false, true)) {
+            val rig = Rig(async)
+            rig.run("Compare flights and save the best itinerary", "original")
+            rig.heardAt = ++rig.now
+            val follow = rig.run("Open the destination app now", "follow")
+            assertEquals(listOf("Open the destination app now"), rig.runner.steered)
+            assertEquals(if (async) false else null, follow.willContinue)
+            val status = rig.call("check_phone_task")!!
+            assertEquals("Open the destination app now", status.text("latestInstruction"))
+            assertFalse("inLine" in status.response)
+            rig.run("Open the destination app now", "repeat")
+            assertEquals(1, rig.runner.steered.size)
+            rig.heardAt = ++rig.now
+            rig.call("run_phone_task", "later", buildJsonObject {
+                put("task", "Check tomorrow's weather")
+                put("queue", true)
+            })
+            assertEquals(1, rig.runner.steered.size)
+            rig.runner.finish("Saved")
+            rig.tickAfter(500)
+            assertEquals("Check tomorrow's weather", rig.runner.sent[1].second)
+            if (async) assertEquals("original", rig.responses.last().id)
+        }
+    }
+
+    @Test fun reroutedFollowUpCannotAnswerAnApproval() = runTest {
+        val rig = Rig(true)
+        rig.run()
+        rig.runner.approval = sendCard
+        rig.tickAfter(500)
+        rig.heardAt = ++rig.now
+        rig.run("Change the recipient", "update")
+        assertTrue(rig.approve(true).text("error")!!.contains("hasn't answered"))
+        assertTrue(rig.runner.answers.isEmpty())
+        assertEquals(sendCard, rig.bridge.approval)
+        assertEquals(listOf("Change the recipient"), rig.runner.steered)
     }
 
     @Test

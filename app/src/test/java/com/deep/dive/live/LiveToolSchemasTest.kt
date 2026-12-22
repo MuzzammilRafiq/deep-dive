@@ -34,10 +34,11 @@ class LiveToolSchemasTest {
         assertEquals(listOf("run_phone_task"), async.filter { it.nonBlocking }.map { it.name })
         assertTrue(delegateToolDeclarations(nonBlocking = false).none { it.nonBlocking })
         assertEquals(listOf("task"), async.named("run_phone_task").required)
-        assertEquals(setOf("task", "result_count"), async.named("run_phone_task").properties)
+        assertEquals(setOf("task", "queue", "result_count"), async.named("run_phone_task").properties)
         assertEquals(listOf("instruction"), async.named("steer_phone_task").required)
         assertEquals(listOf("approved"), async.named("answer_task_approval").required)
-        assertEquals(emptySet<String>(), async.named("check_phone_task").properties)
+        assertEquals(setOf("question"), async.named("check_phone_task").properties)
+        assertTrue(async.named("check_phone_task").required.isEmpty())
     }
 
     @Test

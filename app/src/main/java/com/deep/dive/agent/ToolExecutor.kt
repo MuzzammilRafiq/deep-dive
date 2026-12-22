@@ -93,7 +93,7 @@ private class WithheldScreen(val screen: CompressedScreen, val moving: Boolean =
  */
 class ToolExecutor(
     private val device: DeviceController,
-    private val gate: UserGate,
+    gate: UserGate,
     files: FileTools? = null,
     private val trustUserAuthorized: Boolean = true,
     memory: MemoryAccess? = null,
@@ -124,15 +124,35 @@ class ToolExecutor(
     private val systemBars: Boolean = true,
     /** Live Direct has its own bounded late-screen refresh instead of AgentLoop’s speculative watch. */
     private val liveDirect: Boolean = false,
+    /** A correction ends a running sequence at the next safe boundary. */
+    private val steering: SteeringQueue? = null,
     /** Builds the run's tool modules; tests may add one (see [ToolRegistry] for adding a module for real). */
     registry: (ToolDeps) -> List<ToolModule> = ToolRegistry::modules,
 ) {
+    private class PromptSuperseded : Exception()
+
+    // A correction dismisses an obsolete card. A manual hand-off still requires the user
+    // to give control back, and a read-only status question never signals the queue.
+    private val promptGate = if (steering == null) gate else object : UserGate by gate {
+        private suspend fun <T : Any> awaitPrompt(block: suspend () -> T): T {
+            val result = steering.whileCurrent(block)
+            if (result == null || steering.pending()) throw PromptSuperseded()
+            return result
+        }
+
+        override suspend fun confirm(category: RiskCategory, summary: String) =
+            awaitPrompt { gate.confirm(category, summary) }
+
+        override suspend fun ask(question: String, options: List<String>) =
+            awaitPrompt { gate.ask(question, options) }
+    }
+
     /**
      * The gate for every confirmation the setting may skip; send_sms keeps [gate] (it always asks). Decided at each
      * confirmation: a card is skipped only while the switch is off, the user wrote the request, the history is clean
      * and this run has not read third-party text so far (a screen, a notification, a mail).
      */
-    private val confirming: UserGate = ConfirmPolicyGate(gate) {
+    private val confirming: UserGate = ConfirmPolicyGate(promptGate) {
         confirmSend || !trustUserAuthorized || historyTainted || runThirdParty
     }
     /** Third-party text entered this run itself (history aside). */
@@ -253,7 +273,7 @@ class ToolExecutor(
     /** This run's tool modules, from [ToolRegistry] unless a test passes its own list. */
     private val modules: List<ToolModule> = registry(
         ToolDeps(
-            device, gate, confirming, files, memory, phone, messaging,
+            device, promptGate, confirming, files, memory, phone, messaging,
             runTainted = { runThirdParty }, historyTainted = historyTainted, screen = ScreenModule(), context = appContext,
             userFixedSend = ::userFixedSend, userAskedDelete = ::userAskedDelete,
             userAskedCall = ::userAskedCall, userAskedAlarm = ::userAskedAlarm, userAskedTimer = ::userAskedTimer,
@@ -445,6 +465,10 @@ class ToolExecutor(
                 throw WithheldScreen(screen)
             }
             dispatch(call, args, CallContext(screen, onFact))
+        } catch (_: PromptSuperseded) {
+            onFact(ActionFact.Interrupted)
+            ToolResult("STOPPED: new user instruction while waiting for an answer. Nothing approved.",
+                null, null, null, fact = ActionFact.Interrupted)
         } catch (e: ScreenInterruptedException) {
             AppLog.w(LOG, e) { "${call.name}: the user took the screen over by voice input" }
             interrupted(onFact)
@@ -774,7 +798,12 @@ class ToolExecutor(
                 val now = (live ?: requireVisible(raw, probeOnly = device is VisualOnlyCapture)).also { actedOn = it }
                 if (now !== raw) checkDisplay(seen, now)
                 val asTap = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()) < TAP_SLOP_PX
-                val gate = allowed(tool, pointTarget(x1, y1, now).index, now, args, x1 to y1, swipe = !asTap)
+                val index = pointTarget(x1, y1, now).index
+                if (!asTap && !legacySwipe && scrollInsteadOfTouch(seen, now, path, index, args)) {
+                    lastRead?.captureSucceeded = false
+                    return "OK: scrolled the list without touching its controls"
+                }
+                val gate = allowed(tool, index, now, args, x1 to y1, swipe = !asTap)
                 if (gate == Gate.DENIED) return null
                 val verified = checkNotNull(lastRead).screen
                 checkDisplay(now, verified)
@@ -842,6 +871,33 @@ class ToolExecutor(
             else -> throw StepFail("unknown tool $tool")
         }
         return "OK"
+    }
+
+    /** A page swipe may start on a risky control. Scroll the verified list itself instead.
+     * If Android refuses, the original gesture still goes through all confirmation checks. */
+    private suspend fun scrollInsteadOfTouch(
+        seen: CompressedScreen, now: CompressedScreen, path: SwipePath, index: Int?, args: JsonObject,
+    ): Boolean {
+        val (x1, y1, x2, y2) = path
+        val dy = kotlin.math.abs(y2 - y1)
+        if (dy < now.displayHeight / 3 || kotlin.math.abs(x2 - x1) > dy / 5 || index == null ||
+            seen.captureBlocked || now.captureBlocked || now.packageName == null || inlineRisk || replaying
+        ) return false
+        val list = now.mainList(horizontal = false) ?: return false
+        val container = list.container
+        val hit = now.elements.getValue(index)
+        val bounds = container.uncovered ?: container.bounds
+        if (hit.hasRange || hit.editable || TreeCompressor.isSeekControl(hit) || container.hasRange ||
+            !container.enabled || !container.visibleToUser || !list.contains(index, hit) ||
+            !bounds.containsPoint(x1, y1) || !bounds.containsPoint(x2, y2)
+        ) return false
+        val previous = seen.mainList(horizontal = false)?.container ?: return false
+        if (previous.windowId != container.windowId || previous.path != container.path ||
+            previous.viewId != container.viewId || previous.className != container.className ||
+            previous.bounds != container.bounds || !sameContact(x1, y1, seen, now)
+        ) return false
+        if (requiredConfirmation("swipe", index, now, args, x1 to y1, swipe = true) == null) return false
+        return device.scrollOnly(container, if (y2 < y1) "down" else "up")
     }
 
     private fun checkGestureTarget(args: JsonObject?) {
@@ -1243,6 +1299,7 @@ class ToolExecutor(
         val revBefore = device.screenRevision()
         val startNs = System.nanoTime()
         if (!confirming.confirm(category, summary)) return false
+        if (steering?.pending() == true) throw ScreenInterruptedException()
         if (device.interruptions() != session) throw ScreenInterruptedException()
         // When confirmation completed instantaneously (e.g. RiskyActionsGate let it through) without
         // showing a UI card and no accessibility event arrived, skip the redundant freshCapture screenshot that
@@ -1480,6 +1537,7 @@ class ToolExecutor(
                     }
                     working = fresh
                 }
+                if (steering?.pending() == true) throw PromptSuperseded()
                 val result = runStep(
                     tool, stepArgs, working, live = if (n >= 2 || target != null) working else null,
                     legacySwipe = replaying && tool == "swipe" && obj["coordinates"] == null,
@@ -1506,6 +1564,10 @@ class ToolExecutor(
                     preTapFocused = null
                     tappedNode = null
                 }
+            } catch (_: PromptSuperseded) {
+                stop = ActionFact.Interrupted
+                lines += "$n. $tool: STOPPED: new user instruction. Review completed actions before continuing."
+                break
             } catch (e: ScreenInterruptedException) {
                 AppLog.w(LOG, e) { "batch step $n ($tool): the user took the screen over by voice input" }
                 stop = ActionFact.Interrupted
@@ -1757,6 +1819,16 @@ class ToolExecutor(
             val (next, nextPending) = refreshWithCapture(afterTool, baseline, fullWait = true, wantCapture = wantShot)
             return screenResult(head, next, includeImage = wantShot, pending = nextPending)
         }
+        // A launch can briefly show just a non-interactive tip while the app is still sliding
+        // into place. Retake both halves together once, without slowing normal launches.
+        if (afterTool == "open_app" && !fullWait && wantShot && screen.packageName != baseline?.packageName &&
+            screen.elements.values.none { it.isActionable }
+        ) {
+            pending?.cancel()
+            delay(250)
+            val (next, nextPending) = refreshWithCapture(afterTool, baseline, wantCapture = true)
+            return screenResult(head, next, includeImage = true, pending = nextPending)
+        }
         return screenResult(head, screen, includeImage = wantShot, pending = pending)
     }
 
@@ -1769,7 +1841,11 @@ class ToolExecutor(
         val prefix = if (head.isEmpty()) "# Screen\n" else "$head\n\n# Screen\n"
         return try {
             val (visible, image) = checkedScreen(screen, if (includeImage) Capture.MARKED else Capture.PROBE, pending = pending)
-            ToolResult(prefix + visible.text, visible, image, null, fact = ActionFact.Read)
+            val hint = if (image != null && visible.elements.isNotEmpty() && visible.elements.values.none { it.isActionable }) {
+                "No actionable nodes. If a tip or popup covers controls, dismiss it safely and inspect again. " +
+                    "Use the current screenshot for visible unnumbered controls.\n"
+            } else ""
+            ToolResult(prefix + hint + visible.text, visible, image, null, fact = ActionFact.Read)
         } catch (e: WithheldScreen) {
             AppLog.w(LOG, e) { "the screen of ${e.screen.packageName} is withheld from the model" }
             withheldResult(prefix, e)

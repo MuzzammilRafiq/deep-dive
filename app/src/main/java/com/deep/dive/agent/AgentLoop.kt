@@ -103,31 +103,6 @@ sealed interface AgentEvent {
     data object Cancelled : AgentEvent
 }
 
-/** Thread-safe mailbox for mid-task user instructions. */
-class SteeringQueue {
-    private val queue = ArrayList<String>()
-    private var closed = false
-
-    @Synchronized fun post(text: String): Boolean {
-        if (closed) return false
-        return queue.add(text)
-    }
-
-    @Synchronized fun drain(): List<String> = queue.toList().also { queue.clear() }
-
-    /** A finish and an explicit send race here: either the run continues with the text or the sender keeps it. */
-    @Synchronized fun closeIfEmpty(): Boolean {
-        if (queue.isNotEmpty()) return false
-        closed = true
-        return true
-    }
-
-    @Synchronized fun close() { closed = true }
-
-    /** Whether an instruction is waiting (it stays queued). */
-    @Synchronized fun pending(): Boolean = queue.isNotEmpty()
-}
-
 /**
  * [instructions] is this run's system prompt (personalization included, see [AgentPrompt.build]); it and the tools
  * stay stable until a user correction changes the lookup scope. Per-message context goes in [run]'s note.
@@ -163,6 +138,8 @@ class AgentLoop(
     private val preloadedRoutes: List<com.deep.dive.memory.AppRoute>? = null,
     /** Same backend with lower overhead for a small, explicitly ordered list read. */
     private val lookupModel: ModelClient? = null,
+    /** Bounded observations for read-only questions about this run. */
+    private val onEvidence: ((String) -> Unit)? = null,
 ) {
     private val helper = helperModel?.let { Helper(it, executor) }
 
@@ -284,11 +261,16 @@ class AgentLoop(
                 shownScreen = screen
             }
             input += item
+            onEvidence?.let { record ->
+                val observed = if (screen == null) item else elideScreen(item, screen)
+                screenText(observed)?.let(record)
+            }
         }
         // Where the run has been: a revisited screen says so, and the same step going round in a loop is named,
         // then refused (see ScreenJournal).
         val journal = ScreenJournal()
         val navigation = ListNavigation()
+        val switches = AppSwitches()
         var lookup = resultCount?.takeIf { it > 0 }?.let(::ScreenLookup)
         // This run's steps as a route to replay next time (see RouteRecorder).
         val recorder = RouteRecorder()
@@ -370,9 +352,10 @@ class AgentLoop(
         var step = 0
         // The screen of the last step may still change (see Speculation); the next model call watches it.
         var watch: ScreenWatch? = null
-        while (true) {
+        steps@ while (true) {
             if (addSteering(input)) {
                 navigation.reset()
+                switches.reset()
                 lookup = null
             }
             if (step >= maxSteps) throw Fail(tr("Step limit exceeded", "단계 한도 초과"))
@@ -390,6 +373,10 @@ class AgentLoop(
                 val request = observations.requestInput(input)
                 val next = try {
                     streamTurn(request, watch.takeIf { restarts < Speculation.MAX_RESTARTS }, lookup, current)
+                } catch (_: Steered) {
+                    AppLog.i(LOG) { "new instruction interrupted inference; replanning before the next action" }
+                    step--
+                    continue@steps
                 } catch (e: Overflow) {
                     logOverflow(e.error, overflowRetried)
                     // Too long for the model after all: cut down to the last couple of steps and try once more.
@@ -412,6 +399,10 @@ class AgentLoop(
                 addOutput(InputItem.UserText(SCREEN_CHANGED + observed.output.removePrefix("# Screen\n")), observed.screen)
                 observed.screenshot?.let { addImage(input, it) }
                 watch = executor.takeWatch()
+                if (steering.pending()) {
+                    step--
+                    continue@steps
+                }
             }
             watch = null
             val runs = runnable(turn.calls)
@@ -496,6 +487,13 @@ class AgentLoop(
                         addOutput(InputItem.FunctionOutput(call.callId, if (ended) AFTER_FINISH else ONE_ACTION), null)
                         continue
                     }
+                    // A correction can arrive during inference. Don't dispatch a now-stale phone action
+                    // before the model has seen it. Already dispatched actions are never replayed.
+                    if (steering.pending() && call.name in SUPERSEDED_BY_STEERING) {
+                        input += call
+                        addOutput(InputItem.FunctionOutput(call.callId, AFTER_FINISH), null)
+                        continue
+                    }
                     // Never execute finish blindly in the same turn as a failed or unverified mutating tool call.
                     if (call.name == "finish" && blockParallelFinish) {
                         input += call
@@ -519,7 +517,7 @@ class AgentLoop(
                         call.name in LOOP_GUARDED -> journalActionFor(call, current, description)
                         else -> description
                     }
-                    val refusal = navigation.refusal(call, current)
+                    val refusal = switches.refusal(call, current) ?: navigation.refusal(call, current)
                         ?: if (call.name in LOOP_GUARDED) journal.loopRefusal(journalAction, current) else null
                     if (refusal != null) {
                         if (call.name in LIST_MOVES) lookup?.blocked()
@@ -538,6 +536,7 @@ class AgentLoop(
                     toolNames += call.name
                     if (call.name == "delegate" && helper != null) {
                         navigation.reset()
+                        switches.reset()
                         input += call
                         if (!helper.available) {
                             addOutput(InputItem.FunctionOutput(call.callId, HELPER_DOWN), null)
@@ -580,6 +579,7 @@ class AgentLoop(
                     input += call
                     if (call.name in TIP_ACTIONS && result.fact.canObserve) lookup?.moved()
                     navigation.record(call, screenBefore, result)
+                    switches.record(call, screenBefore, result)
                     val from = screenBefore.takeIf { call.name in LOOP_GUARDED }
                     addOutput(InputItem.FunctionOutput(call.callId, annotate(output, step, journalAction, result.screen, from)), result.screen)
                     result.screenshot?.let { addImage(input, it) }
@@ -669,7 +669,7 @@ class AgentLoop(
             onAction = { c, screen -> progress.start("⚡ " + describe(c, screen)) },
             progress = progress, observations = helperObservations,
             onUsage = { u -> emit(AgentEvent.Usage(step, u.inputTokens, u.outputTokens, 0, u.cachedTokens)) },
-            interrupted = { steering.pending() },
+            steering = steering,
             random = random,
             initialScreen = current,
         )
@@ -819,8 +819,9 @@ class AgentLoop(
             val alreadyVerified = eventDriven && executor.liveScreenRevision() == lastCheckedRev.get()
             if (!alreadyVerified && differs(watch) == true) changed.set(true)
         }
-        if (changed.get()) {
+        if (changed.get() || result == null) {
             if (streamed.get()) emit(AgentEvent.TextReset)
+            if (!changed.get()) throw Steered()
             null
         } else {
             result
@@ -828,13 +829,15 @@ class AgentLoop(
     }
 
 
+    private class Steered : Exception()
+
     private suspend fun callModel(
         input: List<InputItem>,
         lookup: ScreenLookup?,
         onTextDelta: (String) -> Unit,
         onSearch: (WebSearchCall) -> Unit,
         onRetry: () -> Unit,
-    ): ModelTurn = try {
+    ): ModelTurn? = try {
         val client = if (lookup != null && lookupModel != null) lookupModel else model
         val offered = when {
             lookup == null -> tools
@@ -842,7 +845,9 @@ class AgentLoop(
             else -> executor.lookupSpecs
         }
         val prompt = lookup?.prompt(instructions) ?: instructions
-        ModelRetry.call(onRetry, random) { client.next(prompt, input, offered, onTextDelta, onSearch) }
+        steering.whileCurrent {
+            ModelRetry.call(onRetry, random) { client.next(prompt, input, offered, onTextDelta, onSearch) }
+        }
     } catch (e: ModelException) {
         val status = e.status
         when {
@@ -1027,6 +1032,8 @@ class AgentLoop(
          * others were chosen on a screen it may change (or after a question not yet answered).
          */
         private val SINGLE: Set<String> = ToolExecutor.DEVICE_TOOLS + setOf("delegate", "ask_user", "hand_to_user", "finish")
+
+        private val SUPERSEDED_BY_STEERING = (SINGLE - "finish") + MUTATING_NON_SINGLE_TOOLS
 
         /**
          * The calls of a turn that run: every update_plan and data tool (in order), and the first call that acts on

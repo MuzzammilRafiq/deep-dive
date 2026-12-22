@@ -92,6 +92,8 @@ interface DeviceController {
 
     /** direction: "up"|"down"|"left"|"right". A null node swipes across the screen center. */
     suspend fun scroll(node: UiNode?, direction: String): Boolean
+    /** Only an accessibility scroll on this container. Never synthesize a gesture on failure. */
+    suspend fun scrollOnly(node: UiNode, direction: String): Boolean = false
     suspend fun globalAction(action: GlobalAction): Boolean
     /** [fresh] starts the app over at its start screen instead of resuming wherever it was last left. */
     suspend fun launchApp(packageName: String, fresh: Boolean = false): Boolean

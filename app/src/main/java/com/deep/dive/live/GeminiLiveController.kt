@@ -417,8 +417,8 @@ class GeminiLiveController internal constructor(
             // Nothing of it may come back after a reconnect.
             c.request.done()
             c.lateResults.clear()
+            c.halted = true
             if (directWorks) {
-                c.halted = true
                 c.stops++
                 // An open call gets its answer in onToolCalls, once the step has ended.
                 val answersCall = c.openCalls > 0
@@ -775,9 +775,11 @@ class GeminiLiveController internal constructor(
                 }
             }
             is LiveServerEvent.InputTranscript -> {
-                c.lastHeardAt = now()
+                if (event.text.isNotBlank()) {
+                    c.lastHeardAt = now()
+                    c.halted = false
+                }
                 c.reminders = 0
-                if (event.text.isNotBlank()) c.halted = false
                 c.direct?.onUserHeard(event.text)
                 c.request.heard(event.text, c.lastHeardAt)
                 c.userLine = grow(c.userLine, LiveTranscriptLine.Role.USER, event.text)
@@ -805,7 +807,7 @@ class GeminiLiveController internal constructor(
                 val answer = lineText(c.assistantLine)
                 val stopped = c.halted
                 // It has answered the Stop; what it calls from here on is for something new.
-                if (answer != null) c.halted = false
+                if (answer != null && c.direct != null) c.halted = false
                 c.speaking = false
                 endTurn(c)
                 if (open == 0) {
@@ -988,13 +990,20 @@ class GeminiLiveController internal constructor(
         c.spokeSinceResult = false
         var allRepeated = calls.isNotEmpty()
         for (call in calls) {
+            if (c.bridge != null && c.halted) {
+                refuseStopped(c, transport, call)
+                continue
+            }
             // One by one: whether a call repeats another depends on what became of that one.
             val repeated = c.bridge?.repeats(call) == true
             if (!repeated) {
                 allRepeated = false
                 if (!c.halted) addLine(
                     LiveTranscriptLine.Role.TOOL,
-                    if (call.name == STEER_PHONE_TASK) "Updating the task: ${clip((call.args["instruction"] as? JsonPrimitive)?.content.orEmpty(), 200)}" else describe(call),
+                    if (call.name == STEER_PHONE_TASK || c.bridge?.followsUp(call) == true) {
+                        val update = call.args[if (call.name == STEER_PHONE_TASK) "instruction" else "task"]
+                        "Updating the task: ${clip((update as? JsonPrimitive)?.content.orEmpty(), 200)}"
+                    } else describe(call),
                 )
             }
             c.bridge?.handle(call)

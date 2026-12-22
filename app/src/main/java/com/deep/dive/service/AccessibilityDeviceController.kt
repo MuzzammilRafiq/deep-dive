@@ -1182,12 +1182,18 @@ class AccessibilityDeviceController(
             }
         }
 
-    private suspend fun scrollIn(node: UiNode?, direction: String): Boolean {
+    override suspend fun scrollOnly(node: UiNode, direction: String): Boolean =
+        logged({ "accessibility scroll $direction in ${describe(node)}" }) {
+            mutatingAction { scrollIn(node, direction, allowSwipe = false) }
+        }
+
+    private suspend fun scrollIn(node: UiNode?, direction: String, allowSwipe: Boolean = true): Boolean {
         val s = service()
         if (direction !in DIRECTIONS) return false
         if (node != null) {
             val live = AccessibilityTreeReader(s).resolve(node)
             if (live != null) {
+                if (!allowSwipe && (!live.isScrollable || !live.isVisibleToUser || live.rangeInfo != null)) return false
                 val directional = when (direction) {
                     "up" -> AccessibilityAction.ACTION_SCROLL_UP
                     "down" -> AccessibilityAction.ACTION_SCROLL_DOWN
@@ -1206,6 +1212,7 @@ class AccessibilityDeviceController(
                 }
                 if (done) return true
             }
+            if (!allowSwipe) return false
             AppLog.d(TAG) { (if (live == null) "the list was not found" else "the list refused to scroll") + "; swiping over it instead" }
             val b = node.uncovered ?: node.bounds
             val d = displayBounds(s)
@@ -1216,6 +1223,7 @@ class AccessibilityDeviceController(
             if (r <= l || bt <= t) return refused { "the list is off the screen" }
             return swipeInside(l, t, r, bt, direction, targeted = true)
         }
+        if (!allowSwipe) return false
         val m = displayBounds(s)
         return swipeInside(0, 0, m.width(), m.height(), direction, targeted = false)
     }
