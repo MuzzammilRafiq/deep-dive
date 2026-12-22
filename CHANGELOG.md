@@ -10,6 +10,10 @@ Notable changes to VD, and to OpenPhoneUse before the fork, are listed here, new
 - In Direct mode, tapping a listed button by position takes one screenshot less.
 - Less work on screen during a call: your voice level no longer redraws the call screen and the bubble.
 - The log shows the tokens a Live call uses, warns above 50K a minute, and trims Direct screen trees and background refreshes above 45K a minute to stay below the 65K free-tier ceiling.
+- Opening an app by name no longer waits for the names of all installed apps to be read again when the last time was over a minute ago. The list is kept until an app or the language changes, and is read ahead when a call starts.
+- Two screenshots in a row follow each other sooner: Android's pause between them is counted from the request, not from when the picture arrived.
+- Less battery during a call: the frame around the screen stops drawing between two tasks, and it, the bubble and the panel's dot no longer keep the display at 120 Hz while a task runs or you talk.
+- One slow moment of the GPU no longer leaves every later screenshot on the slow path until the app restarts; it is tried again after 30 seconds. Its buffers, and the bubble's old views, are freed when a call ends.
 - On slow networks, queued microphone audio is capped at 192 KB (~4 s instead of ~11.5 s) so screenshots and tool results are not stuck behind stale audio.
 - VD is now Gemini Live plus Settings. Removed: the chat screen and result cards, routines and reminders, home-screen widgets, nudges, notification analysis, Today and the daily summary, Google and MCP connectors, the side-button assistant, dictation, foldable layouts, and Arabic. What those features stored on the phone, including connector sign-ins, is deleted on upgrade; conversations and memories stay.
 - Adding a calendar event and making an album now ask through the same approval as alarms, instead of a button on a chat card.

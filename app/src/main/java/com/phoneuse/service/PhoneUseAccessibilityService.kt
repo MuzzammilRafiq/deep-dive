@@ -15,6 +15,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityWindowInfo
 import android.os.Handler
+import android.os.LocaleList
 import android.os.Looper
 import android.os.SystemClock
 import com.phoneuse.overlay.DockCard
@@ -58,6 +59,8 @@ class PhoneUseAccessibilityService : AccessibilityService() {
     private var lastDisplayPhysW: Int = -1
     private var lastDisplayPhysH: Int = -1
     private var knownWindowIds: Set<Int> = emptySet()
+    /** The languages the apps' names were read in. */
+    private var appNameLocales: LocaleList? = null
     @Volatile
     private var ignoredWindowsStale: Boolean = true
     private val probes by lazy { DebugProbes(this) }
@@ -84,6 +87,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         debugReceiver?.let { runCatching { unregisterReceiver(it) } }
         debugReceiver = null
         if (BuildConfig.DEBUG) registerDebugReceiver()
+        appNameLocales = resources.configuration.locales
         registerPackageReceiver()
         controller.prewarmInstalledApps()
         refreshIgnoredWindows()
@@ -94,6 +98,10 @@ class PhoneUseAccessibilityService : AccessibilityService() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         refreshDisplayBounds()
+        if (newConfig.locales != appNameLocales) {
+            appNameLocales = newConfig.locales
+            controller.invalidateInstalledApps()
+        }
     }
 
     /** Cached display bounds invalidated by DisplayListener/configuration changes, avoiding per-call WindowMetrics IPC. */
@@ -160,10 +168,17 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         controller.overlay = manager
         liveBubble = LiveBubbleOverlay(this)
         liveBubbleJob = scope.launch {
+            var inCall = false
             combine(AppGraph.live.state, AppGraph.liveScreenVisible) { state, visible ->
                 state.active to (state.active && !visible)
             }.distinctUntilChanged().collect { (active, show) ->
                 if (active) refreshIgnoredWindowsIfStale()
+                if (active != inCall) {
+                    inCall = active
+                    // An app update may have dropped the list since the last call. The GPU's buffers are only for calls; a
+                    // task that goes on after one makes them again.
+                    if (active) controller.prewarmInstalledApps() else GpuScaler.release()
+                }
                 if (show) liveBubble?.show() else liveBubble?.hide()
                 overlay?.refreshLiveState()
             }
@@ -365,6 +380,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         debugReceiver = null
         packageReceiver?.let { runCatching { unregisterReceiver(it) } }
         packageReceiver = null
+        controller.appsWatched = false
         controller.invalidateInstalledApps()
         // A service switched off and on quickly: the old instance may only now unbind, after the new one connected.
         if (instance === this) {
@@ -375,6 +391,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
 
     private fun registerPackageReceiver() {
         packageReceiver?.let { runCatching { unregisterReceiver(it) } }
+        controller.appsWatched = false
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 controller.invalidateInstalledApps()
@@ -390,6 +407,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         try {
             registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
             packageReceiver = receiver
+            controller.appsWatched = true
         } catch (e: Exception) {
             Log.w(TAG, "package receiver not registered: ${e.javaClass.simpleName}")
         }

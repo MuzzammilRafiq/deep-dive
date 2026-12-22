@@ -64,6 +64,7 @@ import java.io.ByteArrayOutputStream
 import java.net.URISyntaxException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 import kotlin.coroutines.resume
@@ -201,20 +202,23 @@ class AccessibilityDeviceController(
     @Volatile
     private var lastActionDoneAt = Long.MIN_VALUE
 
-    /** Uptime ms of the latest accepted takeScreenshot call, for minimal rate-limit pacing. */
+    /** Uptime ms when Android had taken the latest successful screenshot request, for minimal rate-limit pacing. */
     @Volatile
     private var lastShotAt = 0L
 
     @Volatile
     private var lastCaptureErrorCode = 0
 
+    /** Whether the service hears of installed, removed and changed apps, so that the list below is known to be right. */
     @Volatile
-    private var cachedApps: List<AppInfo>? = null
+    internal var appsWatched = false
 
-    @Volatile
-    private var cachedAppsAt = 0L
-
-    private val appsGeneration = AtomicInteger(0)
+    /** The launcher's apps. Reading their names opens the resources of every one of them. */
+    private val apps = InvalidatedCache(
+        clock = SystemClock::uptimeMillis,
+        maxAgeMs = { if (appsWatched) APPS_WATCHED_MAX_AGE_MS else APPS_UNWATCHED_MAX_AGE_MS },
+        load = ::loadApps,
+    )
 
     /** The last few reads handed out by [snapshot], newest first: the screens the model was shown. */
     private val shown = ArrayDeque<Read>()
@@ -653,6 +657,9 @@ class AccessibilityDeviceController(
         copyPixels: Boolean,
     ): RawShot {
         val pendingFrame = AtomicReference<RawShot.Frame?>(null)
+        // Android spaces screenshots from request to request, and has noted this one by the time takeScreenshot returns.
+        // Counting from the callback instead would add the whole capture to every wait.
+        val requestedAt = AtomicLong(0L)
         val raw = suspendCancellableCoroutine<RawShot> { cont ->
             cont.invokeOnCancellation { pendingFrame.getAndSet(null)?.close() }
             s.takeScreenshot(
@@ -660,7 +667,7 @@ class AccessibilityDeviceController(
                 SHOT_EXECUTOR,
                 object : AccessibilityService.TakeScreenshotCallback {
                     override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
-                        lastShotAt = SystemClock.uptimeMillis()
+                        lastShotAt = requestedAt.get().takeIf { it > 0L } ?: SystemClock.uptimeMillis()
                         val buffer = screenshot.hardwareBuffer
                         if (!cont.isActive) {
                             try { buffer.close() } catch (_: Throwable) { }
@@ -695,6 +702,7 @@ class AccessibilityDeviceController(
                     }
                 },
             )
+            requestedAt.set(SystemClock.uptimeMillis())
         }
         if (raw is RawShot.Frame) {
             return pendingFrame.getAndSet(null) ?: RawShot.Error(-2)
@@ -1319,12 +1327,9 @@ class AccessibilityDeviceController(
             refused { "a malformed intent: $e" }
         }
 
-    internal fun invalidateInstalledApps() {
-        appsGeneration.incrementAndGet()
-        cachedApps = null
-        cachedAppsAt = 0L
-    }
+    internal fun invalidateInstalledApps() = apps.invalidate()
 
+    /** Loads the list in the background unless it is there, so that opening an app does not wait for it. */
     internal fun prewarmInstalledApps() {
         readScope.launch {
             try {
@@ -1335,23 +1340,17 @@ class AccessibilityDeviceController(
         }
     }
 
-    override suspend fun installedApps(): List<AppInfo> {
-        val now = SystemClock.uptimeMillis()
-        val hit = cachedApps
-        if (hit != null && now - cachedAppsAt < APPS_CACHE_TTL_MS) return hit
-        val gen = appsGeneration.get()
+    override suspend fun installedApps(): List<AppInfo> = apps.get()
+
+    private suspend fun loadApps(): List<AppInfo> {
+        val start = System.nanoTime()
         val pm = service().packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         return withContext(Dispatchers.Default) {
             pm.queryIntentActivities(intent, 0)
                 .distinctBy { it.activityInfo.packageName }
                 .map { AppInfo(it.activityInfo.packageName, it.loadLabel(pm).toString()) }
-                .also {
-                    if (appsGeneration.get() == gen) {
-                        cachedApps = it
-                        cachedAppsAt = SystemClock.uptimeMillis()
-                    }
-                }
+                .also { AppLog.d(TAG) { "read the names of ${it.size} apps in ${msSince(start)} ms" } }
         }
     }
 
@@ -1513,7 +1512,8 @@ class AccessibilityDeviceController(
         const val JPEG_INITIAL_BYTES = 96 * 1024
         const val SHOT_MIN_INTERVAL_MS = 340L
         const val SHOT_MIN_INTERVAL_LEGACY_MS = 1010L
-        const val APPS_CACHE_TTL_MS = 60_000L
+        const val APPS_UNWATCHED_MAX_AGE_MS = 60_000L
+        const val APPS_WATCHED_MAX_AGE_MS = 6 * 60 * 60_000L
         val EMPTY_BYTES = ByteArray(0)
         const val MIN_GESTURE_MS = 1L
         const val MAX_GESTURE_MS = 10_000L

@@ -85,8 +85,13 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
     @Volatile
     private var shown = false
 
-    @Volatile
-    private var standby = false
+    /** A flow, so that the border's pulse can sleep on it. */
+    private val standbyState = MutableStateFlow(false)
+    private var standby: Boolean
+        get() = standbyState.value
+        set(value) {
+            standbyState.value = value
+        }
     val inStandby: Boolean get() = standby
     private var blocking = true
     private var inputFocusable = false
@@ -229,7 +234,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         val borderView = composeView {
             val s by state.collectAsState()
             val marks by touches.collectAsState()
-            BorderGlow(s.phase)
+            BorderGlow(s.phase, paused = standbyState)
             TouchMarks(marks)
         }.apply {
             if (captureDepth > 0 || standby) alpha = 0f

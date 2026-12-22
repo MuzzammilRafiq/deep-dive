@@ -82,6 +82,7 @@ Routines and reminders, home-screen widgets, nudges, notification analysis, Toda
   - `IdleWaiter` extends settling up to `busyCapMs` while `ScreenBusy.isBusy()` sees a spinner/loading label, and `AccessibilityDeviceController` resynchronizes tree + screenshot if UI events arrive mid-capture.
 - **Overlays during Live:**
   - `LiveBubbleOverlay` stays always-on over other apps as a single draggable 50 dp circular mic orb (expanding inline briefly for short text replies or on tap for Mute/End controls).
+  - Pulses over other apps are stepped (`SteppedPulse.kt`, ~15 Hz), never `rememberInfiniteTransition`, which holds the panel at 120 Hz. Pausing an overlay's lifecycle stops Compose's frame clock but not a `delay` loop.
   - `OverlayManager` suppresses the bottom `PhoneUse dock` whenever `AppGraph.live.state.value.active` is true, and hides both overlays (`captureDepth > 0`) before every screenshot capture.
 - **Action confirmations:** Currently auto-approved (`AutoApproveConfirmGate` in `AgentRunner`, `autoApproveConfirm = true` in `LiveDirectExecutor`, `confirmSend = false`, `inlineRisk = false`) for frictionless testing.
 

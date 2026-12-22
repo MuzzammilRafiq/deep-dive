@@ -14,11 +14,6 @@ import android.view.Gravity
 import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
@@ -43,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,7 +78,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -149,7 +144,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         }?.id
         owner.resume()
         val bubble = ComposeView(service).apply {
-            // Keep composition alive across bringToFront() detach/re-attach without tearing down Compose.
+            // Not on detach: bringToFront() takes the window down and puts it up again.
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(owner))
             setViewTreeLifecycleOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
@@ -169,6 +164,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
             wm.addView(bubble, params)
         } catch (e: RuntimeException) {
             owner.pause()
+            letGo(bubble)
             Log.w("PhoneUse", "Could not attach Live bubble", e)
             if (e is WindowManager.BadTokenException && service.isConnectionLive()) {
                 main.postDelayed(retryShow, 1000L)
@@ -190,7 +186,14 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         displays.unregisterDisplayListener(displayListener)
         service.idleWaiter.ownWindowsChanged()
         runCatching { wm.removeViewImmediate(bubble) }
+        letGo(bubble)
         owner.pause()
+    }
+
+    /** [owner] lives as long as the service: a view still bound to it would never be freed, one more after each call. */
+    private fun letGo(bubble: ComposeView) {
+        bubble.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+        bubble.disposeComposition()
     }
 
     internal fun bringToFront() = onMain {
@@ -464,24 +467,24 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         val animate = !captureHidden
         val listening = animate && state.status == LiveStatus.LISTENING && !state.muted
         val busy = animate && (state.status == LiveStatus.CONNECTING || state.status == LiveStatus.SPEAKING || state.activity != null)
-        // Read only while drawing: the bubble must not recompose with every piece of sound.
-        val level = remember { Animatable(0f) }
+        // Read only while drawing: the bubble must not recompose with every piece of sound. One step per piece (25 a
+        // second), not a spring, which would draw at 120 Hz over the app in front for as long as anything is heard.
+        val level = remember { mutableFloatStateOf(0f) }
         LaunchedEffect(listening) {
             if (listening) {
                 AppGraph.live.micLevel.collectLatest { raw ->
                     val clamped = raw.coerceIn(0f, 1f)
                     val target = if (clamped < 0.02f) 0f else clamped
-                    if (abs(level.value - target) >= 0.01f) level.animateTo(target)
+                    while (level.floatValue != target) {
+                        level.floatValue = nextLevel(level.floatValue, target)
+                        delay(PULSE_STEP_MS)
+                    }
                 }
-            } else if (level.value != 0f) {
-                level.snapTo(0f)
+            } else {
+                level.floatValue = 0f
             }
         }
-        val pulse = if (busy) {
-            rememberInfiniteTransition(label = "Orb pulse").animateFloat(
-                0f, 1f, infiniteRepeatable(tween(750), RepeatMode.Reverse), label = "Pulse",
-            )
-        } else null
+        val pulse = rememberSteppedPulse(busy, PULSE_HALF_STEPS, rest = 0f)
 
         Box(
             Modifier
@@ -501,7 +504,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
             contentAlignment = Alignment.Center,
         ) {
             Canvas(Modifier.size(ORB_DP.dp)) {
-                val amount = pulse?.value ?: level.value
+                val amount = if (busy) pulse.floatValue else level.floatValue
                 drawCircle(color.copy(alpha = 0.14f + 0.16f * amount), radius = (18f + 6f * amount).dp.toPx())
                 drawCircle(color.copy(alpha = 0.22f + 0.14f * amount), radius = 15.dp.toPx())
             }
@@ -536,6 +539,7 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
         const val ORB_DP = 50
         const val ORB_WINDOW_DP = ORB_DP + 12
         const val PEEK_MS = 3_500L
+        const val PULSE_HALF_STEPS = 11
         const val CONTROLS_IDLE_MS = 5_000L
 
         /**

@@ -8,12 +8,12 @@ import android.graphics.Rect
 import android.graphics.RenderNode
 import android.media.ImageReader
 import android.os.Build
+import android.os.SystemClock
 import com.phoneuse.log.Log
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Downscales hardware-backed screenshot [Bitmap]s directly on the GPU into smaller mutable software ARGB_8888
@@ -21,19 +21,17 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * All [HardwareRenderer] / [RenderNode] / [ImageReader] operations are pinned to a single dedicated daemon thread
  * (per Android's RenderNode threading contract), clear their content root and display list right after readback so
- * source hardware buffers are released immediately, fall back cleanly on contention or timeout, and trip a circuit
- * breaker after repeated failures.
+ * source hardware buffers are released immediately, fall back cleanly on contention or timeout, and pause after
+ * repeated failures ([GpuBreaker]).
  */
 internal object GpuScaler {
     private const val TAG = "GpuScaler"
     private const val MAX_SLOTS = 4
     private const val MAX_POOLED_BITMAPS = 2
-    private const val MAX_CONSECUTIVE_FAILURES = 3
     private const val GPU_TIMEOUT_MS = 500L
 
     private val busy = AtomicBoolean(false)
-    @Volatile private var disabled = false
-    private val consecutiveFailures = AtomicInteger(0)
+    private val breaker = GpuBreaker(SystemClock::uptimeMillis)
     @Volatile private var loggedFailure = false
     private val poolLock = Any()
     private val bitmapPool = ArrayList<Bitmap>(MAX_POOLED_BITMAPS)
@@ -79,7 +77,7 @@ internal object GpuScaler {
      * HardwareBuffer is recycled only after both caller and worker are done).
      */
     fun scaleToSoftware(hw: Bitmap, dstW: Int, dstH: Int, onWorkerDone: () -> Unit): ScaleResult {
-        if (disabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || dstW <= 0 || dstH <= 0) {
+        if (breaker.open || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || dstW <= 0 || dstH <= 0) {
             onWorkerDone()
             return ScaleResult.Fallback
         }
@@ -107,7 +105,7 @@ internal object GpuScaler {
             try {
                 val bmp = future.get(GPU_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 if (bmp != null) {
-                    consecutiveFailures.set(0)
+                    breaker.success()
                     ScaleResult.Ok(bmp)
                 } else {
                     ScaleResult.Fallback
@@ -124,7 +122,7 @@ internal object GpuScaler {
                 // TimeoutException or CancellationException: worker may still reference [hw]; caller must not touch it.
                 abandoned.set(true)
                 recordFailure("GPU downscale timed out", t)
-                disableAndRelease()
+                if (breaker.trip()) release()
                 ScaleResult.TimedOut
             }
         } catch (t: Throwable) {
@@ -164,7 +162,7 @@ internal object GpuScaler {
             for (b in bitmapPool) {
                 if (b === bitmap) return
             }
-            if (!disabled && bitmap.isMutable && bitmap.config == Bitmap.Config.ARGB_8888) {
+            if (!breaker.open && bitmap.isMutable && bitmap.config == Bitmap.Config.ARGB_8888) {
                 if (bitmapPool.size >= MAX_POOLED_BITMAPS) {
                     toRecycle = bitmapPool.removeAt(0)
                 }
@@ -197,11 +195,6 @@ internal object GpuScaler {
             }
         } catch (_: Throwable) {
         }
-    }
-
-    private fun disableAndRelease() {
-        disabled = true
-        release()
     }
 
     private fun scaleOnRenderThread(hw: Bitmap, dstW: Int, dstH: Int): Bitmap? {
@@ -294,14 +287,13 @@ internal object GpuScaler {
     }
 
     private fun recordFailure(message: String, t: Throwable?) {
-        val count = consecutiveFailures.incrementAndGet()
         if (!loggedFailure) {
             loggedFailure = true
             Log.w(TAG, "$message; falling back to CPU scaling", t)
         }
-        if (count >= MAX_CONSECUTIVE_FAILURES) {
-            disableAndRelease()
-            Log.w(TAG, "Disabling GPU downscale after $count consecutive failures; using CPU scaling")
+        if (breaker.failure()) {
+            release()
+            Log.w(TAG, "Pausing GPU downscale after repeated failures; using CPU scaling meanwhile")
         }
     }
 }

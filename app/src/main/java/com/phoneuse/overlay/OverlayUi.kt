@@ -1,11 +1,6 @@
 package com.phoneuse.overlay
 
 import com.phoneuse.i18n.tr
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,9 +32,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -53,6 +46,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -80,6 +74,7 @@ import com.phoneuse.ui.theme.PuIcons
 import com.phoneuse.ui.theme.SendCircle
 import com.phoneuse.ui.theme.pu
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 
 /** The agent-activity blue stays the same in light and dark (OverlayRunning board). */
 private val GlowEdge = Color(0xFFE4572E)
@@ -90,40 +85,24 @@ private const val GLOW_STEPS = 10
 private const val CORNER_DP = 36f
 private const val EDGE_DP = 3f
 private const val GLOW_DP = 26f
-private const val BORDER_PULSE_STEP_MS = 66L
 private const val BORDER_PULSE_HALF_STEPS = 27
+private const val DOT_PULSE_HALF_STEPS = 12
 
 private class GlowRing(val color: Color, val topLeft: Offset, val size: Size, val corner: CornerRadius, val stroke: Stroke)
 
+/** [paused] while the window is kept but invisible, between two tasks of a call. */
 @Composable
-fun BorderGlow(phase: AgentPhase) {
-    val pulsing = phase == AgentPhase.THINKING
-    // Step-throttled (~15 Hz) pulse read strictly in graphicsLayer (zero recomposition) so LTPO panels
-    // are not locked to 120 Hz compositing a full-screen translucent overlay layer during THINKING.
-    val pulseAlpha = remember { mutableFloatStateOf(0.75f) }
-    LaunchedEffect(pulsing) {
-        if (!pulsing) {
-            pulseAlpha.floatValue = 0.75f
-            return@LaunchedEffect
-        }
-        var step = 0
-        val cycle = BORDER_PULSE_HALF_STEPS * 2
-        while (true) {
-            val pos = step % cycle
-            val t = if (pos <= BORDER_PULSE_HALF_STEPS) {
-                pos.toFloat() / BORDER_PULSE_HALF_STEPS
-            } else {
-                (cycle - pos).toFloat() / BORDER_PULSE_HALF_STEPS
-            }
-            pulseAlpha.floatValue = 0.5f + 0.5f * t
-            step++
-            delay(BORDER_PULSE_STEP_MS)
-        }
-    }
+internal fun BorderGlow(phase: AgentPhase, paused: StateFlow<Boolean>) {
+    // Read strictly in graphicsLayer (zero recomposition).
+    val pulse = rememberSteppedPulse(phase == AgentPhase.THINKING, BORDER_PULSE_HALF_STEPS, rest = 0.5f, paused = paused)
     Box(
         Modifier
             .fillMaxSize()
-            .graphicsLayer { alpha = pulseAlpha.floatValue }
+            .graphicsLayer {
+                alpha = 0.5f + 0.5f * pulse.floatValue
+                // Fades each ring by itself instead of drawing the whole screen into a buffer first, every step.
+                compositingStrategy = CompositingStrategy.ModulateAlpha
+            }
             .drawWithCache {
                 val edge = EDGE_DP.dp.toPx()
                 val glow = GLOW_DP.dp.toPx()
@@ -409,17 +388,13 @@ private fun StopChip(onStop: () -> Unit) {
 /** A 9dp dot in the text colour with a soft halo that breathes in the graphics layer (zero recomposition). */
 @Composable
 private fun StatusDot(live: Boolean) {
-    val halo: State<Float>? = if (live) {
-        val t = rememberInfiniteTransition(label = "dot")
-        t.animateFloat(0.10f, 0.26f, infiniteRepeatable(tween(800), RepeatMode.Reverse), label = "halo")
-    } else {
-        null
-    }
+    // At rest 0.375, an alpha of 0.16.
+    val halo = rememberSteppedPulse(live, DOT_PULSE_HALF_STEPS, rest = 0.375f)
     Box(Modifier.size(19.dp), contentAlignment = Alignment.Center) {
         Box(
             Modifier
                 .size(19.dp)
-                .graphicsLayer { alpha = halo?.value ?: 0.16f }
+                .graphicsLayer { alpha = 0.10f + 0.16f * halo.floatValue }
                 .clip(CircleShape)
                 .background(Halo),
         )
