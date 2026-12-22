@@ -1,0 +1,80 @@
+package com.deep.dive.ui.theme
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.addPathNodes
+import androidx.compose.ui.unit.dp
+
+/** Line icons copied from the design boards' SVGs (24×24 viewBox, round caps). Tint them with `Icon(tint = …)`. */
+object PuIcons {
+    private fun circle(cx: Float, cy: Float, r: Float) =
+        "M${cx - r} ${cy}a$r $r 0 1 0 ${2 * r} 0a$r $r 0 1 0 ${-2 * r} 0Z"
+
+    private fun rect(x: Float, y: Float, w: Float, h: Float, rx: Float) =
+        "M${x + rx} ${y}h${w - 2 * rx}a$rx $rx 0 0 1 $rx ${rx}v${h - 2 * rx}a$rx $rx 0 0 1 ${-rx} ${rx}" +
+            "h${-(w - 2 * rx)}a$rx $rx 0 0 1 ${-rx} ${-rx}v${-(h - 2 * rx)}a$rx $rx 0 0 1 $rx ${-rx}Z"
+
+    private fun stroke(name: String, width: Float, vararg paths: String): ImageVector {
+        val b = ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
+        for (d in paths) {
+            b.addPath(
+                pathData = addPathNodes(d),
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = width,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            )
+        }
+        return b.build()
+    }
+
+    val Plus by lazy { stroke("plus", 2f, "M12 5v14M5 12h14") }
+    val ChevronDown by lazy { stroke("down", 2.2f, "m6 9 6 6 6-6") }
+    val ChevronUp by lazy { stroke("up", 2f, "m6 15 6-6 6 6") }
+    val ChevronRight by lazy { stroke("right", 2f, "m9 6 6 6-6 6") }
+    val Back by lazy { stroke("back", 2.2f, "m15 5-7 7 7 7") }
+    val Check by lazy { stroke("check", 2.2f, "m5 12 5 5 9-10") }
+    val Alert by lazy { stroke("alert", 2.2f, "M12 7v6M12 17h.01") }
+    val Mic by lazy { stroke("mic", 2f, rect(9f, 3f, 6f, 11f, 3f), "M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21") }
+    val Send by lazy { stroke("send", 2.4f, "M12 19V5M5.5 11.5 12 5l6.5 6.5") }
+    val Step by lazy { stroke("step", 2f, "M5 12h14M13 6l6 6-6 6") }
+    val Question by lazy {
+        stroke("question", 1.9f, circle(12f, 12f, 9f), "M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6M12 17h.01")
+    }
+    val Lock by lazy { stroke("lock", 1.9f, rect(5f, 11f, 14f, 10f, 2f), "M8 11V7a4 4 0 0 1 8 0v4") }
+    val Plane by lazy { stroke("plane", 1.9f, "M21 3 10 14M21 3l-7 18-4-7-7-4z") }
+    val Trash by lazy {
+        stroke("trash", 1.9f, "M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3")
+    }
+    val Card by lazy { stroke("card", 1.9f, rect(2.5f, 5f, 19f, 14f, 2.5f), "M2.5 10h19M6.5 15h4") }
+    val Shield by lazy { stroke("shield", 1.9f, "M12 3 5 6v5c0 4.5 3 8.5 7 10 4-1.5 7-5.5 7-10V6z") }
+    val Close by lazy { stroke("close", 2.2f, "M6 6l12 12M18 6 6 18") }
+    val Gear by lazy {
+        stroke(
+            "gear", 1.8f, circle(12f, 12f, 3f),
+            "M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21" +
+                "a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 " +
+                ".3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 " +
+                "2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 " +
+                "1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z",
+        )
+    }
+
+    /** Filled lightning bolt (fast mode). */
+    val Bolt by lazy {
+        ImageVector.Builder("bolt", 24.dp, 24.dp, 24f, 24f)
+            .addPath(pathData = addPathNodes("M13 2 4 14h7l-1 8 9-12h-7z"), fill = SolidColor(Color.Black))
+            .build()
+    }
+
+    /** Filled "⋯" (more actions). */
+    val More by lazy {
+        ImageVector.Builder("more", 24.dp, 24.dp, 24f, 24f)
+            .addPath(pathData = addPathNodes(circle(5f, 12f, 1.8f) + circle(12f, 12f, 1.8f) + circle(19f, 12f, 1.8f)), fill = SolidColor(Color.Black))
+            .build()
+    }
+}

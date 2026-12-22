@@ -2,16 +2,16 @@
 
 ## Overview & Stack
 
-**VD** is a standalone, 100% on-device Android agentic phone-control app (forked from `OpenPhoneUse`). The app is Gemini Live plus Settings: there is no text chat. All phone perception and gesture control run on-device via Android's `AccessibilityService`; LLM calls go to the cloud.
+**deep-dive** is a standalone, 100% on-device Android agentic phone-control app (forked from `OpenPhoneUse`). The app is Gemini Live plus Settings: there is no text chat. All phone perception and gesture control run on-device via Android's `AccessibilityService`; LLM calls go to the cloud.
 
-- **Package & Identity:** `applicationId = "com.vd.agent"`, app label `VD`, Kotlin `namespace = "com.phoneuse"`. Co-installable alongside original `OpenPhoneUse` (`com.phoneuse`) with completely isolated Android sandbox storage (`chat.db`, `usage.db`, DataStore, Keystore, `FileProvider` `${applicationId}.attachments`).
+- **Package & Identity:** `applicationId = "com.deep.dive"`, app label `deep-dive`, Kotlin `namespace = "com.deep.dive"`. Co-installable alongside original `OpenPhoneUse` (`com.phoneuse`) with completely isolated Android sandbox storage (`chat.db`, `usage.db`, DataStore, Keystore, `FileProvider` `${applicationId}.attachments`).
 - **Toolchain:** Kotlin `2.5.0`, AGP `9.5.3`, Gradle `9.9.4`, Java 17 target, Jetpack Compose (`compose-bom 2026.09.00`), OkHttp `5.5.1`, Kotlinx Serialization `1.13.0`, DataStore, SQLite.
 - **Primary Target Device:** Samsung Galaxy S24 Ultra (`SM_S928B`, `arm64-v8a`, Android 14+ / API 34+). Debug builds optimize specifically for this device (`minSdk = 34`, `arm64-v8a` only, `en` resources only, uncompressed DEX, Compose source/trace markers off, `-Xbackend-threads=4`, `aboutlibraries` plugin release-only).
 
 ## Commands
 
 ```bash
-# Run full JVM unit test suite (~1,420 tests)
+# Run full JVM unit test suite (~1,440 tests)
 ./gradlew testDebugUnitTest
 
 # Fast incremental debug APK (app/build/outputs/apk/debug/app-debug.apk)
@@ -32,7 +32,7 @@ scripts/pull-logs.sh --all    # all sessions
 
 ## Architecture & Key Packages
 
-All sources live under `app/src/main/java/com/phoneuse/` (tests under `app/src/test/java/com/phoneuse/`).
+All sources live under `app/src/main/java/com/deep/dive/` (tests under `app/src/test/java/com/deep/dive/`).
 
 - **`app/`:** Process singletons (`AppGraph`), settings (`SettingsStore`), model provider wiring (`ModelProviders`, `ModelBackend`), execution orchestration (`AgentRunner`, `OverlaySession`).
   - *Important:* `AgentRunner.runBody` is close to a D8 register limit that can trigger `VerifyError` on device—keep new logic extracted into small helper methods.
@@ -40,7 +40,7 @@ All sources live under `app/src/main/java/com/phoneuse/` (tests under `app/src/t
   - `LiveContracts.kt`: Shared interfaces (`LiveSessionController`, `LiveTransport`, `LiveAudioIO`, `LiveForegroundHost`, `LiveUiState`, `LiveTaskMode`).
   - `GeminiLiveClient.kt`: `v1beta BidiGenerateContent` WebSocket client with `contextWindowCompression` (`slidingWindow`), `sessionResumption`, `inputAudioTranscription`, `outputAudioTranscription`, thought filtering, and `NON_BLOCKING` tool support.
   - `LiveAudioEngine.kt`: 16 kHz mono PCM capture (`AudioRecord`) and optional 24 kHz playback (`AudioTrack`). Defaults to `playAudio = false` (silent text-only replies on screen, `VOICE_RECOGNITION` source, no `MODE_IN_COMMUNICATION` hijack, no echo gating).
-  - `LiveCallService.kt`: `FOREGROUND_SERVICE_TYPE_MICROPHONE` + wake/Wi-Fi locks so the mic and WebSocket stay alive while VD operates other apps.
+  - `LiveCallService.kt`: `FOREGROUND_SERVICE_TYPE_MICROPHONE` + wake/Wi-Fi locks so the mic and WebSocket stay alive while deep-dive operates other apps.
   - `LiveRecovery.kt`: What survives a broken connection (retry waits, the open request and its steps) and the per-minute token count in the log.
   - `GeminiLiveController.kt`, `LiveDirectExecutor.kt`, `LiveDelegateBridge.kt`, `LiveToolSchemas.kt`: Coordinates **Direct** and **Delegate** execution modes.
 - **`agent/`:** Core loop (`AgentLoop`), tool execution (`ToolExecutor`, `ToolRegistry`, `ScreenToolSpecs`), loop/revisit tracking (`ScreenJournal`), speculative reload watch (`ScreenWatch`), and safety (`RiskJudge`, `ConfirmPolicyGate`, `UserGate`).
@@ -48,7 +48,7 @@ All sources live under `app/src/main/java/com/phoneuse/` (tests under `app/src/t
 - **`overlay/`:** Accessibility overlays (`OverlayManager` for touch blocking, edge glow, touch marks, and the steering dock; `LiveBubbleOverlay` for the always-on single circular floating Live bubble).
 - **`chat/` & `memory/`:** Stored conversations (`chat.db`; Delegate runs and their history) and user memories. There is no chat screen.
 - **`model/` & `auth/`:** Cloud clients (`OpenAiResponsesClient`, `ChatCompletionsClient`, `LoggedModelClient`) and ChatGPT OAuth PKCE (`PlanAuth`, `LoopbackServer`).
-- **`log/`:** Verbose diagnostic logger (`Log`, `AppLog`, `LogStore`, `LogPage`, `LogSetup`, `LogRedact`, `HttpLog`, `TapLog`, `LogActivity`). Writes `log.txt`, `log.html`, and `shots/` under `/sdcard/Android/data/com.vd.agent/files/logs/`.
+- **`log/`:** Verbose diagnostic logger (`Log`, `AppLog`, `LogStore`, `LogPage`, `LogSetup`, `LogRedact`, `HttpLog`, `TapLog`, `LogActivity`). Writes `log.txt`, `log.html`, and `shots/` under `/sdcard/Android/data/com.deep.dive/files/logs/`.
 - **`ui/`:** Jetpack Compose UI (`MainActivity`, `ui/theme/`, `ui/live/LiveVoiceScreen.kt` as the home screen, `ui/settings/`, `ui/memory/`, `ui/usage/`).
 
 ## LLM Providers & Gemini Live Rules
@@ -68,7 +68,7 @@ All sources live under `app/src/main/java/com/phoneuse/` (tests under `app/src/t
   - Respect the Free Tier **65K TPM** ceiling on `gemini-3.8-live` / `gemini-4-live`: keep `contextWindowCompression` enabled, tool schemas concise, screen trees capped (trimmed to `TIGHT_TREE_CHARS` with speculative refreshes skipped when rolling 1-minute usage reaches `TOKENS_TRIM` = 45K), and screenshots event-driven (not continuous video).
 - **Live execution modes (`LiveTaskMode`):**
   - `DIRECT`: Gemini Live calls compact screen tools directly (`LiveDirectExecutor`), using quick settles (`settleQuick`, no `ScreenWatch`), command revalidation, and bounded late-screen refreshes.
-  - `DELEGATE`: Gemini Live talks and delegates tasks to `AgentRunner` (`run_phone_task`, `steer_phone_task`, `check_phone_task`, `answer_task_approval`, `stop_phone_task`). Every run comes from Live: it stays in the target app, observes the current screen first when over another app, skips result notifications while the call is active, and passes recent Live transcript context.
+  - `DELEGATE`: Gemini Live talks and delegates tasks to `AgentRunner` (`run_phone_task`, `steer_phone_task`, `check_phone_task`, `answer_task_approval`, `stop_phone_task`). `LiveDelegateBridge` keeps the tasks in line (`run_phone_task` during a run queues, `steer_phone_task` changes the running one) and hands them to `AgentRunner` (`LeftTask`) when the call is lost. Every run comes from Live: it stays in the target app, observes the current screen first when over another app, skips result notifications while the call is active, and passes recent Live transcript context.
 
 ## Removed on purpose
 
@@ -85,16 +85,16 @@ Routines and reminders, home-screen widgets, nudges, notification analysis, Toda
   - `LiveBubbleOverlay` stays always-on over other apps as a single draggable 44 dp mic orb, always dark. It opens Stop/End controls on tap (the mic then mutes), becomes a text panel for each assistant reply (`replyShownMs`), and turns into `AskCard` while `pendingApproval` is set: the dock is hidden during a call, so nothing else there can take an answer.
   - Pulses over other apps are stepped (`SteppedPulse.kt`, ~15 Hz), never `rememberInfiniteTransition`, which holds the panel at 120 Hz. Pausing an overlay's lifecycle stops Compose's frame clock but not a `delay` loop.
   - `OverlayManager` suppresses the bottom `PhoneUse dock` whenever `AppGraph.live.state.value.active` is true, and hides both overlays (`captureDepth > 0`) before every screenshot capture.
-- **Action confirmations:** Currently auto-approved (`AutoApproveConfirmGate` in `AgentRunner`, `autoApproveConfirm = true` in `LiveDirectExecutor`, `confirmSend = false`, `inlineRisk = false`) for frictionless testing.
+- **Action confirmations:** `RiskyActionsGate` decides for both modes: MONEY and final DELETE always ask, SEND asks while `SettingsStore.confirmSend` is on, SECURITY and CHANGE go ahead. `ToolExecutor` finds them by keywords (`inlineRisk = false`), and `trustUserAuthorized = false`, as the voice model wrote the task. `approvalQuestion` words the card.
 
 ## Logging & Debugging Conventions
 
-- Prefer `com.phoneuse.log.Log` over `android.util.Log` in app code so entries land in both logcat and the on-device HTML/text verbose log (`AppLog`).
+- Prefer `com.deep.dive.log.Log` over `android.util.Log` in app code so entries land in both logcat and the on-device HTML/text verbose log (`AppLog`).
 - Never bypass `LogRedact` or log raw auth headers, OAuth tokens, or API keys.
 
 ## Guardrails
 
 - **Secrets:** Never print, stage, or commit API keys, tokens, `key.txt`, `local.properties`, or keystore files.
-- **Own-package checks:** Always use `com.phoneuse.BuildConfig.APPLICATION_ID` (never hardcoded `"com.phoneuse"`) when ignoring or matching VD's own package name.
-- **Unit test locale & pins:** `app/build.gradle.kts` pins JVM unit tests to `ko-KR`, and many existing tests assert Korean strings—keep `tr(en, ko)` intact unless migrating tests deliberately. Update `app/src/test/java/com/phoneuse/agent/ToolSpecsPinTest.kt` whenever tool schemas change.
+- **Own-package checks:** Always use `com.deep.dive.BuildConfig.APPLICATION_ID` (never hardcoded `"com.deep.dive"`) when ignoring or matching deep-dive's own package name.
+- **Unit test locale & pins:** `app/build.gradle.kts` pins JVM unit tests to `ko-KR`, and many existing tests assert Korean strings—keep `tr(en, ko)` intact unless migrating tests deliberately. Update `app/src/test/java/com/deep/dive/agent/ToolSpecsPinTest.kt` whenever tool schemas change.
 - **Verification:** Run `./gradlew testDebugUnitTest assembleDebug` after code changes and verify zero test failures before finishing.

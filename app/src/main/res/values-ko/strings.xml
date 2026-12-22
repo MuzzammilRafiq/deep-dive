@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="accessibility_service_description">VD가 화면을 읽고 대신 조작합니다.</string>
+    <string name="accessibility_service_description">deep-dive가 화면을 읽고 대신 조작합니다.</string>
 </resources>

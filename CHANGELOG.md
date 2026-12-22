@@ -1,12 +1,16 @@
 # Changelog
 
-Notable changes to VD, and to OpenPhoneUse before the fork, are listed here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The Android package id is `com.vd.agent`.
+Notable changes to deep-dive, and to OpenPhoneUse before the fork, are listed here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The Android package id is `com.deep.dive`.
 
 ## [Unreleased]
 
+- The new DD icon and deep-dive name ship under `com.deep.dive`. Android installs it alongside earlier builds. Sign in again and grant permissions to the new app.
+
+- deep-dive asks before it pays, deletes something for good, or sends a message, mail or post, in both modes. The question shows the message that goes out, and you answer with a tap or a plain yes or no. Before, all of these went ahead by themselves. What can be undone (moving to the trash, taking something out of a cart) does not ask. **Ask before sending** in Settings turns it off for messages only.
+- Delegate mode takes one task after another: ask for the next while one runs and it waits in line. The call screen lists what is next, with a cross to take it out, and the bubble shows how many. Each result comes as a notification when the call is not on screen. **Stop all** ends everything, and so does hanging up; when the connection is lost for good, the tasks in line still get done. Before, a second task was mixed into the first.
 - A simpler look. Before a call there is one thing to tap; during one, the conversation gets the whole screen, and steps are quiet lines under what you asked, folded when there are many. Direct or Delegate is one small label, with what each does behind it.
-- **Stop** ends what VD is doing on the phone without ending the call, on the call screen and in the bubble. Gemini is told, takes no further step for that request, and does not pick it up again after a reconnect.
-- When VD needs an answer while another app is open, the bubble turns into the question, with its answers as buttons. Before, nothing showed there during a call. A question's options are buttons on the call screen too.
+- **Stop** ends what deep-dive is doing on the phone without ending the call, on the call screen and in the bubble. Gemini is told, takes no further step for that request, and does not pick it up again after a reconnect.
+- When deep-dive needs an answer while another app is open, the bubble turns into the question, with its answers as buttons. Before, nothing showed there during a call. A question's options are buttons on the call screen too.
 - The bubble is one plain dark shape with a single microphone: tap it for the buttons, tap again to mute.
 - Over other apps, a reply is readable: the whole text (up to eight lines) in larger type, for as long as it takes to read. Before, two short lines for 3.5 seconds. The steps in between no longer pop up there.
 - The home screen says so when phone control (the accessibility service) is off, and opens the setting.
@@ -22,7 +26,7 @@ Notable changes to VD, and to OpenPhoneUse before the fork, are listed here, new
 - Less battery during a call: the frame around the screen stops drawing between two tasks, and it, the bubble and the panel's dot no longer keep the display at 120 Hz while a task runs or you talk.
 - One slow moment of the GPU no longer leaves every later screenshot on the slow path until the app restarts; it is tried again after 30 seconds. Its buffers, and the bubble's old views, are freed when a call ends.
 - On slow networks, queued microphone audio is capped at 192 KB (~4 s instead of ~11.5 s) so screenshots and tool results are not stuck behind stale audio.
-- VD is now Gemini Live plus Settings. Removed: the chat screen and result cards, routines and reminders, home-screen widgets, nudges, notification analysis, Today and the daily summary, Google and MCP connectors, the side-button assistant, dictation, foldable layouts, and Arabic. What those features stored on the phone, including connector sign-ins, is deleted on upgrade; conversations and memories stay.
+- deep-dive is now Gemini Live plus Settings. Removed: the chat screen and result cards, routines and reminders, home-screen widgets, nudges, notification analysis, Today and the daily summary, Google and MCP connectors, the side-button assistant, dictation, foldable layouts, and Arabic. What those features stored on the phone, including connector sign-ins, is deleted on upgrade; conversations and memories stay.
 - Adding a calendar event and making an album now ask through the same approval as alarms, instead of a button on a chat card.
 - **Phone permissions** in Settings also lists Location, Calendar and Photos.
 

@@ -1,7 +1,7 @@
-# VD architecture
+# deep-dive architecture
 
 This note explains how a request becomes taps on the phone. Paths below are relative to
-`app/src/main/java/com/phoneuse/`.
+`app/src/main/java/com/deep/dive/`.
 
 The app has two screens that matter: the Live call (`ui/live/LiveVoiceScreen`) and Settings. `live/` runs the call. In
 **Direct** mode Gemini calls the screen tools itself (`LiveDirectExecutor`); in **Delegate** mode it hands tasks to

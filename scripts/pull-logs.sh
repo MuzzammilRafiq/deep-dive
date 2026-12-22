@@ -6,7 +6,7 @@ set -euo pipefail
 all=false
 if [[ "${1:-}" == "--all" ]]; then all=true; shift; fi
 serial="${1:-${ANDROID_SERIAL:-}}"
-package="${VD_PACKAGE:-com.vd.agent}"
+package="${VD_PACKAGE:-com.deep.dive}"
 remote="/sdcard/Android/data/$package/files/logs"
 local_dir="$(cd "$(dirname "$0")/.." && pwd)/logs"
 

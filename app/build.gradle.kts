@@ -9,11 +9,15 @@ plugins {
 }
 
 android {
-    namespace = "com.phoneuse"
+    namespace = "com.deep.dive"
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.vd.agent"
+        applicationId = "com.deep.dive"
+        // One display name for Android and the context-free assistant prompts.
+        val appName = "deep-dive"
+        resValue("string", "app_name", appName)
+        buildConfigField("String", "APP_NAME", "\"$appName\"")
         minSdk = 30
         targetSdk = 36
         versionCode = 15
@@ -73,6 +77,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        resValues = true
     }
 }
 
