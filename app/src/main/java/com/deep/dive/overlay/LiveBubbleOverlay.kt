@@ -158,7 +158,8 @@ class LiveBubbleOverlay(private val service: PhoneUseAccessibilityService) {
                 val sliceFlow = remember {
                     AppGraph.live.state.map { it.toBubbleSlice() }.distinctUntilChanged()
                 }
-                val slice by sliceFlow.collectAsState(initial = AppGraph.live.state.value.toBubbleSlice())
+                val firstSlice = remember { AppGraph.live.state.value.toBubbleSlice() }
+                val slice by sliceFlow.collectAsState(initial = firstSlice)
                 PhoneUseTheme(dark = true) { TapLogged("call bubble") { SingleBubble(slice) } }
             }
         }
