@@ -968,9 +968,17 @@ class AccessibilityDeviceController(
 
     /**
      * Dispatches a single continuous finger gesture: optional stationary hold at (x1, y1), smooth drag to (x2, y2),
-     * and a brief settle pause at (x2, y2) so release velocity is zero (no accidental fling on sliders/seekbars).
+     * and a brief settle pause at (x2, y2) so release velocity is zero (no accidental fling on sliders/scrolls).
      */
-    private suspend fun dispatchDrag(x1: Int, y1: Int, x2: Int, y2: Int, holdMs: Long, moveMs: Long): Boolean {
+    private suspend fun dispatchDrag(
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        holdMs: Long,
+        moveMs: Long,
+        settleMs: Long = DRAG_SETTLE_MS,
+    ): Boolean {
         val s = service()
         if (x1 == x2 && y1 == y2) {
             val total = (holdMs + moveMs).coerceIn(MIN_GESTURE_MS, MAX_GESTURE_MS)
@@ -979,7 +987,7 @@ class AccessibilityDeviceController(
         val segments = buildList {
             if (holdMs > 0L) add(DragSegment(pointPath(x1, y1), holdMs, x1, y1))
             add(DragSegment(linePath(x1, y1, x2, y2), moveMs, x2, y2))
-            add(DragSegment(pointPath(x2, y2), DRAG_SETTLE_MS, x2, y2))
+            if (settleMs > 0L) add(DragSegment(pointPath(x2, y2), settleMs, x2, y2))
         }
         val limit = segments.sumOf { it.durationMs } + GESTURE_SLACK_MS
         return withTimeoutOrNull(limit) { dispatchStrokeChain(s, segments) }
@@ -1366,41 +1374,63 @@ class AccessibilityDeviceController(
 
     override suspend fun scroll(node: UiNode?, direction: String): Boolean =
         logged({ "scroll $direction in ${node?.let(::describe) ?: "the middle of the screen"}" }) {
+            // Capture the latest screen snapshot before mutatingAction invalidates latestRead,
+            // so whole-screen vertical scrolls can target the primary scrollable list and avoid toolbars/keyboards/players.
+            val contextSnap = if (node == null && (direction == "up" || direction == "down")) {
+                latestRead?.snap ?: synchronized(shown) { shown.firstOrNull()?.snap }
+            } else {
+                null
+            }
             mutatingAction {
                 overlay?.releaseInputFocus()
-                scrollIn(node, direction)
+                scrollIn(node, direction, allowSwipe = true, contextSnap = contextSnap)
             }
         }
 
     override suspend fun scrollOnly(node: UiNode, direction: String): Boolean =
         logged({ "accessibility scroll $direction in ${describe(node)}" }) {
-            mutatingAction { scrollIn(node, direction, allowSwipe = false) }
+            mutatingAction { scrollIn(node, direction, allowSwipe = false, contextSnap = null) }
         }
 
-    private suspend fun scrollIn(node: UiNode?, direction: String, allowSwipe: Boolean = true): Boolean {
+    private fun performAccessibilityScroll(live: AccessibilityNodeInfo, direction: String): Boolean {
+        val actions = live.actionList
+        val directional = when (direction) {
+            "up" -> AccessibilityAction.ACTION_SCROLL_UP
+            "down" -> AccessibilityAction.ACTION_SCROLL_DOWN
+            "left" -> AccessibilityAction.ACTION_SCROLL_LEFT
+            else -> AccessibilityAction.ACTION_SCROLL_RIGHT
+        }
+        if (actions.contains(directional)) return live.performAction(directional.id)
+        val hasVertical = actions.contains(AccessibilityAction.ACTION_SCROLL_UP) ||
+            actions.contains(AccessibilityAction.ACTION_SCROLL_DOWN)
+        val hasHorizontal = actions.contains(AccessibilityAction.ACTION_SCROLL_LEFT) ||
+            actions.contains(AccessibilityAction.ACTION_SCROLL_RIGHT)
+        if (!ScrollPlan.allowGenericAccessibilityScroll(hasVertical, hasHorizontal)) return false
+        val generic = if (direction == "down" || direction == "right") {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        } else {
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        }
+        return live.performAction(generic)
+    }
+
+    private suspend fun scrollIn(
+        node: UiNode?,
+        direction: String,
+        allowSwipe: Boolean = true,
+        contextSnap: ScreenSnapshot? = null,
+    ): Boolean {
         val s = service()
         if (direction !in DIRECTIONS) return false
+        val vertical = direction == "up" || direction == "down"
+        if (vertical && allowSwipe) {
+            return scrollVertical(s, node, direction, contextSnap)
+        }
         if (node != null) {
             val live = AccessibilityTreeReader(s).resolve(node)
             if (live != null) {
                 if (!allowSwipe && (!live.isScrollable || !live.isVisibleToUser || live.rangeInfo != null)) return false
-                val directional = when (direction) {
-                    "up" -> AccessibilityAction.ACTION_SCROLL_UP
-                    "down" -> AccessibilityAction.ACTION_SCROLL_DOWN
-                    "left" -> AccessibilityAction.ACTION_SCROLL_LEFT
-                    else -> AccessibilityAction.ACTION_SCROLL_RIGHT
-                }
-                val done = if (live.actionList.contains(directional)) {
-                    live.performAction(directional.id)
-                } else {
-                    val generic = if (direction == "down" || direction == "right") {
-                        AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                    } else {
-                        AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-                    }
-                    live.performAction(generic)
-                }
-                if (done) return true
+                if (performAccessibilityScroll(live, direction)) return true
             }
             if (!allowSwipe) return false
             AppLog.d(TAG) { (if (live == null) "the list was not found" else "the list refused to scroll") + "; swiping over it instead" }
@@ -1417,6 +1447,72 @@ class AccessibilityDeviceController(
         val m = displayBounds(s)
         return swipeInside(0, 0, m.width(), m.height(), direction, targeted = false)
     }
+
+    /**
+     * Controlled zero-fling vertical scroll: drags a predictable ~72% of the visible scrollable viewport and
+     * holds briefly at the end so VelocityTracker sees zero release velocity and the screen settles immediately.
+     */
+    private suspend fun scrollVertical(
+        s: PhoneUseAccessibilityService,
+        node: UiNode?,
+        direction: String,
+        contextSnap: ScreenSnapshot?,
+    ): Boolean {
+        val d = displayBounds(s)
+        val e = edges(s)
+        if (node != null) {
+            val visible = (node.uncovered ?: node.bounds).clippedTo(d.width(), d.height())
+            if (!node.hasRange && !TreeCompressor.isSeekControl(node) && !visible.isEmpty) {
+                ScrollPlan.verticalDrag(visible, direction, e, fromFullDisplay = false)?.let { plan ->
+                    return verticalScrollDrag(plan)
+                }
+            }
+            val live = AccessibilityTreeReader(s).resolve(node)
+            if (live != null && performAccessibilityScroll(live, direction)) return true
+            if (visible.isEmpty) return refused { "the list is off the screen" }
+            AppLog.d(TAG) { "small vertical list refused accessibility scroll; dragging inside $visible" }
+            val cx = visible.centerX.coerceIn(e.side, maxOf(e.side, e.width - 1 - e.side))
+            val cy = visible.centerY
+            val dy = ((visible.bottom - visible.top) * 0.3f).toInt()
+            if (dy < MIN_SCROLL_SPAN_PX) return refused { "the container is too short to scroll $direction" }
+            val raw = if (direction == "down") {
+                EdgeGuard.Stroke(cx, cy + dy, cx, cy - dy)
+            } else {
+                EdgeGuard.Stroke(cx, cy - dy, cx, cy + dy)
+            }
+            val safe = EdgeGuard.keepOff(raw, e.width, e.height, e.side, e.top, e.bottom)
+            val signedDelta = safe.y2 - safe.y1
+            val rightDirection = if (direction == "down") signedDelta <= -MIN_SCROLL_SPAN_PX else signedDelta >= MIN_SCROLL_SPAN_PX
+            if (!rightDirection) {
+                return refused { "the container is too short to scroll $direction" }
+            }
+            return verticalScrollDrag(ScrollPlan.VerticalDrag(safe.x1, safe.y1, safe.x2, safe.y2))
+        }
+        val detected = contextSnap
+            ?.takeIf { it.displayWidth == d.width() && it.displayHeight == d.height() }
+            ?.let { ScrollPlan.findVerticalScrollBounds(it, direction) }
+        val plan = detected?.let { ScrollPlan.verticalDrag(it, direction, e, fromFullDisplay = false) }
+            ?: ScrollPlan.verticalDrag(Bounds(0, 0, d.width(), d.height()), direction, e, fromFullDisplay = true)
+            ?: return refused { "the screen is too short to scroll $direction" }
+        if (detected != null) AppLog.v(TAG) { "vertical scroll $direction targeting detected list $detected" }
+        return verticalScrollDrag(plan)
+    }
+
+    private suspend fun verticalScrollDrag(plan: ScrollPlan.VerticalDrag): Boolean =
+        logged(
+            { "vertical scroll drag (${plan.x1}, ${plan.y1}) → (${plan.x2}, ${plan.y2}) in $SCROLL_MOVE_MS+${SCROLL_SETTLE_HOLD_MS} ms" },
+            { mark(plan.x1, plan.y1, plan.x2, plan.y2) },
+        ) {
+            overlay?.showTouch(plan.x1, plan.y1, plan.x2, plan.y2)
+            passThrough(plan.x1, plan.y1) {
+                dispatchDrag(
+                    plan.x1, plan.y1, plan.x2, plan.y2,
+                    holdMs = 0L,
+                    moveMs = SCROLL_MOVE_MS,
+                    settleMs = SCROLL_SETTLE_HOLD_MS,
+                )
+            }
+        }
 
     /** "down" reveals content further down, so the finger moves up. Uses the middle 60% of the box. */
     private suspend fun swipeInside(l: Int, t: Int, r: Int, b: Int, direction: String, targeted: Boolean): Boolean {
@@ -1693,6 +1789,10 @@ class AccessibilityDeviceController(
         const val CLICK_PARENT_DEPTH = 3
         const val TAP_MS = 20L
         const val SCROLL_SWIPE_MS = 220L
+        /** Smooth drag duration for vertical scrolling (180 ms gives ~22 touch frames at 120 Hz, ~11 at 60 Hz). */
+        const val SCROLL_MOVE_MS = 180L
+        /** Stationary hold at drag end (> Android's 100 ms VelocityTracker horizon) to guarantee zero fling velocity. */
+        const val SCROLL_SETTLE_HOLD_MS = 120L
         const val MIN_SCROLL_SPAN_PX = 8
         const val FOCUS_POLL_MS = 25L
         const val FOCUS_WAIT_MS = 200L

@@ -814,11 +814,11 @@ internal class LiveDirectExecutor(
         const val WATCH_WINDOW_MS = 3_000L
         const val ACTING_DEFER_MS = 900L
         const val CHANGE_DEBOUNCE_MS = 120L
-        const val SCROLL_MIN_WAIT_MS = 180L
-        const val SCROLL_QUIET_MS = 160L
-        const val SCROLL_SETTLE_CAP_MS = 1_200L
-        const val SCROLL_FALLBACK_WAIT_MS = 400L
-        const val SCROLL_RETRY_MS = 150L
+        const val SCROLL_MIN_WAIT_MS = 50L
+        const val SCROLL_QUIET_MS = 80L
+        const val SCROLL_SETTLE_CAP_MS = 700L
+        const val SCROLL_FALLBACK_WAIT_MS = 200L
+        const val SCROLL_RETRY_MS = 80L
         val SCREEN_INDEPENDENT_TOOLS = setOf("get_screen", "list_apps", "open_app", "press_home", "wait")
         const val NO_SERVICE =
             "$APP_NAME can't control the phone: its accessibility service is off. Tell the user to turn on $APP_NAME in Settings, Accessibility, then try again."
