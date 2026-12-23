@@ -95,6 +95,7 @@ Routines and reminders, home-screen widgets, nudges, notification analysis, Toda
 ## Guardrails
 
 - **Git branch:** Commit only on `main` (do not create or switch to other branches) unless the user explicitly asks otherwise.
+- **GitHub APK uploads:** Before uploading a new or replacement APK to GitHub, increment `versionCode` and bump `versionName` in `app/build.gradle.kts`. Rebuild the APK and verify that its embedded version code and name match the updated values before uploading.
 - **Secrets:** Never print, stage, or commit API keys, tokens, `key.txt`, `local.properties`, or keystore files.
 - **Own-package checks:** Always use `com.deep.dive.BuildConfig.APPLICATION_ID` (never hardcoded `"com.deep.dive"`) when ignoring or matching deep-dive's own package name.
 - **Unit test locale & pins:** `app/build.gradle.kts` pins JVM unit tests to `ko-KR`, and many existing tests assert Korean strings—keep `tr(en, ko)` intact unless migrating tests deliberately. Update `app/src/test/java/com/deep/dive/agent/ToolSpecsPinTest.kt` whenever tool schemas change.
