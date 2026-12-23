@@ -162,4 +162,46 @@ class CoordinateRiskTest {
         assertTrue(gate2.confirms.isEmpty())
         assertTrue(dev2.calls.any { it.startsWith("swipe") })
     }
+
+    @Test fun swipeOnLargeClickablePageWrapperIgnoresUnrelatedNestedBuyButtons() = runTest {
+        val buyPromo = node(listOf(2, 0, 0), Bounds(420, 1500, 1040, 1650), text = "Buy for ₹2,949 with bank card", clickable = true)
+        val addToCart = node(listOf(2, 0, 1), Bounds(420, 1900, 1040, 2020), text = "Add to cart", clickable = true)
+        val wrapper = node(
+            listOf(2, 0), Bounds(0, 300, 1080, 2100), desc = "Colour: Chocolate", clickable = true,
+            children = listOf(buyPromo, addToCart),
+        )
+        val web = node(
+            listOf(2), Bounds(0, 300, 1080, 2100), className = "android.webkit.WebView",
+            children = listOf(wrapper),
+        ).copy(scrollable = true)
+        val s = snap("com.shop", *filler.toTypedArray(), web)
+
+        // Swiping from empty space inside the full-page clickable wrapper must not sweep up distant Buy buttons.
+        val (swipeGate, swipeDev) = run(s, "swipe", """{"x1":450,"y1":750,"x2":450,"y2":200}""")
+        assertTrue(swipeGate.confirms.toString(), swipeGate.confirms.isEmpty())
+        assertTrue(swipeDev.calls.any { it.startsWith("swipe") })
+
+        // Directly touching the Buy button itself still confirms as MONEY.
+        val (tapGate, tapDev) = run(s, "tap", """{"x":650,"y":656}""")
+        assertEquals(RiskCategory.MONEY, tapGate.confirms.single().first)
+        assertTrue(tapDev.calls.none { it.startsWith("tap") })
+    }
+
+    @Test fun tapOnCardTitleIgnoresSeparateNestedBuyButtonInsideCard() = runTest {
+        val title = node(listOf(2, 0), Bounds(40, 420, 680, 520), text = "Wireless Earbuds")
+        val buyBtn = node(listOf(2, 1), Bounds(700, 640, 1040, 740), text = "Buy now", clickable = true)
+        val card = node(
+            listOf(2), Bounds(20, 400, 1060, 780), clickable = true,
+            children = listOf(title, buyBtn),
+        )
+        val s = snap("com.shop", *filler.toTypedArray(), card)
+
+        val (openGate, openDev) = run(s, "tap", """{"x":200,"y":196}""")
+        assertTrue(openGate.confirms.toString(), openGate.confirms.isEmpty())
+        assertTrue(openDev.calls.any { it.startsWith("tap") })
+
+        val (buyGate, buyDev) = run(s, "tap", """{"x":800,"y":288}""")
+        assertEquals(RiskCategory.MONEY, buyGate.confirms.single().first)
+        assertTrue(buyDev.calls.none { it.startsWith("tap") })
+    }
 }

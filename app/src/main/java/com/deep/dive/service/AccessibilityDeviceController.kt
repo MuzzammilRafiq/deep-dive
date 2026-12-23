@@ -3,6 +3,8 @@ package com.deep.dive.service
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -15,9 +17,13 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.text.InputType
 import android.view.Display
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
+import android.view.inputmethod.EditorInfo
+import androidx.annotation.RequiresApi
 import com.deep.dive.agent.ActiveDisplayProbe
 import com.deep.dive.agent.CaptureFailureDetail
 import com.deep.dive.agent.DisplayInfo
@@ -1107,6 +1113,8 @@ class AccessibilityDeviceController(
             (node.hint == null || focused.hintText?.toString() == node.hint)
     }
 
+    private enum class ImeCommitResult { COMMITTED, NOT_READY, REJECTED }
+
     private suspend fun typeInto(node: UiNode, text: String): Boolean {
         val s = service()
         val reader = AccessibilityTreeReader(s)
@@ -1134,7 +1142,9 @@ class AccessibilityDeviceController(
             if (candidate != null) {
                 focused = candidate
                 candidate.getBoundsInScreen(fr)
-                if (focusMatchesField(candidate, fr, node)) break
+                // Only exit early once an editable node matching [node] holds focus; if focus currently sits on a
+                // non-editable wrapper (e.g. a ScrollView in a rich editor), wait in case an inner field takes it.
+                if (candidate.isEditable && focusMatchesField(candidate, fr, node)) break
             }
             val remaining = deadline - SystemClock.uptimeMillis()
             if (remaining <= 0L) break
@@ -1142,16 +1152,171 @@ class AccessibilityDeviceController(
         }
         if (focused == null) return refused { "nothing got the input focus" }
         val ownWindow = focused.packageName?.toString() == AccessibilityTreeReader.OWN_PACKAGE
-        if (focused.isPassword || !focused.isEditable || ownWindow || !focused.isVisibleToUser ||
-            focused.windowId != node.windowId || (node.viewId != null && node.viewId != focused.viewIdResourceName)
-        ) {
+        if (focused.isPassword || ownWindow || !focused.isVisibleToUser || focused.windowId != node.windowId) {
             return refused { "another field has the focus: ${focused.packageName} ${focused.className} id=${focused.viewIdResourceName} window=${focused.windowId} password=${focused.isPassword} editable=${focused.isEditable}" }
         }
         // Only the field that was tapped (or shifted upward by IME): a missed tap leaves focus elsewhere.
         focused.getBoundsInScreen(fr)
-        if (!focusMatchesField(focused, fr, node)) return refused { "the field with the focus is elsewhere, at $fr" }
-        return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (focused.isEditable) {
+            if (node.viewId != null && node.viewId != focused.viewIdResourceName) {
+                return refused { "another field has the focus: ${focused.packageName} ${focused.className} id=${focused.viewIdResourceName} window=${focused.windowId} password=${focused.isPassword} editable=${focused.isEditable}" }
+            }
+            if (!focusMatchesField(focused, fr, node)) return refused { "the field with the focus is elsewhere, at $fr" }
+            if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
+            if (fallbackTypeText(s, target = focused, host = null, text = text)) return true
+            return refused { "the focused field refused setText and fallback input: actions=${actionIds(focused)}" }
+        }
+        // Composite/rich-text editors often keep FOCUS_INPUT on a non-editable host container (e.g. ScrollView or
+        // custom document canvas) while exposing an overlapping editable child node. Re-verify the editable target
+        // is still live in the same window and overlaps the focused host (even after IME resize/pan).
+        val target = reader.resolve(node)
+            ?.takeIf { it.isEditable && !it.isPassword && it.isEnabled && it.isVisibleToUser && it.windowId == node.windowId }
+            ?: return refused { "another field has the focus: ${focused.packageName} ${focused.className} id=${focused.viewIdResourceName} window=${focused.windowId} password=${focused.isPassword} editable=${focused.isEditable}" }
+        val tr = Rect()
+        target.getBoundsInScreen(tr)
+        val fb = Bounds(fr.left, fr.top, fr.right, fr.bottom)
+        val tb = Bounds(tr.left, tr.top, tr.right, tr.bottom)
+        if (!fb.intersects(tb) && !focusMatchesField(focused, fr, node)) {
+            return refused { "the field with the focus is elsewhere, at $fr" }
+        }
+        if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
+        if (fallbackTypeText(s, target = target, host = focused, text = text)) return true
+        return refused { "composite editor refused setText and fallback input: targetActions=${actionIds(target)} hostActions=${actionIds(focused)}" }
     }
+
+    private suspend fun fallbackTypeText(
+        s: PhoneUseAccessibilityService,
+        target: AccessibilityNodeInfo,
+        host: AccessibilityNodeInfo?,
+        text: String,
+    ): Boolean {
+        if (target.isPassword || host?.isPassword == true) return false
+        val expectedPkg = target.packageName?.toString()
+            ?: host?.packageName?.toString()
+            ?: return false
+        if (expectedPkg == AccessibilityTreeReader.OWN_PACKAGE) return false
+        val existingLen = existingEditableLength(target)
+        if (commitViaInputMethod(s, expectedPkg, text, replaceExisting = existingLen > 0)) {
+            AppLog.d(TAG) { "typed via AccessibilityInputConnection" }
+            return true
+        }
+        if (pasteInto(s, target, host, text, existingLen)) {
+            AppLog.d(TAG) { "typed via clipboard paste" }
+            return true
+        }
+        return false
+    }
+
+    private suspend fun commitViaInputMethod(
+        s: PhoneUseAccessibilityService,
+        expectedPackage: String,
+        text: String,
+        replaceExisting: Boolean,
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        val deadline = SystemClock.uptimeMillis() + IME_WAIT_MS
+        while (true) {
+            val outcome = withContext(Dispatchers.Main.immediate) {
+                tryCommitViaInputMethod(s, expectedPackage, text, replaceExisting)
+            }
+            when (outcome) {
+                ImeCommitResult.COMMITTED -> return true
+                ImeCommitResult.REJECTED -> return false
+                ImeCommitResult.NOT_READY -> {
+                    val remaining = deadline - SystemClock.uptimeMillis()
+                    if (remaining <= 0L) return false
+                    delay(minOf(FOCUS_POLL_MS, remaining))
+                }
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun tryCommitViaInputMethod(
+        s: PhoneUseAccessibilityService,
+        expectedPackage: String,
+        text: String,
+        replaceExisting: Boolean,
+    ): ImeCommitResult {
+        val im = s.inputMethod ?: return ImeCommitResult.REJECTED
+        if (!im.currentInputStarted) return ImeCommitResult.NOT_READY
+        val info = im.currentInputEditorInfo ?: return ImeCommitResult.NOT_READY
+        val ic = im.currentInputConnection ?: return ImeCommitResult.NOT_READY
+        if (info.packageName != expectedPackage) return ImeCommitResult.NOT_READY
+        if (isPasswordInputType(info.inputType)) {
+            AppLog.w(TAG) { "refusing AccessibilityInputConnection on password inputType=${info.inputType}" }
+            return ImeCommitResult.REJECTED
+        }
+        val hasExisting = replaceExisting ||
+            runCatching { ic.getSurroundingText(8, 8, 0)?.text?.any { !it.isWhitespace() } == true }.getOrDefault(false)
+        if (hasExisting) {
+            ic.performContextMenuAction(android.R.id.selectAll)
+        }
+        ic.commitText(text, 1, null)
+        return ImeCommitResult.COMMITTED
+    }
+
+    private suspend fun pasteInto(
+        s: PhoneUseAccessibilityService,
+        target: AccessibilityNodeInfo,
+        host: AccessibilityNodeInfo?,
+        text: String,
+        existingLen: Int,
+    ): Boolean {
+        if (text.isEmpty()) return existingLen == 0
+        val cm = runCatching { s.getSystemService(ClipboardManager::class.java) }.getOrNull() ?: return false
+        val previous = runCatching { cm.primaryClip }.getOrNull()
+        val wrote = runCatching {
+            cm.setPrimaryClip(ClipData.newPlainText(CLIP_LABEL, text))
+            true
+        }.getOrDefault(false)
+        if (!wrote) return false
+        if (existingLen > 0) selectAllOnNode(target, existingLen)
+        var pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        if (!pasted) {
+            delay(PASTE_SETTLE_MS)
+            target.refresh()
+            if (target.isEditable && !target.isPassword && target.isEnabled && target.isVisibleToUser) {
+                val refreshedLen = existingEditableLength(target)
+                if (refreshedLen > 0) selectAllOnNode(target, refreshedLen)
+                pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }
+        }
+        if (!pasted && host != null && !host.isPassword && host.isVisibleToUser) {
+            host.refresh()
+            if (!host.isPassword && host.isVisibleToUser) {
+                pasted = host.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }
+        }
+        if (previous != null) {
+            if (pasted) delay(CLIPBOARD_RESTORE_MS)
+            try {
+                cm.setPrimaryClip(previous)
+            } catch (_: Throwable) {
+            }
+        }
+        return pasted
+    }
+
+    private fun existingEditableLength(node: AccessibilityNodeInfo): Int {
+        if (node.isShowingHintText) return 0
+        val text = node.text ?: return 0
+        val hint = node.hintText
+        if (hint != null && text.toString() == hint.toString()) return 0
+        return text.length
+    }
+
+    private fun selectAllOnNode(node: AccessibilityNodeInfo, len: Int) {
+        if (len <= 0) return
+        val sel = Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len)
+        }
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel)
+    }
+
+    private fun actionIds(node: AccessibilityNodeInfo): List<Int> =
+        runCatching { node.actionList.map { it.id } }.getOrDefault(emptyList())
 
     override suspend fun imeEnter(node: UiNode): Boolean = logged({ "press enter in ${describe(node)}" }) {
         mutatingAction {
@@ -1160,7 +1325,7 @@ class AccessibilityDeviceController(
         }
     }
 
-    private fun enter(node: UiNode): Boolean {
+    private suspend fun enter(node: UiNode): Boolean {
         val s = service()
         // The field's text has just changed, so match by class, window, id and position; fall back to FOCUS_INPUT
         // if typing grew the editor (multiline) or the IME shifted its bounds.
@@ -1171,7 +1336,32 @@ class AccessibilityDeviceController(
             }
             ?: return refused { "the field is not on the live screen any more" }
         if (live.isPassword || !live.isEditable || !live.isVisibleToUser) return refused { "the field takes no enter: password=${live.isPassword} editable=${live.isEditable} visible=${live.isVisibleToUser}" }
-        return live.performAction(AccessibilityAction.ACTION_IME_ENTER.id)
+        if (live.performAction(AccessibilityAction.ACTION_IME_ENTER.id)) return true
+        val pkg = live.packageName?.toString()?.takeIf { it != AccessibilityTreeReader.OWN_PACKAGE } ?: return false
+        if (submitViaInputMethod(s, pkg)) {
+            AppLog.d(TAG) { "pressed enter via AccessibilityInputConnection" }
+            return true
+        }
+        return false
+    }
+
+    private suspend fun submitViaInputMethod(s: PhoneUseAccessibilityService, expectedPackage: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        return withContext(Dispatchers.Main.immediate) {
+            val im = s.inputMethod ?: return@withContext false
+            if (!im.currentInputStarted) return@withContext false
+            val info = im.currentInputEditorInfo ?: return@withContext false
+            val ic = im.currentInputConnection ?: return@withContext false
+            if (info.packageName != expectedPackage || isPasswordInputType(info.inputType)) return@withContext false
+            val action = info.imeOptions and EditorInfo.IME_MASK_ACTION
+            if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+                ic.performEditorAction(action)
+            } else {
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+            }
+            true
+        }
     }
 
     override suspend fun scroll(node: UiNode?, direction: String): Boolean =
@@ -1506,6 +1696,10 @@ class AccessibilityDeviceController(
         const val MIN_SCROLL_SPAN_PX = 8
         const val FOCUS_POLL_MS = 25L
         const val FOCUS_WAIT_MS = 200L
+        const val IME_WAIT_MS = 150L
+        const val PASTE_SETTLE_MS = 80L
+        const val CLIPBOARD_RESTORE_MS = 150L
+        const val CLIP_LABEL = "deep-dive"
         const val APP_WINDOW_WAIT_MS = 2000L
         const val APP_WINDOW_WAKE_MS = 120L
         const val ANIM_REUSE_MS = 120L
@@ -1582,5 +1776,19 @@ class AccessibilityDeviceController(
         val GESTURE_HANDLER: Handler by lazy {
             Handler(HandlerThread("vd-gesture", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }.looper)
         }
+    }
+}
+
+internal fun isPasswordInputType(inputType: Int): Boolean {
+    val cls = inputType and InputType.TYPE_MASK_CLASS
+    val variation = inputType and InputType.TYPE_MASK_VARIATION
+    return when (cls) {
+        InputType.TYPE_CLASS_TEXT ->
+            variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+        InputType.TYPE_CLASS_NUMBER ->
+            variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        else -> false
     }
 }

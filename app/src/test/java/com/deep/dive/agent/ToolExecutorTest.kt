@@ -2059,4 +2059,189 @@ class ToolExecutorTest {
         assertEquals(2, ToolExecutor.findLabel("최근", screen))
         assertNull(ToolExecutor.findLabel("장바구니", screen))
     }
+
+    @Test fun typeTextWithoutIndexFindsUniqueEditableInsideFocusedContainer() = runTest {
+        val body = UiNode(
+            windowId = 1, path = listOf(0, 0), className = "android.widget.EditText",
+            text = null, contentDescription = null, hint = null, viewId = null,
+            bounds = Bounds(0, 300, 1080, 1600), clickable = true, editable = true, focused = false,
+        )
+        val scroller = UiNode(
+            windowId = 1, path = listOf(0), className = "android.widget.ScrollView",
+            text = null, contentDescription = null, hint = null, viewId = null,
+            bounds = Bounds(0, 300, 1080, 1600), clickable = true, scrollable = true, focused = true,
+            children = listOf(body),
+        )
+        val singleEditor = ScreenSnapshot("com.notes", 1080, 2400, listOf(scroller), keyboardVisible = true)
+        val (dev, _, ex) = setup(singleEditor)
+        val r = ex.execute(call("type_text", """{"text":"Hello note"}"""), screenOf(singleEditor))
+        assertTrue(r.output, r.output.startsWith("OK"))
+        assertEquals(listOf("setText(Hello note)"), dev.calls.filter { it.startsWith("setText(") })
+        assertEquals(body.path, dev.setTextNodes.single().path)
+
+        // Two editable fields inside the same focused ScrollView stay ambiguous without an index.
+        val title = body.copy(path = listOf(0, 1), bounds = Bounds(0, 100, 1080, 260), hint = "Title")
+        val twoEditors = ScreenSnapshot(
+            "com.notes", 1080, 2400, listOf(scroller.copy(bounds = Bounds(0, 100, 1080, 1600), children = listOf(body, title))),
+            keyboardVisible = true,
+        )
+        val (dev2, _, ex2) = setup(twoEditors)
+        val r2 = ex2.execute(call("type_text", """{"text":"Ambiguous"}"""), screenOf(twoEditors))
+        assertTrue(r2.output, r2.output.startsWith("ERROR: no unique focused editable field"))
+        assertTrue(dev2.calls.none { it.startsWith("setText(") })
+    }
+
+    @Test fun batchTapThenTypeTextWithoutIndexWorksForCompositeEditor() = runTest {
+        val openBtn = button("New note", 200).copy(windowId = 1, path = listOf(0))
+        val listPage = ScreenSnapshot("com.notes", 1080, 2400, listOf(openBtn))
+        val body = UiNode(
+            windowId = 2, path = listOf(0, 0), className = "android.widget.EditText",
+            text = null, contentDescription = null, hint = null, viewId = null,
+            bounds = Bounds(0, 300, 1080, 1600), clickable = true, editable = true, focused = false,
+        )
+        val scroller = UiNode(
+            windowId = 2, path = listOf(0), className = "android.widget.ScrollView",
+            text = null, contentDescription = null, hint = null, viewId = null,
+            bounds = Bounds(0, 300, 1080, 1600), clickable = true, scrollable = true, focused = true,
+            children = listOf(body),
+        )
+        val editorPage = ScreenSnapshot("com.notes", 1080, 2400, listOf(scroller), keyboardVisible = true)
+        var tapped = false
+        val dev = FakeDeviceController(listOf(listPage))
+        dev.snapshotHook = { if (tapped) editorPage else listPage }
+        val wrapped = object : DeviceController by dev {
+            override suspend fun tap(x: Int, y: Int): Boolean {
+                tapped = true
+                return dev.tap(x, y)
+            }
+        }
+        val ex = ToolExecutor(wrapped, FakeUserGate())
+        val r = ex.execute(
+            call("batch", """{"actions":[{"tool":"tap","args":{"index":1}},{"tool":"type_text","args":{"text":"Body text"}}]}"""),
+            screenOf(listPage),
+        )
+        assertTrue(r.output, r.output.startsWith("1. tap: OK\n2. type_text: OK"))
+        assertTrue(dev.calls.contains("setText(Body text)"))
+    }
+
+    @Test fun pageSwipeDirectlyOnRiskyScrollContainerUsesNativeScroll() = runTest {
+        // When pointTarget hits the scrollable container itself (index == list.index) and that container would gate,
+        // scrollInsteadOfTouch still scrolls it touchlessly instead of prompting.
+        val list = UiNode(
+            windowId = 0, path = listOf(0), className = "android.widget.ScrollView",
+            text = "Submit order", contentDescription = null, hint = null, viewId = null,
+            bounds = Bounds(0, 100, 1080, 2200), clickable = true, scrollable = true,
+        )
+        val page = base.copy(roots = listOf(list))
+        val fake = FakeDeviceController(listOf(page))
+        var attempts = 0
+        val device = object : DeviceController by fake {
+            override suspend fun scrollOnly(node: UiNode, direction: String): Boolean {
+                assertEquals("down", direction)
+                assertEquals(list, node)
+                attempts++
+                return true
+            }
+        }
+        val gate = FakeUserGate().apply { confirmResult = false }
+        val r = ToolExecutor(device, gate).execute(
+            call("swipe", """{"x1":500,"y1":800,"x2":500,"y2":200}"""), screenOf(page),
+        )
+        assertEquals(1, attempts)
+        assertTrue(r.output, r.output.startsWith("OK"))
+        assertTrue(gate.confirms.isEmpty())
+    }
+
+    @Test fun tapFollowsSameNodeThroughSmallWindowTransitionScale() = runTest {
+        val bar = UiNode(
+            windowId = 5, path = listOf(0, 1), className = "android.view.ViewGroup",
+            text = "Wireless earbuds", contentDescription = null, hint = null, viewId = "com.app:id/title_bar",
+            bounds = Bounds(20, 100, 1420, 246), clickable = true,
+        )
+        val animating = ScreenSnapshot("com.app", 1440, 3120, listOf(bar))
+        // Activity launch scale finishes (~2% wider/taller, shifted slightly), same window/path/viewId/label.
+        val settled = ScreenSnapshot(
+            "com.app", 1440, 3120,
+            listOf(bar.copy(bounds = Bounds(0, 96, 1440, 246))),
+        )
+        val (dev, _, ex) = setup(settled)
+        val r = ex.execute(call("tap", """{"index":1}"""), screenOf(animating))
+        assertTrue(r.output, r.output.startsWith("OK"))
+        assertTrue(dev.calls.toString(), dev.calls.contains("tap(720,171)"))
+    }
+
+    @Test fun batchWaitSkipsPreWaitRefreshAndPreservesTwoFingerCaptureRecheck() = runTest {
+        val list = UiNode(
+            windowId = 0, path = listOf(0), className = "android.widget.ScrollView",
+            text = null, contentDescription = null, hint = null, viewId = null,
+            bounds = Bounds(0, 100, 1080, 2200), scrollable = true,
+        )
+        val page = ScreenSnapshot("com.app", 1080, 2400, listOf(list))
+        val dev = FakeDeviceController(listOf(page))
+        val ex = ToolExecutor(dev, FakeUserGate(), screenshots = false)
+        val r = ex.execute(
+            call(
+                "batch",
+                """{"actions":[
+                    {"tool":"scroll","args":{"index":1,"direction":"down"}},
+                    {"tool":"wait","args":{"ms":50}},
+                    {"tool":"scroll","args":{"index":1,"direction":"down"}},
+                    {"tool":"wait","args":{"ms":50}}
+                ]}""",
+            ),
+            screenOf(page),
+        )
+        assertTrue(r.output, r.output.startsWith("1. scroll: OK\n2. wait: OK\n3. scroll: OK\n4. wait: OK"))
+        // Step 1 reads once before scroll; step 2 (wait) does NOT settle/read; step 3 reads once; final refresh reads once.
+        assertEquals(3, dev.calls.count { it == "snapshot()" })
+        assertEquals(0, dev.calls.count { it.startsWith("settleQuick") || it.startsWith("settleAfterAction") })
+
+        // A wait between rotate and tap must still force a fresh capture probe before tap.
+        var captures = 0
+        val rotDev = FakeDeviceController(listOf(base))
+        val wrapped = object : DeviceController by rotDev {
+            override suspend fun canCaptureScreen(): Boolean {
+                captures++
+                return captures < 2
+            }
+        }
+        val rotEx = ToolExecutor(wrapped, FakeUserGate(), screenshots = false)
+        val rotRes = rotEx.execute(
+            call(
+                "batch",
+                """{"actions":[
+                    {"tool":"rotate","args":{"x":500,"y":500,"direction":"clockwise","degrees":45}},
+                    {"tool":"wait","args":{"ms":10}},
+                    {"tool":"tap","args":{"index":1}}
+                ]}""",
+            ),
+            screenOf(base),
+        )
+        assertTrue(rotRes.output, rotRes.output.contains("1. rotate: OK"))
+        assertTrue(rotRes.output, rotRes.output.contains("2. wait: OK"))
+        assertTrue(rotRes.output, rotRes.output.contains("3. tap: STOPPED"))
+        assertTrue(rotDev.calls.none { it.startsWith("tap(") })
+    }
+
+    @Test fun textOnlyProbeAcceptsSameFingerprintWhenCoordsShiftDuringProbe() = runTest {
+        val shifted = ScreenSnapshot("com.app", 1080, 2400, base.roots.map { it.copy(bounds = it.bounds.shift(3)) })
+        var rev = 0L
+        var probes = 0
+        var reads = 0
+        val inner = FakeDeviceController(listOf(base))
+        inner.snapshotHook = { if (reads++ == 0) base else shifted }
+        val device = object : DeviceController by inner {
+            override fun screenRevision(): Long = rev
+            override suspend fun canCaptureScreen(): Boolean {
+                probes++
+                if (probes == 1) rev++
+                return true
+            }
+        }
+        val ex = ToolExecutor(device, FakeUserGate(), screenshots = false)
+        val res = ex.observeTextOnly()
+        assertFalse(res.screen!!.captureBlocked)
+        assertEquals("text-only probe must not trigger a second probe when fingerprint matches", 1, probes)
+        assertEquals("text-only probe should read only initial + quick check", 2, reads)
+    }
 }

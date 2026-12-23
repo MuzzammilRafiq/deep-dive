@@ -719,14 +719,14 @@ class ToolExecutor(
             "type_text" -> {
                 val seen = need(screenOrNull)
                 val asked = args.int("index")
-                val targetOnSeen = asked ?: seen.elements.entries.singleOrNull { it.value.focused && it.value.editable }?.key
+                val targetOnSeen = asked ?: focusedEditableIndex(seen)
                     ?: throw StepFail("no unique focused editable field; tap a field or provide its index")
                 val raw = live ?: readNow()
                 val preIndex = liveIndex(targetOnSeen, seen, raw)
-                if (asked == null && !element(preIndex, raw).focused) throw StaleTarget(raw)
+                if (asked == null && !isEffectivelyFocused(preIndex, raw)) throw StaleTarget(raw)
                 val now = (live ?: requireVisible(raw, probeOnly = device is VisualOnlyCapture)).also { actedOn = it }
                 val index = if (now === raw) preIndex else liveIndex(targetOnSeen, seen, now).also {
-                    if (asked == null && !element(it, now).focused) throw StaleTarget(now)
+                    if (asked == null && !isEffectivelyFocused(it, now)) throw StaleTarget(now)
                 }
                 val node = element(index, now)
                 if (node.password || isPasswordField(node)) throw StepFail("password field — use hand_to_user")
@@ -744,9 +744,10 @@ class ToolExecutor(
                     return null
                 }
                 val verified = checkNotNull(lastRead).screen
-                val field = element(liveIndex(index, now, verified), verified)
+                val verifiedIndex = liveIndex(index, now, verified)
+                val field = element(verifiedIndex, verified)
                 if (!field.editable || !field.enabled || field.password || isPasswordField(field) || isSensitiveField(field) ||
-                    (asked == null && !field.focused) || field.viewId != node.viewId || field.windowId != node.windowId
+                    (asked == null && !isEffectivelyFocused(verifiedIndex, verified)) || field.viewId != node.viewId || field.windowId != node.windowId
                 ) throw StaleTarget(verified)
                 if (!device.setText(field, text)) throw StepFail("$tool failed")
                 lastRead?.captureSucceeded = false
@@ -888,7 +889,7 @@ class ToolExecutor(
         val hit = now.elements.getValue(index)
         val bounds = container.uncovered ?: container.bounds
         if (hit.hasRange || hit.editable || TreeCompressor.isSeekControl(hit) || container.hasRange ||
-            !container.enabled || !container.visibleToUser || !list.contains(index, hit) ||
+            !container.enabled || !container.visibleToUser || !list.containsOrIs(index, hit) ||
             !bounds.containsPoint(x1, y1) || !bounds.containsPoint(x2, y2)
         ) return false
         val previous = seen.mainList(horizontal = false)?.container ?: return false
@@ -1166,9 +1167,40 @@ class ToolExecutor(
         val edgeClippedX = sameDisplay && sameH && (
             shorterX.left <= EDGE_CLIP_PX || shorterX.right >= now.displayWidth - EDGE_CLIP_PX
             )
-        val sameSize = (sameW && sameH) || edgeClippedY || edgeClippedX
+        // A window launch/transition animation settling to 100% scale changes width/height by a few percent while
+        // keeping the exact same window, path, class, viewId and unique non-blank label.
+        val sameNodeIdentity = node.windowId == movedNode.windowId && node.path == movedNode.path &&
+            node.viewId == movedNode.viewId
+        val transitionScaled = sameDisplay && sameNodeIdentity &&
+            kotlin.math.abs(newW - oldW) <= maxOf(ANIMATION_SIZE_SLACK_PX, minOf(oldW, newW) / 25) &&
+            kotlin.math.abs(newH - oldH) <= maxOf(ANIMATION_SIZE_SLACK_PX, minOf(oldH, newH) / 25)
+        val sameSize = (sameW && sameH) || edgeClippedY || edgeClippedX || transitionScaled
         val visible = !newB.isEmpty && newB.right > 0 && newB.bottom > 0 && newB.left < now.displayWidth && newB.top < now.displayHeight
         return moved.takeIf { sameSize && visible }
+    }
+
+    /**
+     * The unique focused editable field on [screen]: prefers a directly focused editable node, falling back to a
+     * unique editable descendant inside a focused non-editable container (e.g. a ScrollView hosting a rich-text editor).
+     */
+    private fun focusedEditableIndex(screen: CompressedScreen): Int? {
+        val direct = screen.elements.entries.filter { it.value.focused && it.value.editable }
+        if (direct.isNotEmpty()) return direct.singleOrNull()?.key
+        val focusedContainers = screen.elements.values.filter { it.focused && !it.editable }
+        if (focusedContainers.isEmpty()) return null
+        return screen.elements.entries.singleOrNull { (_, n) ->
+            n.editable && focusedContainers.any { fc -> isDescendantOf(n, fc) && fc.bounds.intersects(n.bounds) }
+        }?.key
+    }
+
+    private fun isDescendantOf(node: UiNode, ancestor: UiNode): Boolean =
+        node.windowId == ancestor.windowId && node.path.size > ancestor.path.size &&
+            node.path.subList(0, ancestor.path.size) == ancestor.path
+
+    private fun isEffectivelyFocused(index: Int, screen: CompressedScreen): Boolean {
+        val node = screen.elements[index] ?: return false
+        if (node.focused) return true
+        return node.editable && focusedEditableIndex(screen) == index
     }
 
     private data class Identity(val packageName: String?, val className: String?, val label: String?, val bounds: Bounds)
@@ -1401,6 +1433,8 @@ class ToolExecutor(
         var finalScreen: CompressedScreen? = null
         // The last step that ran; the UI is settled after it before the next step and before the final read.
         var acted: String? = null
+        // Preserve a required fresh capture across an intervening wait step after a two-finger gesture.
+        var pendingTwoFingerCapture = false
         // Track pre-tap state so a following focus-targeted type_text cannot submit into an already-focused
         // composer or into a different app if the tap was ignored or switched apps.
         var preTapPackage: String? = null
@@ -1408,9 +1442,10 @@ class ToolExecutor(
         var tappedNode: UiNode? = null
         fun sameNodeIdentity(a: UiNode?, b: UiNode?): Boolean =
             a != null && b != null && a.windowId == b.windowId && a.path == b.path && a.viewId == b.viewId
+        fun focusedEditor(screen: CompressedScreen): UiNode? = focusedEditableIndex(screen)?.let { screen.elements[it] }
         fun hasValidFocusedEditor(screen: CompressedScreen): Boolean {
             if (preTapPackage != null && screen.packageName != preTapPackage) return false
-            val cand = screen.elements.values.singleOrNull { it.focused && it.editable } ?: return false
+            val cand = focusedEditor(screen) ?: return false
             return preTapFocused == null || sameNodeIdentity(cand, tappedNode) || !sameNodeIdentity(cand, preTapFocused)
         }
         for ((i, action) in actions.withIndex()) {
@@ -1447,6 +1482,7 @@ class ToolExecutor(
                     // risk gate and the touch must see what is there now.
                     val start = if (n >= 2) refresh(afterTool = acted, baseline = working) else readNow()
                     val (seen, found) = awaitTarget(target, start, exact = replaying)
+                    pendingTwoFingerCapture = false
                     working = seen
                     if (found == null) {
                         context.recordFact(ActionFact.Batch(sent, actions.size, ActionFact.TargetMissing, readable = false))
@@ -1458,7 +1494,7 @@ class ToolExecutor(
                         return batchResult(result.copy(output = lines.joinToString("\n") + "\n\n" + result.output))
                     }
                     stepArgs = JsonObject(stepArgs + ("index" to JsonPrimitive(found)))
-                } else if (n >= 2) {
+                } else if (n >= 2 && tool != "wait") {
                     var next = refresh(afterTool = acted, baseline = working)
                     // After tapping a search icon or input bar, wait for a newly focused editor in the same app
                     // (or confirm the tapped editor itself kept focus), never typing into an unrelated pre-focused composer.
@@ -1491,7 +1527,7 @@ class ToolExecutor(
                         }
                     }
                     val preProbeFocused = if (tool == "type_text" && stepArgs.int("index") == null && acted == "tap") {
-                        next.elements.values.singleOrNull { it.focused && it.editable }
+                        focusedEditor(next)
                     } else null
                     val index = stepArgs.int("index")
                     // Check pure relocation staleness before requireVisible() so an early-stopped batch skips
@@ -1510,13 +1546,13 @@ class ToolExecutor(
                     val fresh = if (tool in SCREEN_TOOLS) {
                         requireVisible(
                             next,
-                            freshCapture = acted in TWO_FINGER_TOOLS,
+                            freshCapture = acted in TWO_FINGER_TOOLS || pendingTwoFingerCapture,
                             probeOnly = device is VisualOnlyCapture,
-                        )
+                        ).also { pendingTwoFingerCapture = false }
                     } else next
                     // Revalidate after requireVisible() in case capture resynced to a different screen or editor.
                     if (tool == "type_text" && stepArgs.int("index") == null && acted == "tap") {
-                        val freshFocused = fresh.elements.values.singleOrNull { it.focused && it.editable }
+                        val freshFocused = focusedEditor(fresh)
                         if (!hasValidFocusedEditor(fresh) || (preProbeFocused != null && !sameNodeIdentity(freshFocused, preProbeFocused))) {
                             if (preTapPackage != null && fresh.packageName != preTapPackage) throw StaleTarget(fresh)
                             throw StepFail("tapped element did not open a new editable field")
@@ -1553,11 +1589,12 @@ class ToolExecutor(
                 sent++
                 lastRead?.captureSucceeded = false
                 context.recordFact(ActionFact.Batch(sent, actions.size, null, readable = false))
+                if (tool in TWO_FINGER_TOOLS) pendingTwoFingerCapture = true
                 acted = if (tool == "type_text" && stepArgs.bool("submit") == true) TYPE_TEXT_SUBMIT else tool
                 actedOn?.let { working = it }
                 if (tool == "tap") {
                     preTapPackage = working.packageName
-                    preTapFocused = working.elements.values.singleOrNull { it.focused && it.editable }
+                    preTapFocused = focusedEditor(working)
                     tappedNode = tappedIndex?.let { working.elements[it] }
                 } else {
                     preTapPackage = null
@@ -1925,8 +1962,8 @@ class ToolExecutor(
                     val marksStillValid = samePrint && sameMarkBounds(screen, quickCheck)
                     // Whole-screen scroll probe during a decelerating fling only needs same non-sensitive windows.
                     val probeSameWindow = allowMovingScrollProbe && capture == Capture.PROBE && sameWin && !hasSensitiveControl(quickCheck)
-                    if ((samePrint || probeSameWindow) && forAction) {
-                        AppLog.d(LOG) { "same screen moved only slightly during action check; keeping capture" }
+                    if ((samePrint || probeSameWindow) && (forAction || capture == Capture.PROBE)) {
+                        AppLog.d(LOG) { "same screen moved only slightly during capture check; keeping capture" }
                         shown = quickCheck
                         watch = null
                     } else if (marksStillValid) {
@@ -2099,6 +2136,7 @@ class ToolExecutor(
         private const val RESYNC_CAPTURE_LEAD_MS = 35L
         private const val MAX_RESYNC_COOLDOWN_MS = 1_100L
         private const val EDGE_CLIP_PX = 4
+        private const val ANIMATION_SIZE_SLACK_PX = 8
         private const val TYPE_TEXT_SUBMIT = "type_text_submit"
 
         /** In place of the screen of an app that blocks screen capture. */

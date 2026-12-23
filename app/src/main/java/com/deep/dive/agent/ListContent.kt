@@ -13,6 +13,8 @@ internal class ListContent(private val index: Int, val container: UiNode) {
         return node.path.size > path.size && node.path.subList(0, path.size) == path
     }
 
+    fun containsOrIs(i: Int, node: UiNode): Boolean = i == index || contains(i, node)
+
     /** An independent layer over a list can expose a range control and changing captions.
      * Never remove descendants of the list, form controls, another window or a toolbar. */
     fun overlayIndices(screen: CompressedScreen): Set<Int> {

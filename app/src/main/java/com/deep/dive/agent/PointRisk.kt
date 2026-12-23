@@ -33,11 +33,28 @@ internal object PointRisk {
         val containing = screen.elements.entries.filter { (_, n) -> (n.uncovered ?: n.bounds).contains(x, y) }
         val hit = containing.minByOrNull { (_, n) -> n.bounds.area }
         val container = containing.filter { (_, n) -> n.clickable || n.longClickable }.minByOrNull { (_, n) -> n.bounds.area }
+        // Exclude nested interactive controls that the point did not touch (and their descendants) so tapping or
+        // swiping empty space inside a large clickable card or page wrapper never inherits unrelated Buy/Delete/Send
+        // buttons elsewhere in the container.
+        val unrelatedActionable = if (container == null) {
+            emptyList()
+        } else {
+            screen.elements.values.filter { n ->
+                n.within(container.value) && n.isActionable && !(n.uncovered ?: n.bounds).contains(x, y)
+            }
+        }
         val own = buildList {
             hit?.let { add(it.key) }
             container?.let { c ->
                 add(c.key)
-                screen.elements.forEach { (i, n) -> if (n.within(c.value)) add(i) }
+                screen.elements.forEach { (i, n) ->
+                    if (n.within(c.value) &&
+                        !(n.isActionable && !(n.uncovered ?: n.bounds).contains(x, y)) &&
+                        unrelatedActionable.none { a -> n.within(a) }
+                    ) {
+                        add(i)
+                    }
+                }
             }
         }.distinct().mapNotNull { screen.fullLabels[it]?.takeIf(String::isNotBlank) }.distinct().joinToString(" ")
 

@@ -37,4 +37,27 @@ class NodeMatchTest {
         assertFalse(NodeMatch.boundsNear(button.bounds, Bounds(0, 1900, 1080, 2200)))
         assertFalse(NodeMatch.boundsNear(button.bounds, Bounds(820, 2000, 1020, 2100)))
     }
+
+    @Test fun passwordInputTypesAreDetectedAcrossTextAndNumericVariations() {
+        assertTrue(isPasswordInputType(
+            android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        ))
+        assertTrue(isPasswordInputType(
+            android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+        ))
+        assertTrue(isPasswordInputType(
+            android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+        ))
+        assertTrue(isPasswordInputType(
+            android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD,
+        ))
+        assertFalse(isPasswordInputType(
+            android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE,
+        ))
+        assertFalse(isPasswordInputType(
+            android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+        ))
+        assertFalse(isPasswordInputType(android.text.InputType.TYPE_CLASS_NUMBER))
+        assertFalse(isPasswordInputType(android.text.InputType.TYPE_NULL))
+    }
 }
