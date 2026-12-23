@@ -20,8 +20,8 @@ android {
         buildConfigField("String", "APP_NAME", "\"$appName\"")
         minSdk = 30
         targetSdk = 36
-        versionCode = 17
-        versionName = "0.0.17-perf"
+        versionCode = 18
+        versionName = "0.0.18-perf"
     }
 
     // The release key stays outside the repository: in ~/.vd/keystore.properties on the maintainer's
