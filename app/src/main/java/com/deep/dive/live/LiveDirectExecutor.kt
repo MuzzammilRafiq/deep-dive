@@ -1054,18 +1054,8 @@ private fun mayTell(before: CompressedScreen, live: CompressedScreen, toldSmall:
 
 private fun picturesOnly(screen: CompressedScreen): Boolean = screen.elements.values.none { it.isActionable }
 
-private val BUSY_LOADING_WORDS = listOf("로딩", "불러오는 중", "loading", "please wait", "fetching", "connecting")
-
-/** Lightweight busy-screen check on [CompressedScreen] for deciding whether to defer mid-turn watchScreen. */
-internal fun isBusyScreen(screen: CompressedScreen): Boolean {
-    if (screen.packageName == null) return true
-    return screen.elements.any { (idx, node) ->
-        val cls = node.className.orEmpty()
-        if ((cls.endsWith("ProgressBar") || cls.endsWith("ProgressIndicator")) && !node.hasRange) return@any true
-        val label = screen.fullLabels[idx]?.trim().orEmpty()
-        label.isNotEmpty() && label.length <= 20 && BUSY_LOADING_WORDS.any { label.contains(it, ignoreCase = true) }
-    }
-}
+/** Use the same visible indicators as settling, including spinners omitted from the numbered list. */
+internal fun isBusyScreen(screen: CompressedScreen): Boolean = screen.loading || screen.packageName == null
 
 /**
  * Waits for a post-scroll fling to settle using actual elapsed time rather than counting wakeups,

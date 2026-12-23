@@ -164,7 +164,7 @@ class AccessibilityDeviceController(
             else TreeCompressor.compressApps(snap).text.hashCode()
         }
         val stability: Int by lazy(LazyThreadSafetyMode.PUBLICATION) { TreeCompressor.stabilityHash(snap) }
-        val busy: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) { ScreenBusy.isBusy(snap) }
+        val busy: Boolean get() = snap.loading
     }
 
     /** Execution metadata updated when an [InFlight] read begins on [readScope]. */
@@ -1757,21 +1757,21 @@ class AccessibilityDeviceController(
 
     /**
      * The hash of the screen text the model would see now, for the speculation watch (see ScreenWatch): while
-     * no accessibility event has arrived since the screen was shown, returns immediately without Binder IPC;
-     * otherwise while the screen is structurally the one last handed out (only animations, coordinates or clock
-     * digits moved), returns that read's text hash. Null when the read could not finish in time.
+     * a settled page has had no accessibility event since it was shown, returns immediately without Binder IPC;
+     * otherwise compare the actual model text. Only the loop knows whether changed digits are list results
+     * or a ticking clock. Null when the read could not finish in time.
      */
     override suspend fun screenHash(): Int? {
         val s = service()
         val rev = screenRevision()
         val last = synchronized(shown) { shown.firstOrNull() }
-        if (last != null && !last.snap.truncated && last.eventRev == rev) return last.textHash
+        if (last != null && !last.snap.truncated && !last.busy && last.eventRev == rev) return last.textHash
         val live = read(s, SystemClock.uptimeMillis() + SCREEN_HASH_BUDGET_MS)
         if (live.snap.truncated) {
-            AppLog.d(TAG) { "the screen could not be read in time, so it is not watched any more while the model thinks" }
+            AppLog.d(TAG) { "the screen watch read timed out" }
             return null
         }
-        return if (last != null && last.stability == live.stability) last.textHash else live.textHash
+        return live.textHash
     }
 
     /** A settle sample, read by [deadline]: the structural hash of the app windows and whether it is loading. */

@@ -304,7 +304,7 @@ class ToolExecutor(
     /** Settle and screen-read time of the calls since the loop last reset it (step timing log). */
     val clock = ToolClock()
 
-    /** Set by a quick settle (see [Speculation]); the loop takes it after each step. */
+    /** A quick settle or a still-loading read can arm a watch for the next model call. */
     private var watch: ScreenWatch? = null
 
     /** Apps checked this run (see [checkedScreen]): true for a confirmed block, false for a previous success. */
@@ -392,13 +392,31 @@ class ToolExecutor(
         return screenResult("", screen, includeImage = false)
     }
 
-    /** Captures a marked screenshot for an already-observed [screen] without re-reading the accessibility tree. */
-    internal suspend fun screenshotFor(screen: CompressedScreen): ByteArray? {
-        if (!screenshots || screen.captureBlocked || protectedApps[screen.packageName] == true) return null
-        val start = System.nanoTime()
-        val shot = device.screenImage(marks(screen), screen.displayWidth, screen.displayHeight)?.jpeg
-        clock.shot(sinceMs(start))
-        return shot
+    /** The helper may have spent seconds composing its report. Verify the image and tree together. */
+    internal suspend fun handBack(screen: CompressedScreen): ToolResult? {
+        if (screen.captureBlocked) return null
+        if (screen.loading || !canReuseObserved(screen)) return observe()
+        return if (screenshots) screenResult("", screen, includeImage = true) else null
+    }
+
+    /** Keep watching a second stage of the same load within the original time and restart budgets. */
+    internal suspend fun refreshWatched(previous: ScreenWatch, startedNs: Long): ToolResult {
+        val result = when (previous.view) {
+            ScreenWatch.View.TEXT -> observeTextOnly()
+            ScreenWatch.View.MARKED -> observe()
+            ScreenWatch.View.PLAIN -> try {
+                screenshotTool(prefix = "")
+            } catch (e: WithheldScreen) {
+                withheldResult("# Screen\n", e)
+            }
+        }
+        val left = previous.windowMs - sinceMs(startedNs)
+        val screen = result.screen
+        val revision = lastObservedRevision()
+        watch = if (screen != null && !screen.captureBlocked && revision != null && left > 0 &&
+            (screen.loading || screen.text.hashCode() != previous.hash)
+        ) ScreenWatch(screen.text.hashCode(), left, ScreenJournal.treeFingerprint(screen), revision, previous.view) else null
+        return result
     }
 
     /** Fast pre-action visual check without waiting for idle or encoding a JPEG (Live Direct coordinate steps). */
@@ -527,7 +545,7 @@ class ToolExecutor(
             return when (name) {
                 "list_apps" -> listApps(args.str("query"))
                 "screenshot" -> screenshotTool()
-                "get_screen" -> if (args.bool("screenshot") == false) screenResult("", refresh(), includeImage = false) else observe()
+                "get_screen" -> if (helperCall || args.bool("screenshot") == false) screenResult("", refresh(), includeImage = false) else observe()
                 "batch" -> batch(args, current ?: return error("no screen"), context)
                 in BATCH_TOOLS -> {
                     // The settle compares against the live screen the step acted on, when it read one.
@@ -648,7 +666,7 @@ class ToolExecutor(
     /** True when [result] shows exactly the screen [baseline] showed: not even a number moved. */
     private fun unchanged(result: ToolResult, baseline: CompressedScreen?): Boolean {
         val after = result.screen ?: return false
-        return baseline != null && !after.captureBlocked && after.packageName == baseline.packageName &&
+        return baseline != null && !after.loading && !after.captureBlocked && after.packageName == baseline.packageName &&
             after.displayWidth == baseline.displayWidth && after.displayHeight == baseline.displayHeight &&
             after.text == baseline.text && after.visualHash == baseline.visualHash
     }
@@ -1726,18 +1744,11 @@ class ToolExecutor(
         return ToolResult(apps.joinToString("\n") { "${it.label} (${it.packageName})" }, null, null, null, fact = ActionFact.Returned)
     }
 
-    private suspend fun screenshotTool(): ToolResult {
+    private suspend fun screenshotTool(prefix: String = "OK\n\n"): ToolResult {
         if (!screenshots) return error("screenshots are off in settings (text only); use get_screen")
-        val preRev = device.screenRevision()
-        val pending = device.beginCapture()
-        val treeScreen = try {
-            readNow(preRevision = preRev)
-        } catch (t: Throwable) {
-            pending?.cancel()
-            throw t
-        }
+        val (treeScreen, pending) = refreshWithCapture(wantCapture = true)
         val (screen, shot) = checkedScreen(treeScreen, Capture.PLAIN, pending = pending)
-        return ToolResult("OK\n\n# Screen\n${screen.text}", screen, shot, null, fact = ActionFact.Read)
+        return ToolResult("${prefix}# Screen\n${screen.text}", screen, shot, null, fact = ActionFact.Read)
     }
 
     // ---- results ------------------------------------------------------------------------------
@@ -1776,6 +1787,9 @@ class ToolExecutor(
             }
         }
         clock.settled(sinceMs(waitStart), how)
+        // Android would wait this long inside capture anyway. Take the tree near the actual frame
+        // so late layout changes during the cooldown do not cost a second screenshot.
+        if (wantCapture) paceCapture(probe = false)
         val preRev = device.screenRevision()
         val pending = if (wantCapture) device.beginCapture() else null
         val readStart = System.nanoTime()
@@ -1851,7 +1865,9 @@ class ToolExecutor(
         val wantShot = wantStepScreenshot
         val (screen, pending) = refreshWithCapture(afterTool, baseline, fullWait, wantCapture = wantShot)
         // On a cold start the first frame can still belong to the launcher or the previous app.
-        if (liveDirect && afterTool == "open_app" && launchedPackage != null && screen.packageName != launchedPackage) {
+        if (afterTool == "open_app" && !fullWait && launchedPackage != null && screen.packageName != launchedPackage &&
+            (liveDirect || watch != null && (baseline == null || screen.packageName == baseline.packageName))
+        ) {
             pending?.cancel()
             val (next, nextPending) = refreshWithCapture(afterTool, baseline, fullWait = true, wantCapture = wantShot)
             return screenResult(head, next, includeImage = wantShot, pending = nextPending)
@@ -1878,7 +1894,7 @@ class ToolExecutor(
         val prefix = if (head.isEmpty()) "# Screen\n" else "$head\n\n# Screen\n"
         return try {
             val (visible, image) = checkedScreen(screen, if (includeImage) Capture.MARKED else Capture.PROBE, pending = pending)
-            val hint = if (image != null && visible.elements.isNotEmpty() && visible.elements.values.none { it.isActionable }) {
+            val hint = if (!visible.loading && image != null && visible.elements.isNotEmpty() && visible.elements.values.none { it.isActionable }) {
                 "No actionable nodes. If a tip or popup covers controls, dismiss it safely and inspect again. " +
                     "Use the current screenshot for visible unnumbered controls.\n"
             } else ""
@@ -1898,6 +1914,17 @@ class ToolExecutor(
     }
 
     private enum class Capture { PROBE, VISUAL, MARKED, PLAIN }
+
+    private suspend fun paceCapture(probe: Boolean) {
+        val cooldown = (device as? CaptureFailureDetail)?.captureCooldownRemainingMs() ?: return
+        val lead = if (probe) 0L else CAPTURE_LEAD_MS
+        val wait = cooldown.coerceAtMost(MAX_CAPTURE_COOLDOWN_MS) - lead
+        if (wait > 0L) {
+            val start = System.nanoTime()
+            delay(wait)
+            clock.shot(sinceMs(start))
+        }
+    }
 
     /** A past success cannot authorize a new view in the same app. Each published image doubles as its check. */
     private suspend fun checkedScreen(
@@ -1965,21 +1992,16 @@ class ToolExecutor(
                     if ((samePrint || probeSameWindow) && (forAction || capture == Capture.PROBE)) {
                         AppLog.d(LOG) { "same screen moved only slightly during capture check; keeping capture" }
                         shown = quickCheck
-                        watch = null
+                        if (forAction) watch = null
                     } else if (marksStillValid) {
                         AppLog.d(LOG) { "only volatile digits/events moved during capture; marks still match" }
                         read.revision = afterCheck.revision
                         lastRead = read
-                        watch = null
                     } else {
                         // A fling or a page coming up ends soon; wait out idle and Android's screenshot cooldown before
                         // reading nextScreen so the tree matches the frame SurfaceFlinger actually captures.
                         device.waitForIdle(RESYNC_IDLE_MS)
-                        val cooldownLeft = ((device as? CaptureFailureDetail)?.captureCooldownRemainingMs() ?: 0L)
-                            .coerceIn(0L, MAX_RESYNC_COOLDOWN_MS)
-                        val lead = if (capture == Capture.PROBE) 0L else RESYNC_CAPTURE_LEAD_MS
-                        val paceWait = (cooldownLeft - lead).coerceAtLeast(0L)
-                        if (paceWait > 0L) delay(paceWait)
+                        paceCapture(probe = capture == Capture.PROBE)
                         val preRev = device.screenRevision()
                         val nextPending = if (capture == Capture.MARKED || capture == Capture.PLAIN) device.beginCapture() else null
                         val nextScreen = try {
@@ -2009,11 +2031,17 @@ class ToolExecutor(
             if (pkg != null) protectedApps[pkg] = false
             val result = if (image == null && shown.visualHash == null) shown else shown.copy(visualHash = image?.visualHash, picture = image?.tiles)
             lastRead?.let { it.screen = result; it.captureSucceeded = true }
-            watch = watch?.copy(
-                hash = result.text.hashCode(),
-                print = ScreenJournal.treeFingerprint(result),
-                revision = lastRead?.revision ?: device.screenRevision(),
-            )
+            val watchLoading = result.loading && !forAction && !liveDirect && speculate && Speculation.enabled
+            val window = watch?.windowMs ?: if (watchLoading) Speculation.LOADING_WINDOW_MS else 0L
+            if (window > 0) {
+                val view = when (capture) {
+                    Capture.PLAIN -> ScreenWatch.View.PLAIN
+                    Capture.PROBE -> ScreenWatch.View.TEXT
+                    else -> ScreenWatch.View.MARKED
+                }
+                watch = ScreenWatch(result.text.hashCode(), window, ScreenJournal.treeFingerprint(result),
+                    lastRead?.revision ?: device.screenRevision(), view)
+            }
             return result to if (capture == Capture.VISUAL) null else image?.jpeg
         }
         AppLog.w(LOG) { "the screen of $pkg could not be captured" + if (retryFor != null) ", twice: it counts as protected" else "" }
@@ -2132,9 +2160,9 @@ class ToolExecutor(
 
         /** How long a screen that moved during its capture may take to come to rest before it is captured again. */
         private const val RESYNC_IDLE_MS = 250L
-        /** Overlap overlay hide (~35 ms) with the tail of Android's screenshot cooldown during resync. */
-        private const val RESYNC_CAPTURE_LEAD_MS = 35L
-        private const val MAX_RESYNC_COOLDOWN_MS = 1_100L
+        /** Overlap overlay hide (~35 ms) with the tail of Android's screenshot cooldown. */
+        private const val CAPTURE_LEAD_MS = 35L
+        private const val MAX_CAPTURE_COOLDOWN_MS = 1_100L
         private const val EDGE_CLIP_PX = 4
         private const val ANIMATION_SIZE_SLACK_PX = 8
         private const val TYPE_TEXT_SUBMIT = "type_text_submit"

@@ -51,4 +51,24 @@ class ScreenBusyTest {
         ).copy(covered = true)
         assertTrue("uncovered spinner inside covered container must still be detected", ScreenBusy.isBusy(screen(coveredBusyRoot)))
     }
+
+    @Test fun statusLabelsExcludeActionsErrorsAndEnteredText() {
+        for (label in listOf("Loading failed", "Stop loading", "Downloading", "My loading time", "Connecting dots")) {
+            assertFalse(label, ScreenBusy.isBusy(screen(node("TextView", label))))
+        }
+        assertFalse(ScreenBusy.isBusy(screen(node("EditText", "loading").copy(editable = true))))
+        for (status in listOf("Loading results…", "Loading more", "Fetching data", "Refreshing...", "Please wait", "로딩 중…")) {
+            assertTrue(status, ScreenBusy.isBusy(screen(node("TextView", status))))
+        }
+    }
+
+    @Test fun unlabeledSpinnerIsPreservedEvenWhenNoElementsFit() {
+        val page = screen(node("ProgressBar"))
+        val busy = TreeCompressor.compress(page, maxElements = 0)
+        assertTrue(busy.loading)
+        assertTrue("still loading" in busy.text)
+        val ready = TreeCompressor.compress(page.copy(roots = emptyList()), maxElements = 0)
+        assertFalse(ready.loading)
+        assertFalse("still loading" in ready.text)
+    }
 }

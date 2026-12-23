@@ -8,7 +8,15 @@ package com.deep.dive.screen
  * activities, only the status bar left) is busy too: it is a transition, not a page. Our own app in front is not.
  */
 object ScreenBusy {
-    private val LOADING_WORDS = listOf("로딩", "불러오는 중", "loading", "please wait", "fetching", "connecting")
+    // Match a status, not a substring in "Downloading", "Stop loading" or "Loading failed".
+    private val status = Regex(
+        """(?:loading|fetching|connecting|reconnecting|refreshing|please wait|로딩(?: 중)?|불러오는 중|잠시만 기다려 주세요)[. …!]*""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val withSubject = Regex(
+        """(?:loading|fetching|refreshing|connecting to) (?:more|data|results|content|messages|items|page|.+(?:…|\.{3}))""",
+        RegexOption.IGNORE_CASE,
+    )
 
     /** A loading label is short; longer text is content. */
     private const val MAX_LABEL = 20
@@ -43,13 +51,14 @@ object ScreenBusy {
         val cls = node.className.orEmpty()
         // An indeterminate ProgressBar (Compose progress indicators report it too); a SeekBar is a control.
         if (cls.endsWith("ProgressBar") || cls.endsWith("ProgressIndicator")) return !node.hasRange
+        if (node.editable || node.hasRange) return false
         return isLoadingText(node.text) || isLoadingText(node.contentDescription)
     }
 
     private fun isLoadingText(raw: String?): Boolean {
         if (raw.isNullOrBlank()) return false
         val text = raw.trim()
-        return text.length <= MAX_LABEL && LOADING_WORDS.any { text.contains(it, ignoreCase = true) }
+        return text.length <= MAX_LABEL && (status.matches(text) || withSubject.matches(text))
     }
 
     private fun visible(b: Bounds, width: Int, height: Int): Boolean =

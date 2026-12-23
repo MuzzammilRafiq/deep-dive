@@ -351,7 +351,7 @@ class AgentLoop(
 
         var step = 0
         // The screen of the last step may still change (see Speculation); the next model call watches it.
-        var watch: ScreenWatch? = null
+        var watch = executor.takeWatch()
         steps@ while (true) {
             if (addSteering(input)) {
                 navigation.reset()
@@ -371,6 +371,7 @@ class AgentLoop(
             val acceptedInputChars: Int
             while (true) {
                 val request = observations.requestInput(input)
+                val attemptStarted = System.nanoTime()
                 val next = try {
                     streamTurn(request, watch.takeIf { restarts < Speculation.MAX_RESTARTS }, lookup, current)
                 } catch (_: Steered) {
@@ -393,7 +394,7 @@ class AgentLoop(
                 // The screen changed after the model was sent it: show the new one and ask again.
                 restarts++
                 logRestart(restarts)
-                val observed = executor.observe()
+                val observed = executor.refreshWatched(checkNotNull(watch), attemptStarted)
                 observations.refresh(if (executor.canDescribeScreen(observed)) observed.screen else null, treeOnly = observed.screenshot == null)
                 observed.screen?.let { current = it }
                 addOutput(InputItem.UserText(SCREEN_CHANGED + observed.output.removePrefix("# Screen\n")), observed.screen)
@@ -755,6 +756,7 @@ class AgentLoop(
         val same = AtomicReference(watch?.hash)
         val results by lazy { if (lookup != null) shown?.listReading() else null }
         val eventDriven = executor.hasEventWaiter()
+        val loading = shown?.loading == true
         val lastCheckedRev = AtomicLong(if (eventDriven && watch != null) watch.revision else Long.MIN_VALUE)
         /** List reads retain numeric values. Elsewhere the usual watch ignores ticking digits. */
         suspend fun differs(w: ScreenWatch): Boolean? {
@@ -779,21 +781,27 @@ class AgentLoop(
                 withTimeoutOrNull(w.windowMs) {
                     while (true) {
                         val leftMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
-                        val eventArrived = executor.awaitScreenChange(rev, leftMs)
-                        if (eventArrived != null) {
-                            if (!eventArrived) break
+                        // A spinner's last update can be filtered as animation. Sample only the tree
+                        // while it is visible, even when the app sends no further accessibility event.
+                        val waitMs = if (loading) minOf(leftMs, Speculation.LOADING_POLL_MS) else leftMs
+                        val eventArrived = executor.awaitScreenChange(rev, waitMs)
+                        if (eventArrived == true) {
                             // First event wakes after a short coalesce; subsequent events on noisy pages stay
                             // throttled to POLL_MS so carousels don't hammer tree reads.
                             val sinceLastMs = if (lastCheckNs == 0L) Speculation.POLL_MS else (System.nanoTime() - lastCheckNs) / 1_000_000L
                             val pauseMs = maxOf(Speculation.EVENT_COALESCE_MS, Speculation.POLL_MS - sinceLastMs)
                             delay(pauseMs)
                             rev = executor.liveScreenRevision()
-                        } else {
+                        } else if (eventArrived == null) {
                             delay(Speculation.POLL_MS)
-                        }
+                        } else if (waitMs == leftMs) break
                         lastCheckNs = System.nanoTime()
-                        val d = differs(w) ?: break
-                        if (d) {
+                        val different = differs(w)
+                        if (different == null) {
+                            if (loading) continue
+                            break
+                        }
+                        if (different) {
                             changed.set(true)
                             turn.cancel()
                             break
@@ -816,7 +824,7 @@ class AgentLoop(
         }
         // Still inside the window: one last look before acting on what the model decided.
         if (result != null && watch != null && watching.get()) {
-            val alreadyVerified = eventDriven && executor.liveScreenRevision() == lastCheckedRev.get()
+            val alreadyVerified = !loading && eventDriven && executor.liveScreenRevision() == lastCheckedRev.get()
             if (!alreadyVerified && differs(watch) == true) changed.set(true)
         }
         if (changed.get() || result == null) {

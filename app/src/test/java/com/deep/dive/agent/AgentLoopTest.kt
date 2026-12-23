@@ -17,6 +17,7 @@ import com.deep.dive.phone.FakeControls
 import com.deep.dive.risk.RiskCategory
 import com.deep.dive.screen.Bounds
 import com.deep.dive.screen.ScreenSnapshot
+import com.deep.dive.screen.TreeCompressor
 import com.deep.dive.screen.UiNode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -307,7 +308,7 @@ class AgentLoopTest {
     }
 
     @Test fun modelCallGoesOnWhenScreenStaysTheSame() = runTest {
-        val shown = com.deep.dive.screen.TreeCompressor.compress(snap).text.hashCode()
+        val shown = TreeCompressor.compress(snap).text.hashCode()
         val dev = FakeDeviceController(listOf(snap)).apply {
             quickWindowMs = 1000
             liveHash = { shown }
@@ -319,7 +320,7 @@ class AgentLoopTest {
     }
 
     @Test fun lateScreenChangeAfterWindowIsIgnored() = runTest {
-        var hash: Int? = com.deep.dive.screen.TreeCompressor.compress(snap).text.hashCode()
+        var hash: Int? = TreeCompressor.compress(snap).text.hashCode()
         val dev = FakeDeviceController(listOf(snap)).apply {
             quickWindowMs = 300
             liveHash = { hash }
@@ -1452,5 +1453,83 @@ class AgentLoopTest {
         r.loop.run(emptyList(), "로션 사줘", observeFirst = true).toList()
         assertEquals(1, gate.confirms.size)
         assertTrue(r.dev.calls.none { it.startsWith("tap") })
+    }
+
+    @Test fun secondStageOfLoadingReplacesThePictureWithoutRepeatingTheAction() = runTest {
+        var page = snap
+        val dev = FakeDeviceController(listOf(snap)).apply {
+            quickWindowMs = 3_500
+            snapshotHook = { page }
+            liveHash = { TreeCompressor.compress(page).text.hashCode() }
+        }
+        val model = FakeModelClient(listOf(tap(), finish()), delayMs = 400) { turn ->
+            if (turn in 2..3) {
+                page = snap.copy(roots = listOf(button(if (turn == 2) "Loading" else "Final results", 100)))
+                dev.screenshotResult = byteArrayOf(turn.toByte())
+            }
+        }
+        val events = rig(model, dev = dev).loop.run(emptyList(), "t", observeFirst = true).toList()
+        assertEquals(AgentEvent.Finished("완료"), events.last())
+        assertEquals(4, model.calls)
+        assertEquals(1, dev.calls.count { it.startsWith("tap(") })
+        assertTrue("Final results" in model.inputs.last().filterIsInstance<InputItem.UserText>().last().text)
+        assertEquals("Aw==", model.inputs.last().filterIsInstance<InputItem.UserImage>().single().base64)
+    }
+
+    @Test fun loadingOnTheFirstReadRestartsOnlyUpToTheLimit() = runTest {
+        var stage = 0
+        val dev = FakeDeviceController(listOf(snap)).apply {
+            snapshotHook = { snap.copy(roots = listOf(button("Loading", 100), button("Stage ${"x".repeat(stage)}", 200))) }
+            liveHash = { ++stage }
+        }
+        val model = FakeModelClient(listOf(finish()), delayMs = 400)
+        val events = rig(model, dev = dev).loop.run(emptyList(), "t", observeFirst = true).toList()
+        assertEquals(AgentEvent.Finished("완료"), events.last())
+        assertEquals(1 + Speculation.MAX_RESTARTS, model.calls)
+        assertEquals(1, model.inputs.last().filterIsInstance<InputItem.UserImage>().size)
+    }
+
+    @Test fun loadingRefreshKeepsTheRequestedScreenshotFormat() = runTest {
+        for (plain in listOf(true, false)) {
+            var page = snap.copy(roots = listOf(button("Loading", 100)))
+            val dev = FakeDeviceController(listOf(snap)).apply {
+                snapshotHook = { page }
+                liveHash = { TreeCompressor.compress(page).text.hashCode() }
+            }
+            val read = if (plain) call("screenshot") else call("get_screen", """{"screenshot":false}""")
+            val model = FakeModelClient(listOf(turn(read), finish()), delayMs = 400) { n ->
+                if (n == 2) page = snap
+            }
+            rig(model, dev = dev).loop.run(emptyList(), "t", observeFirst = false).toList()
+            assertEquals(3, model.calls)
+            assertTrue(dev.marks.isEmpty())
+            assertEquals(plain, model.inputs.last().any { it is InputItem.UserImage })
+            assertEquals("waitForIdle()", dev.calls.first())
+        }
+    }
+
+    @Test fun spinnerCanClearWithoutAnAccessibilityEventOrAnotherGesture() = runTest {
+        val spinner = button("", 500).copy(className = "ProgressBar", clickable = false)
+        val loading = snap.copy(roots = snap.roots + spinner)
+        val inner = FakeDeviceController(listOf(loading)).apply {
+            snapshotHook = { if (currentTime < 300) loading else snap }
+        }
+        var treeChecks = 0
+        val device = object : DeviceController by inner, ScreenEventWaiter {
+            override suspend fun awaitScreenChange(afterRevision: Long, timeoutMs: Long): Boolean {
+                delay(timeoutMs)
+                return false
+            }
+            override suspend fun screenHash(): Int {
+                treeChecks++
+                return TreeCompressor.compress(inner.snapshot()).text.hashCode()
+            }
+        }
+        val model = FakeModelClient(listOf(finish()), delayMs = 600)
+        AgentLoop(model, ToolExecutor(device, FakeUserGate()), SteeringQueue()).run(emptyList(), "t", true).toList()
+        assertEquals(2, model.calls)
+        assertEquals(1, treeChecks)
+        assertEquals(2, inner.calls.count { it == "screenshot()" })
+        assertFalse("still loading" in model.inputs.last().filterIsInstance<InputItem.UserText>().last().text)
     }
 }

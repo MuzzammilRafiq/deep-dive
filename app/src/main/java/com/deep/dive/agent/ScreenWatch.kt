@@ -16,7 +16,13 @@ data class QuickSettle(val how: String, val remainingMs: Long)
  * During a list lookup, [listReading] retains numeric results and ignores separate playback controls.
  * Null compares [hash] alone.
  */
-data class ScreenWatch(val hash: Int, val windowMs: Long, val print: Int? = null, val revision: Long = 0L)
+data class ScreenWatch(
+    val hash: Int, val windowMs: Long, val print: Int? = null, val revision: Long = 0L,
+    val view: View = View.MARKED,
+) {
+    /** A refresh must respect an explicit clean screenshot or text-only read. */
+    enum class View { MARKED, PLAIN, TEXT }
+}
 
 /** Whether steps start the model before the screen has fully settled (a debug broadcast can switch it off to compare). */
 object Speculation {
@@ -29,6 +35,12 @@ object Speculation {
     /** Short coalesce pause after an event-driven wakeup so burst layout updates settle before reading the tree. */
     const val EVENT_COALESCE_MS = 35L
 
-    /** Restarts per step; after that the step waits like before. */
+    /** A plain read can reach the settle cap with a spinner still visible. */
+    const val LOADING_WINDOW_MS = 3_500L
+
+    /** Backstop for animation events suppressed by the accessibility service. */
+    const val LOADING_POLL_MS = 350L
+
+    /** After this many restarts, let the next inference finish. */
     const val MAX_RESTARTS = 2
 }

@@ -633,4 +633,39 @@ class IdleWaiterTest {
             ),
         )
     }
+
+    @Test fun spinnerClearingNeedsFreshEvidenceEvenWhenTheLabelsStayTheSame() = runTest {
+        val w = waiter()
+        val changes = changing(w)
+        val result = w.settle(policy.copy(capMs = 200, busyCapMs = 900), waitForChange = true) {
+            when {
+                currentTime < 220 -> old.copy(busy = true)
+                currentTime < 300 -> old
+                else -> new
+            }
+        }
+        changes.cancel()
+        assertEquals(Settled.STABLE, result)
+        assertTrue("ended at $currentTime", currentTime in 450..700)
+    }
+
+    @Test fun incompleteReadCannotEndAnExtendedLoadingWait() = runTest {
+        val result = waiter().settle(policy.copy(capMs = 250, busyCapMs = 900), waitForChange = false) {
+            when {
+                currentTime < 220 -> old.copy(busy = true)
+                currentTime < 360 -> old.copy(truncated = true)
+                else -> new
+            }
+        }
+        assertEquals(Settled.QUIET, result)
+        assertTrue(currentTime in 360..500)
+    }
+
+    @Test fun endlessSpinnerWithoutEventsStopsAtTheBusyDeadline() = runTest {
+        val result = waiter().settle(policy.copy(firstEventMs = 90, capMs = 200, busyCapMs = 650), waitForChange = true) {
+            old.copy(busy = true)
+        }
+        assertEquals(Settled.CAP, result)
+        assertEquals(650L, currentTime)
+    }
 }

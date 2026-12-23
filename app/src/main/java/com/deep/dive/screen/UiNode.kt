@@ -84,6 +84,9 @@ data class ScreenSnapshot(
         if (systemWindowIds.isEmpty()) roots else roots.filter { it.windowId !in systemWindowIds }
     }
 
+    /** Preserve loading indicators even when compression drops an unlabeled spinner. */
+    val loading: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) { ScreenBusy.isBusy(this) }
+
     /** Cached default-size compressions so Read.textHash / ToolExecutor never re-compress the same immutable snapshot. */
     @Volatile
     internal var cachedCompressed: CompressedScreen? = null

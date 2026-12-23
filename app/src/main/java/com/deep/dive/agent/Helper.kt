@@ -68,18 +68,21 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
             executor.observeTextOnly()
         }
         var current = start.screen
-        var screenshot: ByteArray? = start.screenshot
         suspend fun finishResult(ok: Boolean, report: String, scrolls: Int, steps: Int): Result {
-            val finalShot = screenshot ?: current?.takeIf { !it.captureBlocked }?.let { screen ->
-                try {
-                    executor.screenshotFor(screen)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    null
-                }
+            val screen = current
+            val checked = try {
+                screen?.let { executor.handBack(it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
             }
-            return Result(ok, report, current, scrolls, steps, finalShot)
+            val finalScreen = checked?.screen ?: screen
+            if (finalScreen !== screen) {
+                // Only the same verified tree can inherit the last action's observation reference.
+                observations.refresh(finalScreen?.takeIf { it.elements === screen?.elements })
+            }
+            return Result(ok, report, finalScreen, scrolls, steps, checked?.screenshot)
         }
         val input = ArrayList<InputItem>()
         input += InputItem.UserText(taskText(task, doneWhen))
@@ -153,7 +156,6 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
                 screenAt = input.size
                 shown = screen
                 current = screen
-                screenshot = result.screenshot
                 journal.revisit(step, call.name + " " + call.argumentsJson.take(60), screen)?.let { seen ->
                     out = ScreenJournal.withNote(out, seen)
                 }

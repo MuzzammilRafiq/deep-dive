@@ -23,6 +23,7 @@ data class CompressedScreen(
     val visualHash: Long? = null,
     /** The same frame, coarsely, to compare one spot of it; null when it was not kept. */
     val picture: PictureTiles? = null,
+    val loading: Boolean = false,
 ) {
     val coordinates = ScreenCoordinates(displayWidth, displayHeight)
     /** Where to touch element [index]: the centre of its bounds clipped to the display. */
@@ -80,6 +81,7 @@ object TreeCompressor {
         val sb = StringBuilder(64 + shown.size * 48)
         val coordinates = ScreenCoordinates(s.displayWidth, s.displayHeight)
         sb.append("app: ").append(s.packageName).append(" | screen 0..1000 x 0..1000")
+        if (s.loading) sb.append(" | still loading")
         if (s.truncated) sb.append(" | partial tree")
         if (s.keyboardVisible) sb.append(" | keyboard open")
         val continues = shown.any { it.node.scrollable && it.node.moreAfter && !it.node.horizontal }
@@ -96,7 +98,7 @@ object TreeCompressor {
         if (omitted > 0) sb.append("\n... (").append(omitted).append(" more elements omitted)")
         return CompressedScreen(
             sb.toString(), elements, labels, s.packageName, fullLabels, s.displayWidth, s.displayHeight, s.density,
-            continues,
+            continues, loading = s.loading,
         )
     }
 

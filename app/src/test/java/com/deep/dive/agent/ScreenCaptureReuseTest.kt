@@ -4,6 +4,7 @@ import com.deep.dive.model.InputItem
 import com.deep.dive.screen.Bounds
 import com.deep.dive.screen.ScreenSnapshot
 import com.deep.dive.screen.UiNode
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -173,5 +174,60 @@ class ScreenCaptureReuseTest {
         val result = executor.execute(tapWhenReady, seen)
         assertTrue(result.output, result.output.startsWith("1. tap: STOPPED: the user used voice input"))
         assertTrue(inner.calls.none { it.startsWith("tap(") })
+    }
+
+    @Test fun clickWhileSpinnerPersistsNeverFallsBackToASecondTouch() = runTest {
+        val device = FakeDeviceController(listOf(screen("Next", "Loading"))).apply { clickWorks = true }
+        val executor = ToolExecutor(device, FakeUserGate())
+        val before = executor.observe().screen
+        val result = executor.execute(InputItem.FunctionCall("c", "tap", """{"index":1}"""), before)
+        assertTrue(result.output, "still loading" in result.output)
+        assertEquals(1, device.calls.count { it == "click(Next)" })
+        assertFalse(device.calls.any { it.startsWith("tap(") })
+    }
+
+    @Test fun helperHandBackUsesTheNewWindowsControlsAndImageTogether() = runTest {
+        val inner = FakeDeviceController(listOf(screen("Old"), screen("New", "More", window = 2)))
+        var rev = 0L
+        val device = object : DeviceController by inner {
+            override fun screenRevision() = rev
+        }
+        val executor = ToolExecutor(device, FakeUserGate())
+        val old = executor.observeTextOnly().screen!!
+        rev++
+        val result = executor.handBack(old)!!
+        assertEquals(listOf("New", "More"), result.screen!!.labels.values.toList())
+        assertEquals(listOf(1, 2), inner.marks.single().map { it.index })
+        assertTrue(result.screenshot != null && result.screen.visualHash != null)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun screenshotTakesItsTreeNearTheFrameAfterCooldown() = runTest {
+        val inner = FakeDeviceController(listOf(screen("Previous")))
+        inner.snapshotHook = { if (currentTime >= 200) screen("Ready") else it }
+        val device = object : DeviceController by inner, CaptureFailureDetail {
+            override fun lastCaptureWasSecureWindow() = false
+            override fun captureCooldownRemainingMs() = (340L - currentTime).coerceAtLeast(0L)
+        }
+        val result = ToolExecutor(device, FakeUserGate()).observe()
+        assertEquals("Ready", result.screen!!.labels[1])
+        assertEquals(1, inner.marks.size)
+        assertTrue(currentTime in 200L..340L)
+    }
+
+    @Test fun coldLaunchWaitsPastThePreviousAppWithoutLaunchingTwice() = runTest {
+        for (images in listOf(true, false)) {
+            val previous = screen("Launcher")
+            val ready = screen("Inbox").copy(packageName = "com.mail")
+            val device = FakeDeviceController(listOf(previous, previous, ready)).apply { quickWindowMs = 3000L }
+            val executor = ToolExecutor(device, FakeUserGate(), screenshots = images)
+            val seen = executor.observe().screen
+            val launch = InputItem.FunctionCall("open", "open_app", """{"package":"com.mail"}""")
+            val result = executor.execute(launch, seen)
+            assertEquals("Inbox", result.screen!!.labels[1])
+            assertEquals(ActionFact.AppVisible, result.fact)
+            assertEquals(images, result.screenshot != null)
+            assertEquals(1, device.calls.count { it.startsWith("launchApp(") })
+        }
     }
 }

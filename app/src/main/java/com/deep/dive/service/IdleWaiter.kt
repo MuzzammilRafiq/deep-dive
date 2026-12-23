@@ -28,7 +28,7 @@ data class SettlePolicy(
     val stableGapMs: Long = 120,
     val animatedCapMs: Long = 700,
     val sampleFromMs: Long = 0,
-    /** Extended cap used only while the latest sample explicitly shows a loading indicator (`busy == true`). */
+    /** Extended cap once a complete sample shows loading, including the final layout after it clears. */
     val busyCapMs: Long = capMs,
 ) {
     /**
@@ -264,8 +264,8 @@ class IdleWaiter(private val clock: () -> Long) {
     ): Settled {
         val start = clock()
         val eventFloor = if (since == Long.MIN_VALUE) start else minOf(since, start)
-        val deadline = start + policy.capMs
-        val busyDeadline = start + maxOf(policy.capMs, policy.busyCapMs)
+        var activePolicy = policy
+        var sawLoading = false
         var last: ScreenSample? = null
         var previous: ScreenSample? = null
         var lastSampleStart = Long.MIN_VALUE
@@ -278,24 +278,25 @@ class IdleWaiter(private val clock: () -> Long) {
             val now = clock()
             val event = lastEvent.takeIf { it != Long.MIN_VALUE && it >= eventFloor }
             if (event != null && firstEventAt == Long.MIN_VALUE) firstEventAt = event
-            val decision = policy.decide(start, now, event, waitForChange)
-            val extendingForBusy = sample != null && last?.busy == true && now < busyDeadline
-            val activeDeadline = if (extendingForBusy) busyDeadline else deadline
+            // A missing event after a spinner does not mean the action did nothing. Keep sampling
+            // through incomplete reads, then give the first real page its usual quiet/stability check.
+            val decision = activePolicy.decide(start, now, event, waitForChange && !sawLoading)
+            val activeDeadline = start + activePolicy.capMs
             val fitsBudget = if (last == null) {
                 now + minOf(cost, policy.capMs / 2) < activeDeadline
             } else {
                 now + cost < activeDeadline
             }
-            if (decision == Settled.NO_CHANGE && !extendingForBusy && (sample == null || last != null || !fitsBudget)) {
+            if (decision == Settled.NO_CHANGE && (sample == null || last?.truncated == false || !fitsBudget)) {
                 return decision
             }
-            if (decision == Settled.CAP && !extendingForBusy) return decision
+            if (decision == Settled.CAP) return decision
             val firstSampleAt = if (waitForChange && last == null && firstEventAt != Long.MIN_VALUE && decision == null) {
                 firstEventAt + minOf(FIRST_SAMPLE_COALESCE_MS, policy.quietMs)
             } else {
                 Long.MIN_VALUE
             }
-            if (sample == null || (event == null && decision == null && !extendingForBusy) || now - start < policy.sampleFromMs) {
+            if (sample == null || (event == null && decision == null && !sawLoading) || now - start < policy.sampleFromMs) {
                 if (sample == null && decision != null) return decision
                 awaitNext(nextWaitMs(now, start, event, activeDeadline, lastSampleEnd, firstSampleAt, sample != null, policy, waitForChange, baseline, last))
                 continue
@@ -312,6 +313,10 @@ class IdleWaiter(private val clock: () -> Long) {
                 previous = last
                 val t0 = clock()
                 last = sample(activeDeadline)
+                if (!sawLoading && last.busy && !last.truncated) {
+                    sawLoading = true
+                    if (policy.busyCapMs > policy.capMs) activePolicy = policy.copy(capMs = policy.busyCapMs)
+                }
                 val t1 = clock()
                 lastSampleStart = t0
                 lastSampleEnd = t1
@@ -326,12 +331,11 @@ class IdleWaiter(private val clock: () -> Long) {
             }
             val s = last
             if (s != null && !s.busy && !s.truncated) {
-                if (now >= deadline) return Settled.QUIET
                 val tooEarly = baseline != null && s.hash == baseline && lastSampleEnd - start < policy.firstEventMs
                 if (!tooEarly) {
                     if (decision == Settled.QUIET && (event == null || lastSampleStart >= event)) return Settled.QUIET
                     val p = previous
-                    if (p != null && !p.truncated && p.hash == s.hash) return Settled.STABLE
+                    if (p != null && !p.busy && !p.truncated && p.hash == s.hash) return Settled.STABLE
                     if (now - start >= policy.animatedCapMs && animatingSince(now - ANIMATED_RECENT_MS)) {
                         return Settled.ANIMATED
                     }
